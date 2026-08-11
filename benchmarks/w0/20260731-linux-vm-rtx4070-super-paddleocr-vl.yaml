@@ -1,0 +1,344 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: LicenseRef-DocRestore-Commercial
+
+# 本文件只保存脱敏后的可复现元数据与数值，不包含 OCR 正文、原图、裁图、
+# 用户名、hostname、绝对路径、GPU UUID 或完整环境变量。
+schema_version: 1
+
+record:
+  benchmark_id: w0-linux-vm-rtx4070-super-paddleocr-vl-20260731
+  classification: internal_benchmark_metadata
+  status: preliminary
+  environment_role: exploratory_linux_vm_gpu_passthrough_baseline
+  raw_artifacts_policy: local_only
+  release_gate_eligible: false
+
+source:
+  repository: DocRestore-pro
+  branch: dev
+  commit: 9b4ba2b26bb5fc3d0f2e8896cc4a618be544e35a
+  worktree_at_benchmark_start: clean
+  benchmark_script:
+    path: scripts/bench_ocr.py
+    sha256: 98c0c10e0fa763645f194142a2ccce461ba3fbc53b233c5113eb0b47f52ef456
+  backend_config:
+    path: backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml
+    sha256: ee87914e16c81c86fcade6734cdd605bfd9ca17bf744d8c248791a3bef71e571
+  installed_pipeline_config:
+    distribution: paddlex
+    distribution_version: 3.7.2
+    resource: configs/pipelines/PaddleOCR-VL-1.6.yaml
+    sha256: af89f00e3a470066d88f429ac9d3f905cdbcddf954ee41e516bfd9767696dbd6
+  import_resolution:
+    editable_install_matches_current_checkout: false
+    benchmark_prepends_current_repository_backend: true
+
+capture:
+  benchmark_started_at_local: "2026-07-31T11:24:15.811+08:00"
+  benchmark_ended_at_local: "2026-07-31T11:27:52.981+08:00"
+  environment_inventory_captured_at: "2026-07-31T11:40:24+08:00"
+  environment_inventory_timing: post_run
+  timezone: Asia/Shanghai
+  latency_timer: time.time
+  per_page_sample_precision_seconds: 0.0001
+  percentile_method: Python statistics.quantiles
+  percentile_quantile_count: 100
+  percentile_mode: inclusive
+
+environment:
+  kind: linux_vm
+  virtualization: qemu
+  gpu_access: pci_passthrough
+  os:
+    name: Ubuntu
+    version: "24.04.3 LTS"
+    architecture: x86_64
+    kernel: 6.14.0-36-generic
+  cpu:
+    model: AMD EPYC 7K62 48-Core Processor
+    vcpus: 48
+    sockets: 1
+    cores_per_socket: 48
+    threads_per_core: 1
+    numa_nodes: 1
+  memory:
+    total_bytes: 270205042688
+    swap_total_bytes: 8589930496
+  storage_snapshot_after_run:
+    filesystem_device: /dev/vda2
+    filesystem_type: ext4
+    total_bytes: 843253854208
+    used_bytes: 435749871616
+    available_bytes: 367817728000
+    used_percent: 55
+  data_paths:
+    inputs_filesystem: ext4
+    outputs_filesystem: ext4
+    model_cache_filesystem: ext4
+    uses_mnt_c: false
+  gpu:
+    index: 0
+    model: NVIDIA GeForce RTX 4070 SUPER
+    memory_total_mib: 12282
+    driver_version: 580.95.05
+    nvidia_smi_cuda_compatibility: "13.0"
+    compute_capability: "8.9"
+
+runtime_inventory:
+  capture_timing: post_run
+  runner:
+    python: 3.12.13
+    docrestore: 1.0.0
+    pyyaml: 6.0.3
+    pydantic: 2.13.4
+  paddle_server:
+    python: 3.12.13
+    paddleocr: 3.7.0
+    paddlex: 3.7.2
+    vllm: 0.10.2
+    torch_runtime: 2.8.0+cu128
+    torch_cuda_build: "12.8"
+    transformers: 4.57.6
+    xformers: 0.0.32.post1
+    flash_attn: not_installed
+    cuda_visible_at_post_run_probe: true
+    cuda_device_count: 1
+  paddle_client:
+    python: 3.12.13
+    paddleocr: 3.7.0
+    paddlex: 3.7.2
+    paddlepaddle_gpu: 3.3.0
+    paddle_cuda_build: "12.6"
+    cudnn_build: 9.5.1
+    opencv_contrib_python: 4.10.0.84
+    pillow: 12.1.0
+    numpy: 2.3.5
+    cuda_visible_at_post_run_probe: true
+    cuda_device_count: 1
+
+models:
+  manifest_canonicalization: >-
+    Exclude .cache and .gitattributes; sort POSIX relative paths by byte order;
+    for each file emit "<sha256>  ./<relative-path>\n"; SHA-256 the concatenation.
+  vl_server_model:
+    requested_name: PaddleOCR-VL-1.6-0.9B
+    cache_component: PaddleOCR-VL-1.6
+    payload_file_count: 18
+    payload_total_bytes: 1930438032
+    payload_tree_sha256: 183bb116540fa993326993ca4516ef74be252191ae4049efaa6a5b34cc23f6fd
+    model_safetensors_sha256: 85a479d506a11e724e7285d395c551be69f41dbc16b6342d3cacfb189aed71db
+  layout_model:
+    requested_name: PP-DocLayoutV3
+    cache_component: PP-DocLayoutV3
+    payload_file_count: 4
+    payload_total_bytes: 132016958
+    payload_tree_sha256: 78835b57a3d80f700ad5e87e77bf42a25a1393759f39bd0c20d4f2a3b3cfa41b
+    inference_pdiparams_sha256: 70bd316b0582769ec968829fd1feb1a6a58b7c941b938327e551b6b12b45c137
+
+workload:
+  dataset_id: internal-w0-20-v1
+  data_classification: internal_test_assets
+  redistributable: false
+  images_root: test_images
+  subdirs:
+    - screen_photos
+    - pdf_pages
+  limit: 20
+  file_count: 20
+  total_bytes: 13479711
+  input_manifest: local_only
+
+effective_config:
+  engine: paddle-ocr
+  benchmark_preset: baseline
+  model_provider_id: paddle-ocr/ppocr-v4
+  profile:
+    requested: auto
+    resolver_invoked: false
+    resolved: null
+    descriptive_label: manual_lowmem_backend_override
+    expected_product_profile_for_this_hardware: gpu_balanced
+  pipeline: vl
+  pipeline_version: v1.6
+  server_model_name: PaddleOCR-VL-1.6-0.9B
+  gpu_id: "0"
+  warmup_pages: 1
+  runs: 2
+  pages_per_run: 20
+  benchmark_batch_size: 1
+  expected_product_profile_batch_size: 2
+  paddle_ocr_batch_implementation: sequential
+  paddle_use_doc_unwarping: false
+  use_doc_orientation_classify: false
+  enable_column_filter: false
+  paddle_restart_interval: 20
+  paddle_ocr_timeout_seconds: 300
+  paddle_min_image_size: 64
+  server_port: 8119
+  server_api_version: v1
+  server_startup_timeout_seconds: 300
+  server_shutdown_timeout_seconds: 10.0
+  gpu_sample_interval_ms: 500
+  random_seed: null
+  determinism_enforced: false
+  backend_override: true
+  vllm_backend:
+    enforce_eager: true
+    gpu_memory_utilization: 0.55
+    max_model_len: 8192
+    swap_space_gib: 0
+    disable_mm_preprocessor_cache: true
+    disable_log_stats: true
+
+invocation:
+  executable: conda
+  arguments:
+    - run
+    - -n
+    - docrestore
+    - python
+    - scripts/bench_ocr.py
+    - --engine
+    - paddle-ocr
+    - --preset
+    - baseline
+    - --images-root
+    - test_images
+    - --subdirs
+    - screen_photos,pdf_pages
+    - --output
+    - output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124
+    - --gpu-id
+    - "0"
+    - --warmup
+    - "1"
+    - --runs
+    - "2"
+    - --batch-size
+    - "1"
+    - --limit
+    - "20"
+    - --gpu-sample-interval-ms
+    - "500"
+    - --backend-config
+    - backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml
+
+results:
+  initialization_seconds: 58.702295780181885
+  warmup_seconds: 11.017414569854736
+  run_elapsed_seconds:
+    - 75.45775413513184
+    - 70.69891262054443
+  mean_run_elapsed_seconds: 73.07833337783813
+  mean_throughput_pages_per_second: 0.27367892883645367
+  page_latency_seconds:
+    sample_count: 40
+    mean: 3.6539
+    p50: 2.8580
+    p95: 6.7566
+    min: 1.3411
+    max: 10.4759
+    by_run:
+      - run: 1
+        sample_count: 20
+        mean: 3.7729
+        p50: 3.0166
+        p95: 6.7664
+        max: 10.4759
+      - run: 2
+        sample_count: 20
+        mean: 3.5349
+        p50: 2.6780
+        p95: 6.6281
+        max: 10.2797
+    by_input_kind:
+      screen_photos:
+        sample_count: 22
+        mean: 2.3209
+        p50: 2.1086
+        p95: 4.3156
+        max: 4.5296
+      pdf_pages:
+        sample_count: 18
+        mean: 5.2832
+        p50: 4.8755
+        p95: 10.3091
+        max: 10.4759
+    per_page_records: local_only
+  gpu_trace:
+    scope: initialization_through_shutdown
+    sample_count: 435
+    sample_interval_ms: 500
+    utilization_gpu_percent:
+      mean_all_samples: 17.90
+      p95_all_samples: 70.00
+      max: 100.00
+      mean_when_memory_used_above_1000_mib: 20.45
+    memory_used_peak_mib: 8803
+    temperature_peak_celsius: 76
+    power_draw_peak_watts: 174.50
+    final_trace_memory_used_mib: 18
+
+correctness:
+  semantic_quality_reviewed: false
+  export_contract_tested: false
+  output_contract:
+    timed_pages: 40
+    nonempty_result_mmd: 40
+    parseable_coordinates_json: 40
+    coordinates_schema_valid: 40
+    coordinate_entries: 554
+    coordinate_space_counts:
+      input: 40
+  repeatability:
+    compared_page_pairs: 20
+    byte_identical_page_pairs: 15
+    nonidentical_page_pairs: 5
+    sequence_similarity_min: 0.992864
+    sequence_similarity_max: 0.999395
+
+cleanup:
+  evidence_kind: post_run_operator_observation
+  paddleocr_orphan_processes: 0
+  vllm_orphan_processes: 0
+  worker_orphan_processes: 0
+  benchmark_orphan_processes: 0
+  server_port_8119_listening: false
+  gpu_memory_used_after_shutdown_mib: 15
+
+evidence:
+  retention: local_only
+  raw_root: output/bench/w0_linux_vm_paddle_gpu_balanced_p95_20260731_1124
+  raw_root_git_ignored: true
+  contains_ocr_text_and_derived_images: true
+  commit_raw_root: false
+
+comparison_contract:
+  final_w0_eligible: false
+  reason: not_a_same_machine_native_linux_vs_wsl2_pair
+  required_equal_for_future_wsl_run:
+    - source.commit
+    - source.benchmark_script.sha256
+    - source.backend_config.sha256
+    - source.installed_pipeline_config.sha256
+    - models.vl_server_model.payload_tree_sha256
+    - models.layout_model.payload_tree_sha256
+    - private_input_manifest
+    - effective_config
+    - capture.percentile_method
+    - capture.percentile_mode
+  thresholds:
+    wsl_throughput_ratio_min: 0.90
+    wsl_p95_ratio_max: 1.15
+
+limitations:
+  - This is a QEMU/KVM GPU-passthrough Linux VM, not a bare-metal Linux result.
+  - The benchmark manually overrides the low-memory backend; the hardware profile resolver was not invoked.
+  - Batch size 1 was selected for real per-page latency; current Paddle batch execution remains sequential.
+  - The last timed page of each run includes the current client worker restart policy cost.
+  - GPU trace covers initialization, CPU processing, idle gaps, inference, and shutdown.
+  - Dependency and model inventories were captured after the run and are evidence, not rebuild locks.
+  - The docrestore editable install points to another checkout, but this runner prepends the current backend.
+  - All test inputs and per-page evidence are local only. This summary cannot reproduce the dataset.
+  - CPU phase timing, host RSS, disk I/O, semantic quality, exports, and 50-task stability were not measured.
+  - Raw OCR artifacts remain local because they contain recognized text and derived images.
