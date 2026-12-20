@@ -23,10 +23,16 @@ This file contains material from the public DocRestore baseline at
 DocRestore Pro modified this file after 2026-07-03.
 -->
 
-# DocRestore Documentation / DocRestore 文档
+# Muse-Wiki Documentation / Muse-Wiki 文档
+
+Muse-Wiki includes the DocRestore engine. See [product decisions](zh/personal-library-product.md#165-muse-wiki-产品与检索决定)
+and [module boundaries](zh/architecture.md#61-muse-wiki-与-docrestore) for the unified product and standalone conversion build.
+
+Muse-Wiki 主仓统一开发个人知识库与 DocRestore。局部图谱和聚类审核见[阅读与整理](zh/wiki-rag-reading.md#3-聚类审核与局部图谱)，
+图文查询见[本地向量](zh/wiki-rag-retrieval.md#4-本地向量)。独立转换工具按[单向交付范围](zh/commercial-boundary.md#单向交付范围)维护。
 
 The current DocRestore engine converts consecutively photographed document images into formatted Markdown documents
-(with illustrations). Its confirmed product direction is a mobile-first personal library: each shutter saves to the
+(with illustrations). In the planned Muse-Wiki mobile app, each shutter saves to the
 device photo library and queues the photo to a paired service on the same LAN; after capture, the user previews the
 continuous document and explicitly decides whether to add it to the knowledge base. The first mobile release does
 not provide public discovery, NAT traversal, or relays; queued captures resume after the paired LAN becomes reachable.
@@ -50,7 +56,7 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 ## Current Source Of Truth / 当前事实源
 
 - Android development is on hold. The desktop [single-user Wiki and citation-based RAG](zh/wiki-rag.md)
-  design is approved. [Epic #171](https://github.com/lyty1997/DocRestore-pro/issues/171) tracks the planned work,
+  design is approved. [Epic #171](https://github.com/lyty1997/Muse-Wiki/issues/171) tracks the planned work,
   with [design details and acceptance criteria](zh/wiki-rag-verification.md) for each work package.
   See the [local acceptance record](zh/wiki-admission-acceptance.md) for staging, admission and recovery.
 - Current implementation docs live under `docs/zh/` and are the primary source for active development.
@@ -66,7 +72,7 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
 - AGE documents and `references/` are historical design notes unless the Chinese index explicitly links them as current.
 
 - 暂搁 Android 开发，[单用户 Wiki、主题标签检索与逐字校对](zh/wiki-rag.md)首版已定稿，
-  [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 跟踪[分期验收](zh/wiki-rag.md#9-交付与验收)，
+  [#171](https://github.com/lyty1997/Muse-Wiki/issues/171) 跟踪[分期验收](zh/wiki-rag.md#9-交付与验收)，
   详见[首版决策 W1–W34](zh/personal-library-product.md#164-电脑端首版冻结清单)和
   [各工作包详细设计与验收总表](zh/wiki-rag-verification.md)，可试用[离线原型](zh/wiki-rag-prototype.html)。
   桌面暂存和准入的执行与验证见 [#173 验收记录](zh/wiki-admission-acceptance.md)。

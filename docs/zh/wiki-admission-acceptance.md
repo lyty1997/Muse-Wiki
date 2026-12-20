@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 ## 范围与计划
 
 2026-12-14 本地基线 `dev 7165a52`，与 `main 3535d26` 同树。保留开工前的 59 项工作区变动。
-[父项](https://github.com/lyty1997/DocRestore-pro/issues/173)与[执行单元](wiki-rag-admission.md#8-执行单元)
+[父项](https://github.com/lyty1997/Muse-Wiki/issues/173)与[执行单元](wiki-rag-admission.md#8-执行单元)
 按原生子项和双向阻塞关系核对。10 个子项之间有 12 条直接前置，另有 #172 到 #187 的
 开工依赖。#172 已明确 PASS，10 项均开放，无下级子项。
 本轮只做本地实现、两轮审查和验收。环境没有主动上下文压缩接口，节点使用交接摘要定向重载。

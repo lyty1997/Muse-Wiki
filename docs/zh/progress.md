@@ -9,6 +9,25 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-20 · Muse-Wiki 产品边界及首版任务调整
+
+原 DocRestore-pro 仓库原地更名为 [Muse-Wiki](https://github.com/lyty1997/Muse-Wiki)，
+仓库 ID 1288416856、私有状态和分支不变。本地 origin 已更新。采用[统一安装与单向交付](architecture.md#61-muse-wiki-与-docrestore)。
+[W35–W42](personal-library-product.md#165-muse-wiki-产品与检索决定)及[验收总表](wiki-rag-verification.md)
+覆盖局部图谱、批量审核与撤销、末端提及和 Qwen3-VL-Embedding 图文检索。11B 只作为末端召回
+实验，默认启用取决于预登记对照。Android 仍暂停，下游未写入。
+
+- 首轮按 GitHub 原生关系核对范围。新增 #249–#263 共 15 项，修订 33 个既有 Issue。
+  [#171](https://github.com/lyty1997/Muse-Wiki/issues/171) 有 15 个直属事项、13 个工作包、
+  66 个包内执行单元。#249 的 K1–K6、#250 的提及和 #251、#252 的多模态入口纳入首版。
+  全局图谱 #259、还原工具独立交付 #260 及 #261–#263 保持后置。
+- 二轮从远端回读 226 项，逐项比对涉及的 90 项，#171 子树 81 个后代、140 条直接阻塞边、
+  20 个拓扑层，无环或冗余直接边。移除 #239 对 #231、#184 对 #181 和 #182 的重复直接依赖。
+  逐项比对设计表和原生前置，保留 #172 历史状态。只按原生关闭状态，当前入口为 #187、#205。
+  #173 已有本地验收记录，开工时先核对证据，不得用排期状态推断实现进度。
+- 保留同句异义、跨提及绕行、查询丢图、组内手改及撤权恢复为待验反例。实施分支在 #239
+  汇合，#184 复核，#185 只凭 PASS 放行。本次为设计和排期调整，未运行产品验收或发布。
+
 ## 2026-12-17 · 日志与重识别的类型检查
 
 PR #248 的文档提交在 CI 使用 mypy 2.5.0 时暴露两个既有问题。合成反例验证禁用异常信息
@@ -18,7 +37,7 @@ PR #248 的文档提交在 CI 使用 mypy 2.5.0 时暴露两个既有问题。�
 ## 2026-12-16 · Wiki 首版范围冻结
 
 [W1–W34](personal-library-product.md#164-电脑端首版冻结清单)已逐项对照
-[#171](https://github.com/lyty1997/DocRestore-pro/issues/171)。更新 31 个 Issue，保留编号、状态、标签及原生关系。
+[#171](https://github.com/lyty1997/Muse-Wiki/issues/171)。更新 31 个 Issue，保留编号、状态、标签及原生关系。
 首轮复核移除旧协议、专属插件和第二客户端验收，保留 #172 的历史证据。二轮核对工作台、
 CLI、Skill、审批与放行条件，修正中英文 API 导航。以只查凭据提交、同机敏感资料、同源多次总结、
 待审草稿绕过确认和并发超预算为必测反例，尚未运行产品验收。
@@ -235,7 +254,7 @@ PDF 交付侧改用第 2 版绑定，旧正文可读，重新转换后再核验�
 
 ## 2026-12-14 · #173 电脑端资料库暂存和准入
 
-[#173](https://github.com/lyty1997/DocRestore-pro/issues/173) 的 #187 至 #196 已在本地实现。
+[#173](https://github.com/lyty1997/Muse-Wiki/issues/173) 的 #187 至 #196 已在本地实现。
 [工作台](../../frontend/src/features/library/LibraryWorkbench.tsx)支持从任务逐项取成稿、上传文件
 或粘贴正文。暂存、仅导出与丢弃不建来源。明确保留清单后可未分类录入或追加版本，按固定块、
 表格和行段回读。删源先停读，再按引用清理。正式备份恢复前核验独立终点并重放后续限制。
@@ -249,11 +268,11 @@ PDF 交付侧改用第 2 版绑定，旧正文可读，重新转换后再核验�
 
 ## 2026-12-13 · Wiki-RAG 复审修订与开工
 
-已按[验收总表](wiki-rag-verification.md)复核 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171)。
+已按[验收总表](wiki-rag-verification.md)复核 [#171](https://github.com/lyty1997/Muse-Wiki/issues/171)。
 更新父项、开工门、12 个工作包和 46 个执行子项，共 60 份 Issue 正文。仅
-[#172](https://github.com/lyty1997/DocRestore-pro/issues/172) 按授权记录 PASS 并关闭。
-可并行启动 [#187 开发及生产服务入口](https://github.com/lyty1997/DocRestore-pro/issues/187)
-与 [#205 评测清单和预算](https://github.com/lyty1997/DocRestore-pro/issues/205)。
+[#172](https://github.com/lyty1997/Muse-Wiki/issues/172) 按授权记录 PASS 并关闭。
+可并行启动 [#187 开发及生产服务入口](https://github.com/lyty1997/Muse-Wiki/issues/187)
+与 [#205 评测清单和预算](https://github.com/lyty1997/Muse-Wiki/issues/205)。
 
 GitHub 回读 14 个直属事项和 57 个执行子项。#195 正式录入及删源新增为 #198、#203、#209、
 #221、#222 的直接前置，移除 #191 直连 #198、#221 的冗余边。71 个下级节点共 120 条直接边、
@@ -279,7 +298,7 @@ Ruff、严格 mypy 通过。设计和样例尚未提交，交接包摘要见 #17
 建议、单用户和中型规模不变。把图侧定位与逐字比较、校对与字段确认、召回预算与同键反查分别验收。
 真实 Codex 手动注册、插件、第二客户端和两种问答服务均有单独的证据要求。
 
-GitHub 回读 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 的 14 个直属事项。
+GitHub 回读 [#171](https://github.com/lyty1997/Muse-Wiki/issues/171) 的 14 个直属事项。
 其中 #173–#184 下新增 #187–#243 共 57 个原生子项，P0 有 33 项，P1 有 24 项。逐项核对正文、
 父子和双向阻塞关系。首版共 71 个下级节点、117 条直接阻塞边、20 层，单一入口 #172，
 唯一终点 #185，无环和冗余边。原工作包保留 20 条直接边，#243 汇入 #184，#186 仍独立。
@@ -296,7 +315,7 @@ SQLite 3.53.2 两连接对照中，旧读事务看到版本 1，重新开启读�
 记录[四项产品决定](personal-library-product.md#163-电脑端-wiki-已确认决策)。暂存成功发布后默认
 30 天，提前 24 小时提示。录入默认勾选获准原件，可取消。录入后自动建议、本人采纳。
 首版按 10 万个有效片段验收。新增 [#172、#173 详细设计](wiki-rag-admission.md)，按当前上传、
-子文档交付、编辑和存储代码划分 A1–A6。同步 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171)
+子文档交付、编辑和存储代码划分 A1–A6。同步 [#171](https://github.com/lyty1997/Muse-Wiki/issues/171)
 及 11 个子项正文，回读 14 个子项和独立的 #186，原 20 条内部依赖、优先级和开放状态保持不变。
 
 新增[合成输入](../../tests/support/wiki_rag_samples.py)与[样例检查](../../tests/output/test_wiki_rag_samples.py)。
@@ -308,11 +327,11 @@ SQLite 3.53.2 两连接对照中，旧读事务看到版本 1，重新开启读�
 ## 2026-12-13 · Wiki-RAG 首版定稿与任务拆分
 
 [首版设计与验收](wiki-rag.md#9-交付与验收)已定，暂搁 Android。按能力拆到工作包，实施前再细化。
-GitHub 回读 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 的 14 个原生子项，
+GitHub 回读 [#171](https://github.com/lyty1997/Muse-Wiki/issues/171) 的 14 个原生子项，
 P0 和 P1 各 7 个。逐项核对标题、正文、优先级、父项和双向阻塞关系，20 条内部直接依赖形成
 8 层无环图，无冗余边。#172 确认暂存期限和验收样例，#178 完成 Web 与 Codex 对照，
 #184 汇总实测，#185 只在证据齐全且 PASS 时关闭。后续
-[#186 模型网关](https://github.com/lyty1997/DocRestore-pro/issues/186) 单独依赖 #180，不阻塞首版。
+[#186 模型网关](https://github.com/lyty1997/Muse-Wiki/issues/186) 单独依赖 #180，不阻塞首版。
 
 核对现有代码索引和行框路由后，明确批量接入按子文档取同版快照。补充导出后录入、丢弃竞争、
 质量与索引状态、同键反证和本轮范围回读约束。用 SQLite 合成资料验证两库授权下的单库回读与撤权。
@@ -1641,7 +1660,7 @@ Python 文件通过 Ruff 和严格类型检查。将补丁独立应用到干净�
 ## 2026-11-29 · #144 结构化脱敏保真
 
 第一步的结构化脱敏项已在本地实现。凭据仅替换值，表格分隔符、引号和尾注释保留。邮箱、内部链接
-和自定义词基于同一份原文识别，合并相交命中。其余验收项见 [Issue #144](https://github.com/lyty1997/DocRestore-pro/issues/144)。
+和自定义词基于同一份原文识别，合并相交命中。其余验收项见 [Issue #144](https://github.com/lyty1997/Muse-Wiki/issues/144)。
 
 本地相关回归 201 项通过。沿正常文档处理入口另测 8 个合成用例，覆盖精修关闭与模拟云端回显。
 核对了最终 Markdown、模拟请求正文和 `prediction`。未使用真实云端传输或重跑已有文档。
@@ -1933,10 +1952,10 @@ stdout。gates 的 JSON 包含各命令完整 argv、cwd、退出码、输出、
 
 ## 2026-09-06 22:57 +08:00 · #115 按 DAG 全部收口，九项 completed
 
-**最终结果**：[#115 公共机器协议设计包](https://github.com/lyty1997/DocRestore-pro/issues/115) 已于
+**最终结果**：[#115 公共机器协议设计包](https://github.com/lyty1997/Muse-Wiki/issues/115) 已于
 `2026-09-06T14:57:11Z` 以 `completed` 关闭，九个原生 Sub-issues #124–#132 全部 completed，汇总为
-`9/9 (100%)`。[#132 正式 PASS 审计](https://github.com/lyty1997/DocRestore-pro/issues/132#issuecomment-5560021590)
-先于包级关闭完成；[#115 包级 PASS 证据](https://github.com/lyty1997/DocRestore-pro/issues/115#issuecomment-5560042849)
+`9/9 (100%)`。[#132 正式 PASS 审计](https://github.com/lyty1997/Muse-Wiki/issues/132#issuecomment-5560021590)
+先于包级关闭完成；[#115 包级 PASS 证据](https://github.com/lyty1997/Muse-Wiki/issues/115#issuecomment-5560042849)
 已回读，正文中过期的“当前唯一 ready 是 #124”也已更新为实际收口与 gate 导航。
 
 **分批交付**：按用户“分批提交改动”的要求，原工作区 #128 验收记录先由 `1b58d84` 单独保存；本轮三个
@@ -1944,15 +1963,15 @@ design leaf 各自独立提交、独立 PR，并按 DAG 完成 main 验收与 Is
 
 | Issue / owner | 设计提交 | PR / main merge | main CI 与正式验收 |
 |---|---|---|---|
-| #129 / §17.6 bundle | [`874d0a1`](https://github.com/lyty1997/DocRestore-pro/commit/874d0a1bbdf76a859aad3180c289b3dd4c444889) | [#137](https://github.com/lyty1997/DocRestore-pro/pull/137) / `40394555f907a2f8678a2c19811c6f267c2bf1bf` | [CI 34036671362](https://github.com/lyty1997/DocRestore-pro/actions/runs/34036671362)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/129#issuecomment-5559750912)；`14:07:48Z` completed |
-| #130 / §17.7 CLI | [`c7e56e1`](https://github.com/lyty1997/DocRestore-pro/commit/c7e56e1ed7fd177599f0e1c07ee2a97a15fd967a) | [#138](https://github.com/lyty1997/DocRestore-pro/pull/138) / `92b9983c997b8e94191e85ab72b7004f529a9208` | [CI 34037110986](https://github.com/lyty1997/DocRestore-pro/actions/runs/34037110986)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/130#issuecomment-5559805729)；`14:16:15Z` completed |
-| #131 / §17.8 oracle 治理 | [`b0c62a4`](https://github.com/lyty1997/DocRestore-pro/commit/b0c62a45ac0be7b68a3efc1b0fd7104daf2daa56) | [#139](https://github.com/lyty1997/DocRestore-pro/pull/139) / `64e807948904f832e98b1b06fa5c4ffa467ae522` | [CI 34038802206](https://github.com/lyty1997/DocRestore-pro/actions/runs/34038802206)、[PASS](https://github.com/lyty1997/DocRestore-pro/issues/131#issuecomment-5559990318)；`14:46:17Z` completed |
+| #129 / §17.6 bundle | [`874d0a1`](https://github.com/lyty1997/Muse-Wiki/commit/874d0a1bbdf76a859aad3180c289b3dd4c444889) | [#137](https://github.com/lyty1997/Muse-Wiki/pull/137) / `40394555f907a2f8678a2c19811c6f267c2bf1bf` | [CI 34036671362](https://github.com/lyty1997/Muse-Wiki/actions/runs/34036671362)、[PASS](https://github.com/lyty1997/Muse-Wiki/issues/129#issuecomment-5559750912)；`14:07:48Z` completed |
+| #130 / §17.7 CLI | [`c7e56e1`](https://github.com/lyty1997/Muse-Wiki/commit/c7e56e1ed7fd177599f0e1c07ee2a97a15fd967a) | [#138](https://github.com/lyty1997/Muse-Wiki/pull/138) / `92b9983c997b8e94191e85ab72b7004f529a9208` | [CI 34037110986](https://github.com/lyty1997/Muse-Wiki/actions/runs/34037110986)、[PASS](https://github.com/lyty1997/Muse-Wiki/issues/130#issuecomment-5559805729)；`14:16:15Z` completed |
+| #131 / §17.8 oracle 治理 | [`b0c62a4`](https://github.com/lyty1997/Muse-Wiki/commit/b0c62a45ac0be7b68a3efc1b0fd7104daf2daa56) | [#139](https://github.com/lyty1997/Muse-Wiki/pull/139) / `64e807948904f832e98b1b06fa5c4ffa467ae522` | [CI 34038802206](https://github.com/lyty1997/Muse-Wiki/actions/runs/34038802206)、[PASS](https://github.com/lyty1997/Muse-Wiki/issues/131#issuecomment-5559990318)；`14:46:17Z` completed |
 
 #129/#130 同层的 PR 可先运行检查；#131 保持 draft，直到两个原生前置都正式 completed 后才解除 draft 并
 合入。#132 只做审计与进度记录，于 `14:51:41Z` 因明确 PASS 关闭，没有在 gate 内改设计或放宽谓词。表内
 时间均为 2026-09-06 UTC，三次 main run 的 `headSha` 分别精确匹配各自 merge commit，run 与所有 job 均为
 `completed/success`；最终 main 的 Android API 36 与 API 37 两个平台步骤也均成功。四个分批提交已同步 dev，
-精确 b0c62a4 的 [dev CI 34036039591](https://github.com/lyty1997/DocRestore-pro/actions/runs/34036039591) 为
+精确 b0c62a4 的 [dev CI 34036039591](https://github.com/lyty1997/Muse-Wiki/actions/runs/34036039591) 为
 `completed/success`。最终收口记录另作独立进度提交。
 
 **设计与证据**：新增三节分别冻结 schema 包装/annotation/export/check、CLI invocation/bytes/exit 与独立
@@ -2044,14 +2063,14 @@ unknown member、错 literal version 与 boolean ID，同时接受留给 typed �
 
 ## 2026-09-04 · #128 正式验收关闭，#129 未实施并保持开放
 
-**#128 验收结论**：[#128 root、context envelope 与验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)
+**#128 验收结论**：[#128 root、context envelope 与验证层](https://github.com/lyty1997/Muse-Wiki/issues/128)
 的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`。主设计提交为
-[`76705b2`](https://github.com/lyty1997/DocRestore-pro/commit/76705b2515d170db3efc9f98ad896791a670edbd)，
+[`76705b2`](https://github.com/lyty1997/Muse-Wiki/commit/76705b2515d170db3efc9f98ad896791a670edbd)，
 入口归责与 descriptor guard closure 根修为
-[`16b0ac5`](https://github.com/lyty1997/DocRestore-pro/commit/16b0ac5dc25480242b8935db9627029e39b25d7b)；
-二者已由 [#136](https://github.com/lyty1997/DocRestore-pro/pull/136) 合入 main merge commit
-[`4ed64d3`](https://github.com/lyty1997/DocRestore-pro/commit/4ed64d39bf06b0453462264064f7d6ac72fcecb3)。
-main 精确 [CI `33772998515`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33772998515) 的
+[`16b0ac5`](https://github.com/lyty1997/Muse-Wiki/commit/16b0ac5dc25480242b8935db9627029e39b25d7b)；
+二者已由 [#136](https://github.com/lyty1997/Muse-Wiki/pull/136) 合入 main merge commit
+[`4ed64d3`](https://github.com/lyty1997/Muse-Wiki/commit/4ed64d39bf06b0453462264064f7d6ac72fcecb3)。
+main 精确 [CI `33772998515`](https://github.com/lyty1997/Muse-Wiki/actions/runs/33772998515) 的
 `headSha` 等于该 merge commit，run 与 Quality、Python 3.11、Diagram、Android API 36 debug/native、Android
 17 compatibility probe 均为 `completed/success`。
 
@@ -2064,17 +2083,17 @@ target binder 的顺序唯一，公开成功只来自 `complete/final-valid`。c
 同形异 root、standalone binder reject 与反词法 declaration-order trace 淘汰忽略 descriptor metadata 的实现；
 所有失败继续复用 §17.4 稳定脱敏错误，未定义的 runtime-owned envelope 路径没有被扩成半套协议。
 
-**#129 验收结论**：[#129 Draft 2020-12 bundle 与 byte-drift 协议](https://github.com/lyty1997/DocRestore-pro/issues/129)
+**#129 验收结论**：[#129 Draft 2020-12 bundle 与 byte-drift 协议](https://github.com/lyty1997/Muse-Wiki/issues/129)
 为 `NOT READY`，保持 OPEN，不能以 `completed` 误关。当前 main 在 §17.5 后直接进入 §18，§11.3 仍把 schema
 bundle 指向“§17 后续所属小节”，§17.5 还明确不提前定义 #129 的 Draft annotation；Issue 无交付评论、无关联
 PR。Draft dialect、bundle id/version、`$defs`/roots/descriptor metadata、portable/typed/semantic annotation、
 确定性排序与编码/newline、只比较不改写的 byte-drift check，以及三层 validator/binder 分歧时的 fail-closed
 vectors 均尚未冻结，故“仅凭规范实现 exporter/gate”的完成定义不成立。永久未通过证据见
-[#129 评论](https://github.com/lyty1997/DocRestore-pro/issues/129#issuecomment-5528678274)；本轮没有用关闭状态
+[#129 评论](https://github.com/lyty1997/Muse-Wiki/issues/129#issuecomment-5528678274)；本轮没有用关闭状态
 掩盖未实施工作。
 
 **DAG 与远端写入复核**：关闭前 #128 的 `blocked by #125/#126/#127` 均已 completed，直接 blocking 开放
-#129/#130；[PASS 评论](https://github.com/lyty1997/DocRestore-pro/issues/128#issuecomment-5528652634) 回读
+#129/#130；[PASS 评论](https://github.com/lyty1997/Muse-Wiki/issues/128#issuecomment-5528652634) 回读
 确认后，#128 以 `completed` 关闭，时间为 `2026-09-03T16:17:30Z`。关闭后所有历史依赖边保留，#129/#130
 的活动 blocker 均为 0；二者继续共同 blocking #131，故 #131 仍有两个活动 blocker，#132 继续受 #131 阻塞，
 #115 继续受 #132 阻塞并 blocking #116。#115 与父项 #107 均 OPEN；其九个 Sub-issues 精确为 #124–#128
@@ -2123,7 +2142,7 @@ docs link/index 与 commercial license boundary。尚未 commit/push，也未修
 ## 2026-09-03 · #128 root/context envelope 与不可降级验证层
 
 **开工与交付结论**：开始实施
-[#128 root、context envelope 与验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)。远端原生关系
+[#128 root、context envelope 与验证层](https://github.com/lyty1997/Muse-Wiki/issues/128)。远端原生关系
 回读确认它仍为 OPEN、父项为 OPEN #115，三个直接 `blocked by` #125/#126/#127 均已按 `completed` 关闭，
 活动 blocker 为 `0`；它继续直接 blocking OPEN #129 与 #130。#115 的九个 Sub-issues 精确为 #124–#127
 四项 completed、#128–#132 五项 open，汇总 `4/9 (44%)`。因此本轮只启动已放行的 #128，不提前推进或关闭
@@ -2180,15 +2199,15 @@ Issue/DAG 只读核验；尚未 commit/push。
 
 ## 2026-09-03 · #127 正式验收收口并放行 #128
 
-**验收结论**：[#127 安全标量、稳定错误与脱敏参数](https://github.com/lyty1997/DocRestore-pro/issues/127)
+**验收结论**：[#127 安全标量、稳定错误与脱敏参数](https://github.com/lyty1997/Muse-Wiki/issues/127)
 的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`。主设计提交为
-[`d4fb19f`](https://github.com/lyty1997/DocRestore-pro/commit/d4fb19f6894691824c0463aa6c39bddf0f335329)，
+[`d4fb19f`](https://github.com/lyty1997/Muse-Wiki/commit/d4fb19f6894691824c0463aa6c39bddf0f335329)，
 可达性/确定性首拒/nominal witness 根修为
-[`c3757d2`](https://github.com/lyty1997/DocRestore-pro/commit/c3757d24511458e6aec140577a885b023a6d116a)；二者已由
-[#135](https://github.com/lyty1997/DocRestore-pro/pull/135) 合入 main merge commit
-[`7cecbc8`](https://github.com/lyty1997/DocRestore-pro/commit/7cecbc8244c3005c09a87c9659dea7ac999f5bf0)。目标两文档在
+[`c3757d2`](https://github.com/lyty1997/Muse-Wiki/commit/c3757d24511458e6aec140577a885b023a6d116a)；二者已由
+[#135](https://github.com/lyty1997/Muse-Wiki/pull/135) 合入 main merge commit
+[`7cecbc8`](https://github.com/lyty1997/Muse-Wiki/commit/7cecbc8244c3005c09a87c9659dea7ac999f5bf0)。目标两文档在
 `c3757d2` 与 `7cecbc8` 的 tree 内容完全相同，main 精确
-[CI `33714368437`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33714368437) 的 `headSha` 等于
+[CI `33714368437`](https://github.com/lyty1997/Muse-Wiki/actions/runs/33714368437) 的 `headSha` 等于
 `7cecbc8244c3005c09a87c9659dea7ac999f5bf0`，run 为 `completed/success`，Quality、Diagram、Python 3.11、
 Android API 36 debug/native 与 Android 17 compatibility probe 全部 `completed/success`。
 
@@ -2219,7 +2238,7 @@ root/schema/CLI/oracle runner 或 fixture。§17.3 的 follow-up 是保证 #127 
 
 **验证与外部状态**：Issue 明列的 `typos`、Markdown link/index、secret scan、`git diff --check` 本轮重跑
 全部通过；此前 scoped pre-commit、三路独立终审及 dev/PR/main 三轮精确 CI 也全部成功。永久证据见
-[#127 正式验收评论](https://github.com/lyty1997/DocRestore-pro/issues/127#issuecomment-5521790848)；评论回读
+[#127 正式验收评论](https://github.com/lyty1997/Muse-Wiki/issues/127#issuecomment-5521790848)；评论回读
 确认内容与作者后，Issue 以 `completed` 关闭，远端回读为 `CLOSED`，关闭时间
 `2026-09-03T06:54:41Z`。关闭后 #127 的 `blocked by #124` 与 `blocking #128` 原生边均保留；#115 仍 OPEN，
 九个 Sub-issues 精确为 #124–#127 四项 completed、#128–#132 五项 open，汇总 `4/9 (44%)`；#128 仍 OPEN，
@@ -2281,7 +2300,7 @@ set 同层与 array/key/Unicode 三类残留，修复后重复审计最终一致
 
 ## 2026-09-02 · #127 安全标量、稳定错误与未知值归一根修
 
-**开工与交付结论**：推进 [#127](https://github.com/lyty1997/DocRestore-pro/issues/127) 的 docs-only 设计叶子。
+**开工与交付结论**：推进 [#127](https://github.com/lyty1997/Muse-Wiki/issues/127) 的 docs-only 设计叶子。
 远端只读回查确认它仍为 `OPEN`、原生父项为 #115、唯一 `blocked by` 为已关闭 #124，并直接 blocking 开放的
 #128；#128 的 `#125 closed + #126 closed + #127 open` AND gate 当前只剩 #127 这一项 active blocker，故
 已满足开工条件。§17.4 现冻结公共 scalar grammar、stable protocol error record、中央 spec/params registry、
@@ -2366,13 +2385,13 @@ envelope、schema、CLI、oracle、实现或测试，不是不必要范围膨胀
 
 ## 2026-09-02 · #126 正式验收收口并保留 #128 AND gate
 
-**验收结论**：[#126 canonical JSON、数组语义与摘要域](https://github.com/lyty1997/DocRestore-pro/issues/126)
+**验收结论**：[#126 canonical JSON、数组语义与摘要域](https://github.com/lyty1997/Muse-Wiki/issues/126)
 的唯一交付边界、五项必须谓词、正反例、完成定义与非目标逐项验收为 `PASS`；永久证据见
-[#126 正式验收评论](https://github.com/lyty1997/DocRestore-pro/issues/126#issuecomment-5508203535)。主设计提交为
-[`b5c3838`](https://github.com/lyty1997/DocRestore-pro/commit/b5c38388b7fb4bd29b7ced17eea890208935534c)，
+[#126 正式验收评论](https://github.com/lyty1997/Muse-Wiki/issues/126#issuecomment-5508203535)。主设计提交为
+[`b5c3838`](https://github.com/lyty1997/Muse-Wiki/commit/b5c38388b7fb4bd29b7ced17eea890208935534c)，
 follow-up 根修提交为
-[`ce57a43`](https://github.com/lyty1997/DocRestore-pro/commit/ce57a43a8b2a31c738dcf1b4132d84a9104d7cd5)；精确
-[push CI `33616967147`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33616967147) 的 `headSha` 与后者
+[`ce57a43`](https://github.com/lyty1997/Muse-Wiki/commit/ce57a43a8b2a31c738dcf1b4132d84a9104d7cd5)；精确
+[push CI `33616967147`](https://github.com/lyty1997/Muse-Wiki/actions/runs/33616967147) 的 `headSha` 与后者
 完全一致，run 为 `completed/success`，Quality、Diagram、Python 3.11、Android 四项 job 均为
 `completed/success`。Issue 随后以 `completed` 关闭，远端回读关闭时间为 `2026-09-02T10:34:06Z`。
 
@@ -2441,7 +2460,7 @@ version 行为/reason、放宽 §17.2 或进入 #127 的 error envelope，因此
 
 ## 2026-09-02 · #126 canonical JSON、数组语义与摘要域
 
-**结论**：推进 [#126](https://github.com/lyty1997/DocRestore-pro/issues/126) 的 docs-only 设计叶子，在
+**结论**：推进 [#126](https://github.com/lyty1997/Muse-Wiki/issues/126) 的 docs-only 设计叶子，在
 `managed-local-llm-design.md` 新增 §17.3。canonical v1 现已冻结为封闭 JSON typed-value 代数、Unicode
 17.0.0 NFC 只验证不修复、按 Unicode scalar sequence 排 object key、精确 UTF-8/escape/分隔符/零空白/零
 末尾换行的逐字节算法；bool 与 integer 分型，float、非 string key、宿主类型和隐式 adapter 转换均不进入
@@ -2481,11 +2500,11 @@ gate 仍为 `#125 closed + #126 open + #127 open`，本轮没有评论、关闭�
 
 ## 2026-09-02 · #125 正式验收收口并保留 #128 AND gate
 
-**验收结论**：[#125 strict JSON 资源预算与拒绝层](https://github.com/lyty1997/DocRestore-pro/issues/125)
+**验收结论**：[#125 strict JSON 资源预算与拒绝层](https://github.com/lyty1997/Muse-Wiki/issues/125)
 完成定义逐项验收为 `PASS`；永久证据见
-[#125 验收评论](https://github.com/lyty1997/DocRestore-pro/issues/125#issuecomment-5503878392)。交付提交为
-[`37ab25c`](https://github.com/lyty1997/DocRestore-pro/commit/37ab25c30e9de75b6ca08014078d66a90034b34c)，
-精确 [push CI `33582237674`](https://github.com/lyty1997/DocRestore-pro/actions/runs/33582237674) 的
+[#125 验收评论](https://github.com/lyty1997/Muse-Wiki/issues/125#issuecomment-5503878392)。交付提交为
+[`37ab25c`](https://github.com/lyty1997/Muse-Wiki/commit/37ab25c30e9de75b6ca08014078d66a90034b34c)，
+精确 [push CI `33582237674`](https://github.com/lyty1997/Muse-Wiki/actions/runs/33582237674) 的
 `headSha` 与该提交一致，run 为 `completed/success`，Diagram、Python 3.11、Quality、Android 四项 job 均为
 `completed/success`。Issue 随后以 `completed` 正式关闭，远端回读为 `CLOSED`，关闭时间为
 `2026-09-02T03:28:44Z`。
@@ -2509,7 +2528,7 @@ milestone、父子关系或依赖边。关闭后逐项回读 Issue、父项 Sub-
 
 ## 2026-09-02 · #125 strict JSON 输入预算与拒绝层
 
-**结论与产品取舍**：完成 [#125](https://github.com/lyty1997/DocRestore-pro/issues/125) 的 docs-only 本地设计
+**结论与产品取舍**：完成 [#125](https://github.com/lyty1997/Muse-Wiki/issues/125) 的 docs-only 本地设计
 边界。用户考虑纸书/图书批量录入后明确要求提高容量；§17.2 最终冻结单份 raw JSON 为 64 MiB、root depth
 从 `0` 起且最大 `64`、value node 为 `1,048,576`、全文 object member 为 `262,144`、单个 key/value string
 为 `16,777,216` 个 Unicode scalar value 且 strict UTF-8 不超过 48 MiB，integer 保持 signed 64-bit。node
@@ -2547,11 +2566,11 @@ GitHub 只读确认 #125 为 OPEN 且前置 #124 为 CLOSED；未修改 Issue、
 
 ## 2026-09-01 · #124 正式收口并放行并行设计叶子
 
-**结论**：[#124 契约族、版本与升级规则](https://github.com/lyty1997/DocRestore-pro/issues/124) 已在
+**结论**：[#124 契约族、版本与升级规则](https://github.com/lyty1997/Muse-Wiki/issues/124) 已在
 完成证据评论中记录明确 `PASS`，随后以 `completed` 正式关闭。交付已由
-[#133](https://github.com/lyty1997/DocRestore-pro/pull/133) 合入 `main`，merge commit 为
+[#133](https://github.com/lyty1997/Muse-Wiki/pull/133) 合入 `main`，merge commit 为
 `8edd14a7d0c5924df9b1ab6d3176cfbbf72a80cb`；对应
-[main CI](https://github.com/lyty1997/DocRestore-pro/actions/runs/33503377694) 为
+[main CI](https://github.com/lyty1997/Muse-Wiki/actions/runs/33503377694) 为
 `completed / success`，Quality、Python 3.11、Diagram 与 Android 四项 job 全部成功。
 
 **原生关系复核**：#124 在父项 #115 的原生 Sub-issues 中为 `closed`，自身无 `blocked by`，并继续原生
@@ -2627,7 +2646,7 @@ Issue。
 
 ## 2026-09-01 · #124 契约族、版本与升级规则
 
-**结论**：完成 [#124](https://github.com/lyty1997/DocRestore-pro/issues/124) 的 docs-only 设计边界。在
+**结论**：完成 [#124](https://github.com/lyty1997/Muse-Wiki/issues/124) 的 docs-only 设计边界。在
 [托管本地 LLM L1 详细设计](managed-local-llm-design.md)新增 §17 公共机器协议及 §17.1 版本小节，分别冻结
 contract document root、validation envelope、schema bundle、canonical algorithm 与 CLI protocol 五个独立
 版本轴。document 以 `(root_name, schema_version)` 精确派发，新 D0.1 root 从 integer `1` 开始；managed
@@ -2657,17 +2676,17 @@ docs/zh/progress.md`、`python3 scripts/check_docs_links.py`、`python3 scripts/
 
 ## 2026-09-01 · #115 细分公共机器协议设计包
 
-**结论**：原 [#115](https://github.com/lyty1997/DocRestore-pro/issues/115) 同时要求冻结版本、资源预算、
+**结论**：原 [#115](https://github.com/lyty1997/Muse-Wiki/issues/115) 同时要求冻结版本、资源预算、
 canonical bytes、稳定错误、验证 envelope、schema、CLI 和 oracle 治理，仍超过单一设计 PR；现已从 leaf
-改为 package，并新增 9 个原生 Sub-issues：[#124 版本与升级规则](https://github.com/lyty1997/DocRestore-pro/issues/124)、
-[#125 strict JSON 资源预算](https://github.com/lyty1997/DocRestore-pro/issues/125)、
-[#126 canonical/数组/摘要域](https://github.com/lyty1997/DocRestore-pro/issues/126)、
-[#127 安全标量/稳定错误](https://github.com/lyty1997/DocRestore-pro/issues/127)、
-[#128 root/context/验证层](https://github.com/lyty1997/DocRestore-pro/issues/128)、
-[#129 Draft bundle/byte-drift](https://github.com/lyty1997/DocRestore-pro/issues/129)、
-[#130 CLI 输入输出/退出码](https://github.com/lyty1997/DocRestore-pro/issues/130)、
-[#131 oracle 所有权/变更协议](https://github.com/lyty1997/DocRestore-pro/issues/131) 和
-[#132 设计冻结验收 gate](https://github.com/lyty1997/DocRestore-pro/issues/132)。#124–#131 均为 docs-only
+改为 package，并新增 9 个原生 Sub-issues：[#124 版本与升级规则](https://github.com/lyty1997/Muse-Wiki/issues/124)、
+[#125 strict JSON 资源预算](https://github.com/lyty1997/Muse-Wiki/issues/125)、
+[#126 canonical/数组/摘要域](https://github.com/lyty1997/Muse-Wiki/issues/126)、
+[#127 安全标量/稳定错误](https://github.com/lyty1997/Muse-Wiki/issues/127)、
+[#128 root/context/验证层](https://github.com/lyty1997/Muse-Wiki/issues/128)、
+[#129 Draft bundle/byte-drift](https://github.com/lyty1997/Muse-Wiki/issues/129)、
+[#130 CLI 输入输出/退出码](https://github.com/lyty1997/Muse-Wiki/issues/130)、
+[#131 oracle 所有权/变更协议](https://github.com/lyty1997/Muse-Wiki/issues/131) 和
+[#132 设计冻结验收 gate](https://github.com/lyty1997/Muse-Wiki/issues/132)。#124–#131 均为 docs-only
 design leaf，只拥有指定公共协议小节；#132 除 GitHub 审计和 progress 外不得修改设计。
 
 **原生 DAG 与收口**：展开 #115 共 10 个节点，最小直接边为
@@ -2680,21 +2699,21 @@ design leaf，只拥有指定公共协议小节；#132 除 GitHub 审计和 prog
 #115，逐项 `blocked_by` 为 `[]`、`[124]`、`[124]`、`[124]`、`[125,126,127]`、`[128]`、
 `[128]`、`[129,130]`、`[131]`；#115 为 `[132]`，#116 仍为 `[115]`。首次并发反查时权限自动审查
 超时且未返回读取结果，随后改为串行只读核验；没有重复任何父子/依赖写操作。审计记录见
-[#115 评论](https://github.com/lyty1997/DocRestore-pro/issues/115#issuecomment-5489670468)。本轮没有开始
+[#115 评论](https://github.com/lyty1997/Muse-Wiki/issues/115#issuecomment-5489670468)。本轮没有开始
 #124、没有修改设计正文/roadmap、fixture、schema、CLI 或代码，也未读取、复制或上传用户内容。
 
 ## 2026-09-01 · #107 第二层拆解与公共协议收口门
 
-**结论**：把 [#107 契约协议/独立 oracle](https://github.com/lyty1997/DocRestore-pro/issues/107) 拆成 9 个
-PR 规模的原生 Sub-issues：[#115 公共协议与数值设计冻结](https://github.com/lyty1997/DocRestore-pro/issues/115)、
-[#116 独立 protocol oracle](https://github.com/lyty1997/DocRestore-pro/issues/116)、
-[#117 安全标量与稳定错误](https://github.com/lyty1997/DocRestore-pro/issues/117)、
-[#118 有界 strict JSON](https://github.com/lyty1997/DocRestore-pro/issues/118)、
-[#119 canonical JSON/域分离摘要](https://github.com/lyty1997/DocRestore-pro/issues/119)、
-[#120 root/envelope/分层验证](https://github.com/lyty1997/DocRestore-pro/issues/120)、
-[#121 Draft 2020-12/schema byte-drift](https://github.com/lyty1997/DocRestore-pro/issues/121)、
-[#122 机器验证 CLI/绑定分派](https://github.com/lyty1997/DocRestore-pro/issues/122) 和
-[#123 公共协议独立验收](https://github.com/lyty1997/DocRestore-pro/issues/123)。每个 leaf 正文均固定允许路径、
+**结论**：把 [#107 契约协议/独立 oracle](https://github.com/lyty1997/Muse-Wiki/issues/107) 拆成 9 个
+PR 规模的原生 Sub-issues：[#115 公共协议与数值设计冻结](https://github.com/lyty1997/Muse-Wiki/issues/115)、
+[#116 独立 protocol oracle](https://github.com/lyty1997/Muse-Wiki/issues/116)、
+[#117 安全标量与稳定错误](https://github.com/lyty1997/Muse-Wiki/issues/117)、
+[#118 有界 strict JSON](https://github.com/lyty1997/Muse-Wiki/issues/118)、
+[#119 canonical JSON/域分离摘要](https://github.com/lyty1997/Muse-Wiki/issues/119)、
+[#120 root/envelope/分层验证](https://github.com/lyty1997/Muse-Wiki/issues/120)、
+[#121 Draft 2020-12/schema byte-drift](https://github.com/lyty1997/Muse-Wiki/issues/121)、
+[#122 机器验证 CLI/绑定分派](https://github.com/lyty1997/Muse-Wiki/issues/122) 和
+[#123 公共协议独立验收](https://github.com/lyty1997/Muse-Wiki/issues/123)。每个 leaf 正文均固定允许路径、
 设计谓词、合法正例、单轴反例、独立 oracle 来源、完成命令与非目标；#123 是只允许 `PASS` 关闭的 gate。
 
 **根因与执行顺序**：当前设计虽要求“有界 strict JSON”和稳定 CLI，却尚未冻结精确资源上限、root/context
@@ -2712,20 +2731,20 @@ oracle；候选原语必须在 oracle 后实现。该轮仅拆解，没有自动
 逐项 `blocked_by` 精确为 `[]`、`[115]`、`[116]`、`[117]`、`[117]`、`[118,119]`、`[120]`、`[121]`、
 `[122]`；#107 的 `blocked_by=[123]`，#108/#109/#110 仍各为 `[107]`。首次读取 Sub-issues 列表遇到一次
 TLS handshake timeout；确认其他读取成功后只重读失败端点并取得上述完整结果，没有重复任何写操作。审计记录见
-[#107 评论](https://github.com/lyty1997/DocRestore-pro/issues/107#issuecomment-5489058070)。未读取、复制或上传
+[#107 评论](https://github.com/lyty1997/Muse-Wiki/issues/107#issuecomment-5489058070)。未读取、复制或上传
 用户内容；外部状态仅为私有 GitHub Issue、父子、依赖和审计评论。
 
 ## 2026-09-01 · #78 第一层重新拆分与原生收口门
 
-**结论**：把重新打开的 [#78](https://github.com/lyty1997/DocRestore-pro/issues/78) 从单一超大实现项改为
-`D0.1` 阶段包，并新增 8 个原生 Sub-issues：[#107 契约协议/独立 oracle](https://github.com/lyty1997/DocRestore-pro/issues/107)、
-[#108 四模式/legacy/task identity](https://github.com/lyty1997/DocRestore-pro/issues/108)、
-[#109 catalog/artifact/license/semantic identity](https://github.com/lyty1997/DocRestore-pro/issues/109)、
-[#110 registry operation/idempotency/import upload](https://github.com/lyty1997/DocRestore-pro/issues/110)、
-[#111 calibration/selection/generation authority](https://github.com/lyty1997/DocRestore-pro/issues/111)、
-[#112 ownership/lease/task saga](https://github.com/lyty1997/DocRestore-pro/issues/112)、
-[#113 管理响应/公共投影/跨文档绑定](https://github.com/lyty1997/DocRestore-pro/issues/113) 和
-[#114 D0.1 最终 gate](https://github.com/lyty1997/DocRestore-pro/issues/114)。#78 新增 `type:epic`，但仍是
+**结论**：把重新打开的 [#78](https://github.com/lyty1997/Muse-Wiki/issues/78) 从单一超大实现项改为
+`D0.1` 阶段包，并新增 8 个原生 Sub-issues：[#107 契约协议/独立 oracle](https://github.com/lyty1997/Muse-Wiki/issues/107)、
+[#108 四模式/legacy/task identity](https://github.com/lyty1997/Muse-Wiki/issues/108)、
+[#109 catalog/artifact/license/semantic identity](https://github.com/lyty1997/Muse-Wiki/issues/109)、
+[#110 registry operation/idempotency/import upload](https://github.com/lyty1997/Muse-Wiki/issues/110)、
+[#111 calibration/selection/generation authority](https://github.com/lyty1997/Muse-Wiki/issues/111)、
+[#112 ownership/lease/task saga](https://github.com/lyty1997/Muse-Wiki/issues/112)、
+[#113 管理响应/公共投影/跨文档绑定](https://github.com/lyty1997/Muse-Wiki/issues/113) 和
+[#114 D0.1 最终 gate](https://github.com/lyty1997/Muse-Wiki/issues/114)。#78 新增 `type:epic`，但仍是
 #77 的唯一原生 D0.1 子项；本轮只拆一层，不把一级工作包伪装成已经可执行的叶子任务。
 
 **执行边界**：#107–#113 在继续拆成 PR 规模叶子，或经独立评审证明本包就是单一可审查改动之前，不授权
@@ -2762,7 +2781,7 @@ selection/saga、公共投影、schema/golden 和验收体系，跨度超过单�
 语义簇和主要验证层，并写清允许修改范围、非目标、正例、反例及完成命令；拆分完成前不进入 production
 编码。
 
-**远端状态**：GitHub [#78](https://github.com/lyty1997/DocRestore-pro/issues/78) 已重新打开，旧完成评论已
+**远端状态**：GitHub [#78](https://github.com/lyty1997/Muse-Wiki/issues/78) 已重新打开，旧完成评论已
 明确撤销。按用户确认，远端与本地 `codex/managed-llm-review4-snapshot` 分支均已删除；未创建替代 tag、
 Release 或快照分支。未下载/启动模型，未读取用户任务数据，也未改变现有 Pipeline 行为。
 
@@ -2832,10 +2851,10 @@ selection 变化、磁盘水位或 revision 数量都不会自动淘汰已安装
 清理留到 L2 另行冻结引用保护、cleanup owner 和恢复契约。Linux 候选继续继承既有八个可写根，MLLM 只使用
 其中 `cache-root`、`models-root`、`tasks-root`、`logs-root` 四个命名空间，不缩减 runtime 边界。
 
-**Issue 与远端事实源**：同步修正 [#84](https://github.com/lyty1997/DocRestore-pro/issues/84) 的
-eligibility/许可分层、[#86](https://github.com/lyty1997/DocRestore-pro/issues/86) 的显式删除边界、
-[#100](https://github.com/lyty1997/DocRestore-pro/issues/100) 的 catalog 可见性与四步用户决定，以及
-[#102](https://github.com/lyty1997/DocRestore-pro/issues/102) 的八根继承契约。#77 继续以 `blob/dev` 链接
+**Issue 与远端事实源**：同步修正 [#84](https://github.com/lyty1997/Muse-Wiki/issues/84) 的
+eligibility/许可分层、[#86](https://github.com/lyty1997/Muse-Wiki/issues/86) 的显式删除边界、
+[#100](https://github.com/lyty1997/Muse-Wiki/issues/100) 的 catalog 可见性与四步用户决定，以及
+[#102](https://github.com/lyty1997/Muse-Wiki/issues/102) 的八根继承契约。#77 继续以 `blob/dev` 链接
 设计事实源；此前本地领先的 DAG 修正与本轮文档一并同步到 `dev` 后，该链接不再落后一版。
 
 GitHub 写后复核确认 #77 仍精确包含 26 个 Linux Sub-issues；连同 #75 和独立 W0 #101，共 28 个 OPEN
@@ -2849,27 +2868,27 @@ pre-commit 通过。未实现、下载或启动模型/runtime，未改变 Pipeli
 ## 2026-08-29 · 托管本地 LLM Issue DAG 修正与 GitHub 原生关系落地
 
 **结论**：修正 #77 初次拆解中“正文有图、GitHub 原生关系为空”的执行缺口。新建独立开工门
-[#104](https://github.com/lyty1997/DocRestore-pro/issues/104)，把 F0 评测结果与 L1 开工权限分离；Linux
+[#104](https://github.com/lyty1997/Muse-Wiki/issues/104)，把 F0 评测结果与 L1 开工权限分离；Linux
 主图现在由 #77 的 26 个原生 Sub-issues 和 33 条内部最小直接依赖组成。加上 Android R1
-[#75](https://github.com/lyty1997/DocRestore-pro/issues/75) 到 #104 的默认跨 Epic 优先级边，以及 W0
-[#101](https://github.com/lyty1997/DocRestore-pro/issues/101) 的独立边，共复核 28 个相关节点、35 条直接边，
+[#75](https://github.com/lyty1997/Muse-Wiki/issues/75) 到 #104 的默认跨 Epic 优先级边，以及 W0
+[#101](https://github.com/lyty1997/Muse-Wiki/issues/101) 的独立边，共复核 28 个相关节点、35 条直接边，
 无环且可收敛。
 
 **条件门与归属修正**：
 
-- [#83](https://github.com/lyty1997/DocRestore-pro/issues/83) 从直接开工 gate 改为可记录 `F0 PASS/FAIL` 的
+- [#83](https://github.com/lyty1997/Muse-Wiki/issues/83) 从直接开工 gate 改为可记录 `F0 PASS/FAIL` 的
   Evaluation；PASS 必须证明同一 production 组合的 semantic identity 与绑定 allocation 同时通过，禁止跨
   候选拼证据。
 - #104 默认原生 blocked by #83 与 #75；只有用户留下明确重排优先级记录时，才可同步移除 #75 依赖。
-  [#84](https://github.com/lyty1997/DocRestore-pro/issues/84) 与
-  [#87](https://github.com/lyty1997/DocRestore-pro/issues/87) 只直接依赖 #104，因此 F0 FAIL 结案不会误放行。
+  [#84](https://github.com/lyty1997/Muse-Wiki/issues/84) 与
+  [#87](https://github.com/lyty1997/Muse-Wiki/issues/87) 只直接依赖 #104，因此 F0 FAIL 结案不会误放行。
 - #101 删除对 #77 的双父表述，原生归入 Windows
-  [#13](https://github.com/lyty1997/DocRestore-pro/issues/13)；#13 原正文已有的 #12/#46/#48 也一并补为
+  [#13](https://github.com/lyty1997/Muse-Wiki/issues/13)；#13 原正文已有的 #12/#46/#48 也一并补为
   原生 Sub-issues。#101 继续由 #81 阻塞，但不参与 Linux #77 的关闭计数。
-- [#91](https://github.com/lyty1997/DocRestore-pro/issues/91) 明确只用冻结 admission port、fake gate 与合成
-  lease 验证 service 级切换；[#93](https://github.com/lyty1997/DocRestore-pro/issues/93) 负责 production
+- [#91](https://github.com/lyty1997/Muse-Wiki/issues/91) 明确只用冻结 admission port、fake gate 与合成
+  lease 验证 service 级切换；[#93](https://github.com/lyty1997/Muse-Wiki/issues/93) 负责 production
   `ProcessingAdmissionGate`、跨库 saga 和真实 TaskManager 切换/排空 E2E，消除隐藏反向依赖。
-- [#103](https://github.com/lyty1997/DocRestore-pro/issues/103) 改为只有 `L1 PASS` 才可关闭；失败运行保留
+- [#103](https://github.com/lyty1997/Muse-Wiki/issues/103) 改为只有 `L1 PASS` 才可关闭；失败运行保留
   证据、挂接修复项并保持 OPEN，避免最终 gate 以 FAIL 关闭后让 Epic 假收敛。
 
 **原生 DAG 复核**：GitHub 返回 #77 的 Sub-issues 精确为 #78–#100、#102–#104，#13 的 Sub-issues 为
@@ -2893,29 +2912,29 @@ pre-commit 通过。未实现、下载或启动模型/runtime，未改变 Pipeli
 > 当前原生关系和正文为准。
 
 **结论**：在私有仓库建立总跟踪 Epic
-[#77](https://github.com/lyty1997/DocRestore-pro/issues/77)，把已冻结的 D0/L0/F0、L1-A–F 和独立 W0
+[#77](https://github.com/lyty1997/Muse-Wiki/issues/77)，把已冻结的 D0/L0/F0、L1-A–F 和独立 W0
 拆为 26 个可独立验收的开放子 Issue。所有新事项统一保留在 `priority:backlog`，没有改变 Android
-[#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 的唯一 P0 主线，也没有据此启动产品编码。
+[#14](https://github.com/lyty1997/Muse-Wiki/issues/14) 的唯一 P0 主线，也没有据此启动产品编码。
 
 | 批次 | 跟踪 Issue |
 |---|---|
-| D0 契约与 fixture | [#78 schema golden](https://github.com/lyty1997/DocRestore-pro/issues/78)、[#79 corpus/token/阈值](https://github.com/lyty1997/DocRestore-pro/issues/79) |
-| L0 internal smoke | [#80 固定 runtime/UDS 契约](https://github.com/lyty1997/DocRestore-pro/issues/80)、[#81 sandbox/进程原语/0.5B smoke](https://github.com/lyty1997/DocRestore-pro/issues/81) |
-| F0 产品可行性门 | [#82 候选与认证 harness](https://github.com/lyty1997/DocRestore-pro/issues/82)、[#83 semantic + allocation 裁决](https://github.com/lyty1997/DocRestore-pro/issues/83) |
-| L1-A 供应链 | [#84 内置 catalog policy](https://github.com/lyty1997/DocRestore-pro/issues/84)、[#87 control registry](https://github.com/lyty1997/DocRestore-pro/issues/87)、[#85 双 staging store](https://github.com/lyty1997/DocRestore-pro/issues/85)、[#86 artifact 生命周期](https://github.com/lyty1997/DocRestore-pro/issues/86) |
-| L1-B service/platform | [#88 Linux bootstrap/cgroup](https://github.com/lyty1997/DocRestore-pro/issues/88)、[#89 FD-to-inode sandbox spawn](https://github.com/lyty1997/DocRestore-pro/issues/89)、[#90 generation service](https://github.com/lyty1997/DocRestore-pro/issues/90)、[#91 停机切换/回滚](https://github.com/lyty1997/DocRestore-pro/issues/91) |
-| L1-C Pipeline | [#92 intent/snapshot 迁移](https://github.com/lyty1997/DocRestore-pro/issues/92)、[#93 admission/lease saga](https://github.com/lyty1997/DocRestore-pro/issues/93)、[#94 token-aware operation](https://github.com/lyty1997/DocRestore-pro/issues/94)、[#95 cache v2/execution summary](https://github.com/lyty1997/DocRestore-pro/issues/95) |
-| L1-D calibration | [#96 allocation selector](https://github.com/lyty1997/DocRestore-pro/issues/96)、[#97 独占编排/确认/失效](https://github.com/lyty1997/DocRestore-pro/issues/97) |
-| L1-E 管理产品 | [#98 loopback/bootstrap session](https://github.com/lyty1997/DocRestore-pro/issues/98)、[#99 typed 管理 API](https://github.com/lyty1997/DocRestore-pro/issues/99)、[#100 设置 UI](https://github.com/lyty1997/DocRestore-pro/issues/100) |
-| L1-F Linux 候选 | [#102 clean-root/SBOM/verify-install](https://github.com/lyty1997/DocRestore-pro/issues/102)、[#103 最终再认证与总验收](https://github.com/lyty1997/DocRestore-pro/issues/103) |
-| 独立 W0 | [#101 真实 WSL2 bootstrap/sandbox/Launcher 技术门](https://github.com/lyty1997/DocRestore-pro/issues/101) |
+| D0 契约与 fixture | [#78 schema golden](https://github.com/lyty1997/Muse-Wiki/issues/78)、[#79 corpus/token/阈值](https://github.com/lyty1997/Muse-Wiki/issues/79) |
+| L0 internal smoke | [#80 固定 runtime/UDS 契约](https://github.com/lyty1997/Muse-Wiki/issues/80)、[#81 sandbox/进程原语/0.5B smoke](https://github.com/lyty1997/Muse-Wiki/issues/81) |
+| F0 产品可行性门 | [#82 候选与认证 harness](https://github.com/lyty1997/Muse-Wiki/issues/82)、[#83 semantic + allocation 裁决](https://github.com/lyty1997/Muse-Wiki/issues/83) |
+| L1-A 供应链 | [#84 内置 catalog policy](https://github.com/lyty1997/Muse-Wiki/issues/84)、[#87 control registry](https://github.com/lyty1997/Muse-Wiki/issues/87)、[#85 双 staging store](https://github.com/lyty1997/Muse-Wiki/issues/85)、[#86 artifact 生命周期](https://github.com/lyty1997/Muse-Wiki/issues/86) |
+| L1-B service/platform | [#88 Linux bootstrap/cgroup](https://github.com/lyty1997/Muse-Wiki/issues/88)、[#89 FD-to-inode sandbox spawn](https://github.com/lyty1997/Muse-Wiki/issues/89)、[#90 generation service](https://github.com/lyty1997/Muse-Wiki/issues/90)、[#91 停机切换/回滚](https://github.com/lyty1997/Muse-Wiki/issues/91) |
+| L1-C Pipeline | [#92 intent/snapshot 迁移](https://github.com/lyty1997/Muse-Wiki/issues/92)、[#93 admission/lease saga](https://github.com/lyty1997/Muse-Wiki/issues/93)、[#94 token-aware operation](https://github.com/lyty1997/Muse-Wiki/issues/94)、[#95 cache v2/execution summary](https://github.com/lyty1997/Muse-Wiki/issues/95) |
+| L1-D calibration | [#96 allocation selector](https://github.com/lyty1997/Muse-Wiki/issues/96)、[#97 独占编排/确认/失效](https://github.com/lyty1997/Muse-Wiki/issues/97) |
+| L1-E 管理产品 | [#98 loopback/bootstrap session](https://github.com/lyty1997/Muse-Wiki/issues/98)、[#99 typed 管理 API](https://github.com/lyty1997/Muse-Wiki/issues/99)、[#100 设置 UI](https://github.com/lyty1997/Muse-Wiki/issues/100) |
+| L1-F Linux 候选 | [#102 clean-root/SBOM/verify-install](https://github.com/lyty1997/Muse-Wiki/issues/102)、[#103 最终再认证与总验收](https://github.com/lyty1997/Muse-Wiki/issues/103) |
+| 独立 W0 | [#101 真实 WSL2 bootstrap/sandbox/Launcher 技术门](https://github.com/lyty1997/Muse-Wiki/issues/101) |
 
-**依赖与关闭门**：[#83](https://github.com/lyty1997/DocRestore-pro/issues/83) 只有明确记录 `F0 PASS` 才能
+**依赖与关闭门**：[#83](https://github.com/lyty1997/Muse-Wiki/issues/83) 只有明确记录 `F0 PASS` 才能
 解除 L1-A 阻塞；候选全部失败时保留裁决证据并停止后续实现。W0
-[#101](https://github.com/lyty1997/DocRestore-pro/issues/101) 不阻塞 Linux L1，通过也只允许给 Windows Epic
-[#13](https://github.com/lyty1997/DocRestore-pro/issues/13) 增加后续集成 WBS。Linux 最终门
-[#103](https://github.com/lyty1997/DocRestore-pro/issues/103) 通过仍只代表内部技术候选；任何外部发行继续受
-C0 [#47](https://github.com/lyty1997/DocRestore-pro/issues/47) 阻断。
+[#101](https://github.com/lyty1997/Muse-Wiki/issues/101) 不阻塞 Linux L1，通过也只允许给 Windows Epic
+[#13](https://github.com/lyty1997/Muse-Wiki/issues/13) 增加后续集成 WBS。Linux 最终门
+[#103](https://github.com/lyty1997/Muse-Wiki/issues/103) 通过仍只代表内部技术候选；任何外部发行继续受
+C0 [#47](https://github.com/lyty1997/Muse-Wiki/issues/47) 阻断。
 
 **远端复核**：GitHub 返回 #78–#103 恰好 26 个 MLLM 子 Issue，全部为 `OPEN`，均带
 `enhancement`、`priority:backlog`、`area:server`，且正文引用 #77。父 Epic 的 task list 恰好覆盖这 26 项，
@@ -3184,24 +3203,24 @@ gate”重构，避免 R0 临时持久化、配对宽松旁路和 R1 大 issue �
 
 **GitHub Issue 重构**：
 
-- 重写父 Epic [#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 与原任务
-  [#54](https://github.com/lyty1997/DocRestore-pro/issues/54)–
-  [#62](https://github.com/lyty1997/DocRestore-pro/issues/62)：#54/#55 分别成为 Android 平台决策与
+- 重写父 Epic [#14](https://github.com/lyty1997/Muse-Wiki/issues/14) 与原任务
+  [#54](https://github.com/lyty1997/Muse-Wiki/issues/54)–
+  [#62](https://github.com/lyty1997/Muse-Wiki/issues/62)：#54/#55 分别成为 Android 平台决策与
   服务身份/PKI 网关骨架；#56 只做加密 CaptureJournal；#57 只做服务端配对状态机；#58 只做 Android
   Worker；#59 只验收 R0 耐久收件；#60 只做 finalize/Pipeline；#61/#62 去掉页序编辑和服务端处置膨胀。
-- 新增 R0 Gate/子任务：[#63 参考环境](https://github.com/lyty1997/DocRestore-pro/issues/63)、
-  [#64 mDNS/LAN endpoint](https://github.com/lyty1997/DocRestore-pro/issues/64)、
-  [#65 Android 注册/mTLS transport](https://github.com/lyty1997/DocRestore-pro/issues/65)、
-  [#66 MediaStore 双路协调](https://github.com/lyty1997/DocRestore-pro/issues/66)、
-  [#67 Capture Repository](https://github.com/lyty1997/DocRestore-pro/issues/67) 与
-  [#68 幂等流式收件](https://github.com/lyty1997/DocRestore-pro/issues/68)。
-- 新增 R1 子任务与关闭门：[#69 Staging Repository](https://github.com/lyty1997/DocRestore-pro/issues/69)、
-  [#70 事件补拉](https://github.com/lyty1997/DocRestore-pro/issues/70)、
-  [#71 服务端页面 revision](https://github.com/lyty1997/DocRestore-pro/issues/71)、
-  [#72 Android 页序编辑](https://github.com/lyty1997/DocRestore-pro/issues/72)、
-  [#73 最小知识库准入](https://github.com/lyty1997/DocRestore-pro/issues/73)、
-  [#74 导出/丢弃状态机](https://github.com/lyty1997/DocRestore-pro/issues/74) 与
-  [#75 R1 真机闭环验收](https://github.com/lyty1997/DocRestore-pro/issues/75)。
+- 新增 R0 Gate/子任务：[#63 参考环境](https://github.com/lyty1997/Muse-Wiki/issues/63)、
+  [#64 mDNS/LAN endpoint](https://github.com/lyty1997/Muse-Wiki/issues/64)、
+  [#65 Android 注册/mTLS transport](https://github.com/lyty1997/Muse-Wiki/issues/65)、
+  [#66 MediaStore 双路协调](https://github.com/lyty1997/Muse-Wiki/issues/66)、
+  [#67 Capture Repository](https://github.com/lyty1997/Muse-Wiki/issues/67) 与
+  [#68 幂等流式收件](https://github.com/lyty1997/Muse-Wiki/issues/68)。
+- 新增 R1 子任务与关闭门：[#69 Staging Repository](https://github.com/lyty1997/Muse-Wiki/issues/69)、
+  [#70 事件补拉](https://github.com/lyty1997/Muse-Wiki/issues/70)、
+  [#71 服务端页面 revision](https://github.com/lyty1997/Muse-Wiki/issues/71)、
+  [#72 Android 页序编辑](https://github.com/lyty1997/Muse-Wiki/issues/72)、
+  [#73 最小知识库准入](https://github.com/lyty1997/Muse-Wiki/issues/73)、
+  [#74 导出/丢弃状态机](https://github.com/lyty1997/Muse-Wiki/issues/74) 与
+  [#75 R1 真机闭环验收](https://github.com/lyty1997/Muse-Wiki/issues/75)。
 - #61/#62 正文区分“可用冻结 fixture 开始”与“关闭前必须真实联调”，保留 Android/服务端并行窗口；
   #59/#75 分别成为 R0/R1 硬门。批量创建超时后补建产生的重复 #76 已明确指向 #74 并以
   `not planned` 关闭，不承载独立范围。
@@ -3233,14 +3252,14 @@ spike，不预先承诺源码、原生模块或安装包兼容。
 - 新建 `priority:p0`、`priority:p1`、`priority:backlog`、`area:mobile`、`area:server`、
   `platform:android`、`type:epic` 与 `gate:release` 八个标签，把优先级从易漂移的标题约定变为可查询
   元数据；标题仍保留阶段前缀便于列表扫描。
-- 除被重构为 Android 父 Epic 的 [#14](https://github.com/lyty1997/DocRestore-pro/issues/14) 外，原开放
-  事项 [#12](https://github.com/lyty1997/DocRestore-pro/issues/12)、
-  [#13](https://github.com/lyty1997/DocRestore-pro/issues/13)、
-  [#15](https://github.com/lyty1997/DocRestore-pro/issues/15)、
-  [#16](https://github.com/lyty1997/DocRestore-pro/issues/16)、
-  [#17](https://github.com/lyty1997/DocRestore-pro/issues/17)、
-  [#47](https://github.com/lyty1997/DocRestore-pro/issues/47) 与
-  [#49](https://github.com/lyty1997/DocRestore-pro/issues/49) 均进入 `priority:backlog`，并逐项留下排期
+- 除被重构为 Android 父 Epic 的 [#14](https://github.com/lyty1997/Muse-Wiki/issues/14) 外，原开放
+  事项 [#12](https://github.com/lyty1997/Muse-Wiki/issues/12)、
+  [#13](https://github.com/lyty1997/Muse-Wiki/issues/13)、
+  [#15](https://github.com/lyty1997/Muse-Wiki/issues/15)、
+  [#16](https://github.com/lyty1997/Muse-Wiki/issues/16)、
+  [#17](https://github.com/lyty1997/Muse-Wiki/issues/17)、
+  [#47](https://github.com/lyty1997/Muse-Wiki/issues/47) 与
+  [#49](https://github.com/lyty1997/Muse-Wiki/issues/49) 均进入 `priority:backlog`，并逐项留下排期
   说明。#47 同时保留 `gate:release`：它不占当前 Android 功能排期，但任何 Pro 对外发行前仍不可绕过。
 - #14 已从旧“Android/iOS + token/TLS + React Native MVP”占位重写为
   **“Android 局域网采集与本地出文闭环” P0 Epic**，正文固定快门双路、同 LAN、服务身份 pinning、
@@ -3248,21 +3267,21 @@ spike，不预先承诺源码、原生模块或安装包兼容。
 
 **R0 子任务（全部 P0）**：
 
-- [#54 Android 工程基线与真机能力矩阵](https://github.com/lyty1997/DocRestore-pro/issues/54)；
-- [#55 移动接入网关、服务身份与 mDNS](https://github.com/lyty1997/DocRestore-pro/issues/55)；
-- [#56 快门双路保存与加密持久队列](https://github.com/lyty1997/DocRestore-pro/issues/56)；
-- [#57 一次性配对、身份 pinning 与逐设备 mTLS](https://github.com/lyty1997/DocRestore-pro/issues/57)；
-- [#58 LAN-only 后台续传与 unit.accepted 幂等回执](https://github.com/lyty1997/DocRestore-pro/issues/58)；
-- [#59 Android 真机局域网故障矩阵与 R0 验收](https://github.com/lyty1997/DocRestore-pro/issues/59)。
+- [#54 Android 工程基线与真机能力矩阵](https://github.com/lyty1997/Muse-Wiki/issues/54)；
+- [#55 移动接入网关、服务身份与 mDNS](https://github.com/lyty1997/Muse-Wiki/issues/55)；
+- [#56 快门双路保存与加密持久队列](https://github.com/lyty1997/Muse-Wiki/issues/56)；
+- [#57 一次性配对、身份 pinning 与逐设备 mTLS](https://github.com/lyty1997/Muse-Wiki/issues/57)；
+- [#58 LAN-only 后台续传与 unit.accepted 幂等回执](https://github.com/lyty1997/Muse-Wiki/issues/58)；
+- [#59 Android 真机局域网故障矩阵与 R0 验收](https://github.com/lyty1997/Muse-Wiki/issues/59)。
 
 依赖固定为：#54/#55 可并行，#56 依赖 #54，#57 依赖 #54/#55，#58 依赖 #55/#56/#57，#59
 验收全部 R0 工作；模拟器、mock 或单次 happy path 不能替代 #59 的至少两台 Android 真机证据。
 
 **R1 子任务（全部 P1）**：
 
-- [#60 持久 CaptureSession、finalize 与 Staging API](https://github.com/lyty1997/DocRestore-pro/issues/60)；
-- [#61 相机优先会话 UI、页序编辑与连续出文进度](https://github.com/lyty1997/DocRestore-pro/issues/61)；
-- [#62 StagedDocument 预览与录入/导出/丢弃](https://github.com/lyty1997/DocRestore-pro/issues/62)。
+- [#60 持久 CaptureSession、finalize 与 Staging API](https://github.com/lyty1997/Muse-Wiki/issues/60)；
+- [#61 相机优先会话 UI、页序编辑与连续出文进度](https://github.com/lyty1997/Muse-Wiki/issues/61)；
+- [#62 StagedDocument 预览与录入/导出/丢弃](https://github.com/lyty1997/Muse-Wiki/issues/62)。
 
 #60 依赖 #59，#61 依赖 #56/#58/#60，#62 依赖 #60/#61。R1 只实现最小默认 Library 准入边界；完整
 Collection、多源浏览、全文检索和 embedding 仍属于 R2。
@@ -8541,23 +8560,23 @@ conda run -n docrestore python scripts/bench_ocr.py \
 
 **完成内容**：
 
-- 复核 [#10 Storage 生产调用点收口](https://github.com/lyty1997/DocRestore-pro/issues/10)：正文已于
+- 复核 [#10 Storage 生产调用点收口](https://github.com/lyty1997/Muse-Wiki/issues/10)：正文已于
   2026-07-26 写明 27 个调用点、4 个 `image_dir` 排除点、3 个 `FileResponse` 响应头等价检查及回归
   门禁；当前状态是“验收已定义、尚未实施”，因此未创建重复 issue。
-- 将 [#12](https://github.com/lyty1997/DocRestore-pro/issues/12) 从已淘汰的 Windows 原生
+- 将 [#12](https://github.com/lyty1997/Muse-Wiki/issues/12) 从已淘汰的 Windows 原生
   Paddle/llama.cpp spike 校准为 W0 WSL2 GPU 可行性与同机 benchmark；加入本机可先完成的 runner
   清单和最终 90% 吞吐、1.15 倍 P95 门禁，明确现有 Linux VM 数据不能关闭 W0。
-- 将 [#13](https://github.com/lyty1997/DocRestore-pro/issues/13) 更新为当前已确认的“Windows 外壳 +
+- 将 [#13](https://github.com/lyty1997/Muse-Wiki/issues/13) 更新为当前已确认的“Windows 外壳 +
   托管 WSL2 Linux 运行时”Epic，并挂接 W0–W5 路线、依赖与最终产品验收。
-- 新建 [#46 W1 Linux 生产 runtime](https://github.com/lyty1997/DocRestore-pro/issues/46)，由 #10 阻塞；
+- 新建 [#46 W1 Linux 生产 runtime](https://github.com/lyty1997/Muse-Wiki/issues/46)，由 #10 阻塞；
   验收覆盖 `runtime-host`、静态 SPA、固定数据根、脱离源码 checkout 启动和无孤儿进程。
-- 新建 [#48 W2 可复现 WSL/staging artifact](https://github.com/lyty1997/DocRestore-pro/issues/48)，由
+- 新建 [#48 W2 可复现 WSL/staging artifact](https://github.com/lyty1997/Muse-Wiki/issues/48)，由
   #46 阻塞；技术构建可在内部推进，但对外分发继续受 C0 控制。
-- 新建 [#47 C0 商业发行生效门](https://github.com/lyty1997/DocRestore-pro/issues/47)，统一跟踪权属、
+- 新建 [#47 C0 商业发行生效门](https://github.com/lyty1997/Muse-Wiki/issues/47)，统一跟踪权属、
   依赖/模型锁、许可证 allowlist、真实 artifact SBOM、EULA、签名和逐文件复核。
-- 新建 [#49 商业验证 v0](https://github.com/lyty1997/DocRestore-pro/issues/49)，跟踪 ICP 假设、权利
+- 新建 [#49 商业验证 v0](https://github.com/lyty1997/Muse-Wiki/issues/49)，跟踪 ICP 假设、权利
   清晰演示、定向触达、访谈和付费试点信号；C0 前不分发 Pro 二进制或处理真实敏感客户材料。
-- 新建 [#50 离线备份与无 Actions 同步](https://github.com/lyty1997/DocRestore-pro/issues/50)，跟踪
+- 新建 [#50 离线备份与无 Actions 同步](https://github.com/lyty1997/Muse-Wiki/issues/50)，跟踪
   `git bundle`、第二位置恢复演练、ignored benchmark 原始证据独立备份和本地质量门禁。
 
 **验证与边界**：

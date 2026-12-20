@@ -5,8 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Wiki 暂存与录入详细设计
 
-本文落实 [#172 开工条件](https://github.com/lyty1997/DocRestore-pro/issues/172) 与
-[#173 暂存和准入](https://github.com/lyty1997/DocRestore-pro/issues/173)。
+本文落实 [#172 开工条件](https://github.com/lyty1997/Muse-Wiki/issues/172) 与
+[#173 暂存和准入](https://github.com/lyty1997/Muse-Wiki/issues/173)。
 适用于[个人工作台](personal-library-product.md#163-电脑端-wiki-已确认决策)。
 下面的库表和接口为交付约定，已验证范围见 [#173 验收记录](wiki-admission-acceptance.md)。
 
@@ -43,7 +43,7 @@ A4 用一份直入文本和一份已交付成稿打通固定版本回读。阅�
 **A2 的输出**为有序单元清单。每一项记录输入类型、可核实的来源身份、阅读快照摘要、转换记录、
 告警、处理策略版本和候选文件。文件记录角色、类型、长度、摘要、可保留性、可用目的及缺失原因。
 文档原件、处理图、正文附件、对照文字分列。文本文件保留编码和换行映射，粘贴文本以实际收到的
-字符串为准。扩展输入 [#179](https://github.com/lyty1997/DocRestore-pro/issues/179) 分导出包、照片组、
+字符串为准。扩展输入 [#179](https://github.com/lyty1997/Muse-Wiki/issues/179) 分导出包、照片组、
 PDF 和 PPTX 验收，各自交付同一清单。处理前确定策略，不能在生成暂存预览时才决定是否允许外发。
 
 **任务交接。** 使用 TaskManager 现有输出前缀占用集合协调编辑、重跑与删除。仅接收终态、
@@ -528,7 +528,7 @@ Markdown 和两组勘误变体。用[输入检查](../../tests/output/test_wiki_
 | 表格单独成片，长注为同一数据行的备注列 | 7 | 31 | 2 |
 
 若正序插入，第二行实验也可能恰好把勘误排在末位。倒序对照排除了这种假象。样例测试核对
-备注、主体和原值的位置，并在 FTS5 中重现表内备注的末位及分差。执行 [R4](https://github.com/lyty1997/DocRestore-pro/issues/214)
+备注、主体和原值的位置，并在 FTS5 中重现表内备注的末位及分差。执行 [R4](https://github.com/lyty1997/Muse-Wiki/issues/214)
 时还须在实际分词、精确字段与融合配置下验证名次。
 
 ### 7.3 三类互不替代的预算反例
@@ -549,16 +549,16 @@ S 为 #172。表中代码对应 [#171 的原生子项](wiki-rag-verification.md)
 
 | 单元 | 交付结果 | 直接前置 | 验收留证 |
 |---|---|---|---|
-| [A1a · #187](https://github.com/lyty1997/DocRestore-pro/issues/187) | 为资料库建立独立启动、迁移与身份检查 | S | 真实服务启停结果、迁移前后摘要和授权矩阵 |
-| [A1b · #188](https://github.com/lyty1997/DocRestore-pro/issues/188) | 耐久发布内容对象并按引用回收 | A1a | 各中断点的对象、引用、租约及实际占用对账 |
-| [A2t · #189](https://github.com/lyty1997/DocRestore-pro/issues/189) | 接收 Markdown、TXT 和粘贴文本 | A1b | 原始与阅读字节映射、缺件及清理记录 |
-| [A2d · #190](https://github.com/lyty1997/DocRestore-pro/issues/190) | 从任务逐项取得已交付的文档与 PPT | A1b | 真实结果和 JSON 对照、交付状态表与编辑竞态记录 |
-| [A2c · #191](https://github.com/lyty1997/DocRestore-pro/issues/191) | 按子文档固定代码文件与行映射 | A2d | 子项索引与字节摘要、定位等级及失败清单 |
-| [A3 · #192](https://github.com/lyty1997/DocRestore-pro/issues/192) | 发布暂存并在工作台完成处置和到期提醒 | A2t | 时钟边界、实际下载、浏览器状态及数据库计数 |
-| [A5 · #193](https://github.com/lyty1997/DocRestore-pro/issues/193) | 生成带原文字节位置的阅读块与表格锚点 | A2t、A2d | 快照切片往返、原表与展开网格对照 |
-| [A4 · #194](https://github.com/lyty1997/DocRestore-pro/issues/194) | 让确认录入、追加版本与回执原子生效 | A3、A5 | 双连接并发轨迹、回执、版本和对象对账、浏览器结果 |
-| [A6a · #195](https://github.com/lyty1997/DocRestore-pro/issues/195) | 联验各类准入与删源后的即时停读 | A4、A2c | 来源生命周期矩阵、真实文件与数据库残留检查 |
-| [A6b · #196](https://github.com/lyty1997/DocRestore-pro/issues/196) | 从备份恢复并防止已删除资料重新出现 | A6a | 独立恢复目录的清单对账与重新启动实测 |
+| [A1a · #187](https://github.com/lyty1997/Muse-Wiki/issues/187) | 为资料库建立独立启动、迁移与身份检查 | S | 真实服务启停结果、迁移前后摘要和授权矩阵 |
+| [A1b · #188](https://github.com/lyty1997/Muse-Wiki/issues/188) | 耐久发布内容对象并按引用回收 | A1a | 各中断点的对象、引用、租约及实际占用对账 |
+| [A2t · #189](https://github.com/lyty1997/Muse-Wiki/issues/189) | 接收 Markdown、TXT 和粘贴文本 | A1b | 原始与阅读字节映射、缺件及清理记录 |
+| [A2d · #190](https://github.com/lyty1997/Muse-Wiki/issues/190) | 从任务逐项取得已交付的文档与 PPT | A1b | 真实结果和 JSON 对照、交付状态表与编辑竞态记录 |
+| [A2c · #191](https://github.com/lyty1997/Muse-Wiki/issues/191) | 按子文档固定代码文件与行映射 | A2d | 子项索引与字节摘要、定位等级及失败清单 |
+| [A3 · #192](https://github.com/lyty1997/Muse-Wiki/issues/192) | 发布暂存并在工作台完成处置和到期提醒 | A2t | 时钟边界、实际下载、浏览器状态及数据库计数 |
+| [A5 · #193](https://github.com/lyty1997/Muse-Wiki/issues/193) | 生成带原文字节位置的阅读块与表格锚点 | A2t、A2d | 快照切片往返、原表与展开网格对照 |
+| [A4 · #194](https://github.com/lyty1997/Muse-Wiki/issues/194) | 让确认录入、追加版本与回执原子生效 | A3、A5 | 双连接并发轨迹、回执、版本和对象对账、浏览器结果 |
+| [A6a · #195](https://github.com/lyty1997/Muse-Wiki/issues/195) | 联验各类准入与删源后的即时停读 | A4、A2c | 来源生命周期矩阵、真实文件与数据库残留检查 |
+| [A6b · #196](https://github.com/lyty1997/Muse-Wiki/issues/196) | 从备份恢复并防止已删除资料重新出现 | A6a | 独立恢复目录的清单对账与重新启动实测 |
 
 ### 8.1 服务与存储
 
