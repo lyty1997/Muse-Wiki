@@ -23,7 +23,7 @@ This file contains material from the public DocRestore baseline at
 DocRestore Pro modified this file after 2026-07-03.
 -->
 
-# DocRestore 系统架构
+# Muse-Wiki 系统架构与 DocRestore 引擎
 
 > 本文描述**当前已实现的文档还原引擎**，不把规划能力写成现状。已确认的个人移动图书馆目标、相册与
 > 本地后台双路、暂存/显式入库、资料库领域和引用式问答边界见
@@ -362,14 +362,15 @@ docrestore/
   交付范围，删除新任务不会把目录交还给旧任务。原件随正文提供同版依据，缺失时保留正文。
   实施、审查与实测范围见 [#173 验收记录](wiki-admission-acceptance.md)。
 - **2026-12-16 首版边界**　暂搁 Android 开发，[电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md)已定稿，
-  按 [#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 分期验收。
+  按 [#171](https://github.com/lyty1997/Muse-Wiki/issues/171) 分期验收。
   单用户实例共享资料和索引，主题库负责分类。工作台复用现有图文联动，在有可比底稿时逐字高亮差异。
   已有结果和直接文档共用暂存、原件对照、显式准入和来源版本。直入文档先确定处理策略再调用 Pipeline。
   检索服务在各路召回前统一解析 `##` 标签与显式范围，后续取证和反链沿用本轮范围并复核权限。
   [暂存与录入详细设计](wiki-rag-admission.md)区分短期上传、已发布暂存和长期引用。录入后可自动
   建议分类和关联，用户采纳后才生效。[阅读与主题](wiki-rag-reading.md)提供固定位置和生成依赖，
   [检索](wiki-rag-retrieval.md)统一候选范围与取证，[Agent 和模型适配](wiki-rag-integration.md)
-  按目的核验交付。遵循 [W1–W34](personal-library-product.md#164-电脑端首版冻结清单)，第三方 Agent
+  按目的核验交付。遵循 [W1–W34](personal-library-product.md#164-电脑端首版冻结清单)
+  和 [W35–W42](personal-library-product.md#165-muse-wiki-产品与检索决定)，第三方 Agent
   通过 CLI 和 Skill 查阅普通资料、提交待审成果。深度研究在宿主侧执行。后续能力按[验收总表](wiki-rag-verification.md)复核。
 - **目标产品已调整（2026-08-24，尚未实现）**：现有 Task/Pipeline 将下沉为高保真处理 Core，其上新增
   持久捕获会话、Staging、Library/Source/Revision、搜索索引和引用式问答。每次移动快门保存系统相册
@@ -384,6 +385,29 @@ docrestore/
 - **PDF 输入支持（Epic A）**：PDF 逐页渲染（pypdfium2）→ 复用现有 OCR→去重→精修链路，一个 PDF = 一篇文档；摄取入口渲染、单 PDF 落根命中快路、多 PDF 分子目录；设计见 [pdf-mode.md](pdf-mode.md)。
 - **PPTX 输入支持（#6）**：PPTX 通过 `python-pptx` 直接解析为 Markdown + images/，不新增第四种处理模式、不进入 OCR；单 PPTX 落根，多 PPTX 分子目录；设计见 [pptx-input.md](pptx-input.md)。
 - 前端多文档结果展示已落地基础导航；后续可补真实 fixture 的端到端视觉验证
+
+### 6.1 Muse-Wiki 与 DocRestore
+
+[产品决定 W35–W42](personal-library-product.md#165-muse-wiki-产品与检索决定)适用于同仓协作与统一安装。
+开发、修复与跨端联验只在 Muse-Wiki 进行。保留 `docrestore` 包名、现有命令和独立转换入口。
+同一工作台可以只做文档还原，关闭资料库后原有转换仍须可用。模块可以独立调度模型和进程。
+
+| 责任方 | 输入、输出及禁止的依赖 |
+|---|---|
+| Capture | Android 直接调 Camera，拥有会话、页序、系统相册与加密待传状态。离开配对局域网只排队，结束意图和全部页面到达后才出文。相册和队列分别报告，保密场景沿用 Q6 |
+| DocRestore | 按处理策略还原、去重、脱敏、渲染。输出可验证的成稿、质量与缺件清单、获准附件和定位依据。引擎及转换界面可独立构建，不反向导入 Library、Wiki、图或向量 |
+| 应用装配与输入适配器 | 主应用挂载转换和资料库入口。任务适配器限时持有交付物，封装 TaskManager、输出布局与版本复核。文本等直入适配器不启动 OCR。统一在此处理失败与重试 |
+| Library | 暂存持有独立快照。确认时复核内容、权限、策略和交付身份，原子建立来源、修订、块及锚点。确认前不建索引。已录入的内容不依赖任务目录存活 |
+| Wiki、图谱、检索与问答 | 共享修订、授权和关系版本。图谱与图检索共用已发布关系，浏览按次展开，检索有跳数和候选预算。外部 Agent 仅经受限服务接入 |
+
+**拆分验收。** 当前 `api/app.py`、`frontend/src/App.tsx` 装配两种入口，`library/delivery.py`
+与 `admission.py` 仍依赖任务交付检查。提取转换入口时须把依赖留在上游适配器，保留
+[提交时复核](wiki-rag-admission.md#52-一次决定如何提交)。预览后重跑并覆盖目录须拒绝旧决定，
+录入成功后删任务仍能按原版本读取。用不含知识库模块的干净目录验证转换，同一批合成输入在
+完整产品与独立工具上比对正文、页序、配图、失败和脱敏标记。再用关闭 OCR 的直入文本反向验证解耦。
+独立构建与[下游交付](commercial-boundary.md#单向交付范围)均不阻塞桌面 Wiki 首版。
+由 [#260](https://github.com/lyty1997/Muse-Wiki/issues/260) 独立跟踪。DR1 #261 分离装配和适配器，
+DR2 #262 依赖 DR1 与 #143，验证 Web、Python、CLI、API。DR3 #263 依赖 DR2，只输出可审查的候选及差异清单。
 
 ## 7. 相关文档
 

@@ -23,12 +23,14 @@ This file contains material from the public DocRestore baseline at
 DocRestore Pro modified this file after 2026-07-03.
 -->
 
-# DocRestore 文档索引
+# Muse-Wiki 文档索引
 
 ## 项目概述
 
-**2026-12-16 首版**　暂搁 Android 开发，[电脑端 Wiki 资料库与引用式 RAG](wiki-rag.md)按 [W1–W34](personal-library-product.md#164-电脑端首版冻结清单)冻结。
-[#171](https://github.com/lyty1997/DocRestore-pro/issues/171) 的[任务与验收总表](wiki-rag-verification.md)
+**2026-12-20 首版**　[产品决定 W35–W42](personal-library-product.md#165-muse-wiki-产品与检索决定)补充 W1–W34，
+统一安装，内置 DocRestore。见[局部图谱与审核](wiki-rag-reading.md#3-聚类审核与局部图谱)、
+[图文查询](wiki-rag-retrieval.md#4-本地向量)和[独立还原交付](commercial-boundary.md#单向交付范围)。Android 仍暂停。
+[#171](https://github.com/lyty1997/Muse-Wiki/issues/171) 的[任务与验收总表](wiki-rag-verification.md)
 串起[暂存录入](wiki-rag-admission.md)、[阅读校对与主题](wiki-rag-reading.md)、
 [全文与图向量检索](wiki-rag-retrieval.md)、[Agent、输入、问答与草稿](wiki-rag-integration.md)。
 [#173 验收记录](wiki-admission-acceptance.md)列出桌面暂存与准入的实测范围。

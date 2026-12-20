@@ -3,7 +3,23 @@ SPDX-FileCopyrightText: 2026 lyty1997
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# DocRestore 开源许可与历史商业边界
+# Muse-Wiki 与 DocRestore 开源许可及历史商业边界
+
+## 单向交付范围
+
+**2026-12-20**　原 DocRestore-pro 已更名为 [Muse-Wiki](https://github.com/lyty1997/Muse-Wiki)，
+保留原仓库和历史。它是完整产品和还原引擎的唯一开发仓。以下历史 §5.1 的冻结策略更新为单向、
+按需交付。下游 [DocRestore](https://github.com/lyty1997/DocRestore) 不独立迭代，问题回上游修复。
+仓库可见性、源码许可和发布授权分别处理。改名、修改本设计和创建任务均不授权对外发布。
+
+1. 固定上游提交和下游基线，只选转换代码、必要依赖、Web 转换工作台、Python 接口、CLI、API、
+   对应测试、构建和使用说明。排除采集 App、资料库、Wiki、图谱、知识库 Agent、内部资料和用户内容。
+   不合并整个开发分支，不配置自动同步，不把公开仓设为主仓的推送目标。
+2. 在隔离目录生成可复查的差异清单，核对第三方材料、模型、版权和修改声明。未明来源、缺失依赖、
+   凭据或输出越界均阻止交付。没选中的历史、内部提交信息及配置也不得随包输出。
+3. 按[独立构建条件](architecture.md#61-muse-wiki-与-docrestore)做干净安装、测试与回归。
+   记录上游版本、筛选规则、目标基线、文件摘要和验证结论。下游基线若漂移则重新比较。
+   只有另获当次公开授权才可向下游发送候选变更。验证失败回上游修复，保留下游既有历史。
 
 > **现行决定（2026-12-02）**：持权人决定将 DocRestore Pro 的首方代码和文档按与原
 > DocRestore 相同的 Apache License 2.0 授权，许可证正文见 [LICENSE](../../LICENSE)。

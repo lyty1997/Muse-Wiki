@@ -13,10 +13,10 @@ SPDX-License-Identifier: Apache-2.0
 
 | 单元 | 交付结果 | 直接前置 | 验收留证 |
 |---|---|---|---|
-| [E1 · #216](https://github.com/lyty1997/DocRestore-pro/issues/216) | 按操作签发与撤销专用授权 | R2 | 普通、敏感与撤销对照 |
-| [E2 · #217](https://github.com/lyty1997/DocRestore-pro/issues/217) | 同机 CLI 查询与提交待审内容 | E1、R4 | 进程退出码、分页、回执与零正式写入 |
-| [E3 · #218](https://github.com/lyty1997/DocRestore-pro/issues/218) | 真实 Codex 直接调用 CLI 对账 | E2、R5、B13、B24 | 锚点、建议、底稿隔离和授权变更 |
-| [E4 · #219](https://github.com/lyty1997/DocRestore-pro/issues/219) | 干净环境发现并使用 Skill | E2、R5 | 安装、调用、失效、移除与服务端拒绝 |
+| [E1 · #216](https://github.com/lyty1997/Muse-Wiki/issues/216) | 按操作签发与撤销专用授权 | R2 | 普通、敏感与撤销对照 |
+| [E2 · #217](https://github.com/lyty1997/Muse-Wiki/issues/217) | 同机 CLI 查询与提交待审内容 | E1、R4 | 进程退出码、分页、回执与零正式写入 |
+| [E3 · #218](https://github.com/lyty1997/Muse-Wiki/issues/218) | 真实 Codex 直接调用 CLI 对账 | E2、R5、B13、B24 | 锚点、建议、底稿隔离和授权变更 |
+| [E4 · #219](https://github.com/lyty1997/Muse-Wiki/issues/219) | 干净环境发现并使用 Skill | E2、R5 | 安装、调用、失效、移除与服务端拒绝 |
 
 ### 1.1 发证、查询与撤销
 
@@ -31,6 +31,10 @@ operations, expires_at, status` 及批准时允许的来源修订和主题修订
 用途、操作和版本检查。保密或仅本机资料即使面对本机 Agent 也拒绝，含依赖它们的段落和标题。
 禁止取回暂存、底稿、原始附件，禁止代为确认、覆盖、发布、删除或改权。撤销不能追回已交付内容。
 宿主如能独立读取主人文件或凭据，CLI 授权无法隔离该访问，敏感环境不启用接入。
+
+**主仓边界**　`docrestore wiki` 只随 Muse-Wiki 提供，独立 DocRestore 保留转换与脱敏入口。
+外部 Agent 可根据新证据决定下一轮查询，受授权上限与用户所选范围约束。查询图片、插图像素和原件
+不随文字 CLI 交付。工作台完整逻辑路径只含可见层级，CLI 仍只返回获准证据和可重新验证的定位。
 
 **E2**　`docrestore wiki <命令> --json` 用受限身份访问已有 FastAPI 服务。`--help` 展示参数与错误。
 标准输出只含单个 JSON 对象。成功退出 0，含合法空结果。失败非零并带稳定 `code`，区分参数、
@@ -76,11 +80,16 @@ Skill 只提供用法、保留范围、逐项引用、资料不足处理和提�
 
 | 单元 | 交付结果 | 直接前置 | 验收留证 |
 |---|---|---|---|
-| [D1 · #220](https://github.com/lyty1997/DocRestore-pro/issues/220) | 按文件种类分派批次并在处理前固定策略 | A4 | 模拟调度入参、逐项状态、调用计数和清理对账 |
-| [D2 · #221](https://github.com/lyty1997/DocRestore-pro/issues/221) | 导入导出包、JSON 和配图 Markdown | D1、A6a | 真实导出器往返、包内外清单和缺件对照 |
-| [D3 · #222](https://github.com/lyty1997/DocRestore-pro/issues/222) | 按顺序接入照片组和屏拍 PPT | D1、A6a | 真实适配器、OCR 执行、顺序与图文定位证据 |
-| [D4 · #223](https://github.com/lyty1997/DocRestore-pro/issues/223) | 逐份接入 PDF 并核对本机处理边界 | D1 | 进程与目标观测、页序映射及重试清单 |
-| [D5 · #224](https://github.com/lyty1997/DocRestore-pro/issues/224) | 区分 PPTX 直解析和幻灯片预览状态 | D1 | 解析与渲染状态、OCR 计数及重启回读证据 |
+| [D1 · #220](https://github.com/lyty1997/Muse-Wiki/issues/220) | 按文件种类分派批次并在处理前固定策略 | A4 | 模拟调度入参、逐项状态、调用计数和清理对账 |
+| [D2 · #221](https://github.com/lyty1997/Muse-Wiki/issues/221) | 导入导出包、JSON 和配图 Markdown | D1、A6a | 真实导出器往返、包内外清单和缺件对照 |
+| [D3 · #222](https://github.com/lyty1997/Muse-Wiki/issues/222) | 按顺序接入照片组和屏拍 PPT | D1、A6a | 真实适配器、OCR 执行、顺序与图文定位证据 |
+| [D4 · #223](https://github.com/lyty1997/Muse-Wiki/issues/223) | 逐份接入 PDF 并核对本机处理边界 | D1 | 进程与目标观测、页序映射及重试清单 |
+| [D5 · #224](https://github.com/lyty1997/Muse-Wiki/issues/224) | 区分 PPTX 直解析和幻灯片预览状态 | D1 | 解析与渲染状态、OCR 计数及重启回读证据 |
+
+**输入演进**　直入文本与配图 Markdown 不需要发起 OCR；PDF、照片等按需走内置还原。
+网页、电子书新格式、代码仓库、音视频和项目资料按需另立适配器，遵守来源身份、内容清单、
+顺序、质量、授权与原文定位契约。缺证据只能标记已证明的层级。不得自动抓取，接入后仍先暂存。
+Agent 新资料走 E2 的独立待审路径。这些后续适配器不增加 D1–D5 的发布阻塞。
 
 ### 2.1 先确定目的地，再启动处理
 
@@ -133,10 +142,10 @@ Skill 只提供用法、保留范围、逐项引用、资料不足处理和提�
 
 | 单元 | 交付结果 | 直接前置 | 验收留证 |
 |---|---|---|---|
-| [F11 · #225](https://github.com/lyty1997/DocRestore-pro/issues/225) | 把问答模型与精修配置分开并核查实际发送内容 | R2 | 合成传输捕获、调用次数及取消后状态 |
-| [F12 · #226](https://github.com/lyty1997/DocRestore-pro/issues/226) | 验证逐项引文、事实与可复算的数值 | R4 | 逐主张的事实、原文字节、校验结果和拒答原因 |
-| [F13 · #227](https://github.com/lyty1997/DocRestore-pro/issues/227) | 在工作台完成真实本地模型的引用问答 | F11、F12、R5 | 模型身份、本机路径、真实交互与失败注入结果 |
-| [F14 · #228](https://github.com/lyty1997/DocRestore-pro/issues/228) | 独立验收获准云端模型与禁止外发路径 | F11、F12、R5 | 授权范围、目标及模型身份、脱敏调用计数和引文核验 |
+| [F11 · #225](https://github.com/lyty1997/Muse-Wiki/issues/225) | 把问答模型与精修配置分开并核查实际发送内容 | R2 | 合成传输捕获、调用次数及取消后状态 |
+| [F12 · #226](https://github.com/lyty1997/Muse-Wiki/issues/226) | 验证逐项引文、事实与可复算的数值 | R4 | 逐主张的事实、原文字节、校验结果和拒答原因 |
+| [F13 · #227](https://github.com/lyty1997/Muse-Wiki/issues/227) | 在工作台完成真实本地模型的引用问答 | F11、F12、R5 | 模型身份、本机路径、真实交互与失败注入结果 |
+| [F14 · #228](https://github.com/lyty1997/Muse-Wiki/issues/228) | 独立验收获准云端模型与禁止外发路径 | F11、F12、R5 | 授权范围、目标及模型身份、脱敏调用计数和引文核验 |
 
 ### 3.1 调用和交付
 
@@ -204,12 +213,16 @@ F11 使用固定的合成证据清单和可观测传输，验证发送与取消�
 
 | 单元 | 交付结果 | 直接前置 | 验收留证 |
 |---|---|---|---|
-| [F21 · #229](https://github.com/lyty1997/DocRestore-pro/issues/229) | 按选区生成草稿并逐项审批 | B24、B11 | 指纹对照、并发审批回执与发布前后差异 |
-| [F22 · #230](https://github.com/lyty1997/DocRestore-pro/issues/230) | 从真实问答和选区生成带全部依赖的主题修订 | F21、F13 | 真实模型输入依赖、审批与多级失效对照 |
-| [F23 · #231](https://github.com/lyty1997/DocRestore-pro/issues/231) | 让已启用的后台主题更新生成待审草稿 | F21、F11 | 提交与认领时序、调用计数、重启后的审批状态 |
+| [F21 · #229](https://github.com/lyty1997/Muse-Wiki/issues/229) | 按选区生成草稿并逐项审批 | B24、B11 | 指纹对照、并发审批回执与发布前后差异 |
+| [F22 · #230](https://github.com/lyty1997/Muse-Wiki/issues/230) | 从真实问答和选区生成带全部依赖的主题修订 | F21、F13 | 真实模型输入依赖、审批与多级失效对照 |
+| [F23 · #231](https://github.com/lyty1997/Muse-Wiki/issues/231) | 让已启用的后台主题更新生成待审草稿 | F21、F11 | 提交与认领时序、调用计数、重启后的审批状态 |
 
 F21 按主题及影响汇总，展开逐项差异。批量确认只覆盖明确选中的 ID 与版本。外部草稿复用此入口，
 以受控提案验证旧基版、伪造引用及只采纳一项，V2 再接 E2。保留 AI 身份和原始依据，采纳不改变知识性质。
+
+K2 与 K6 共享 F21 的选择、授权和审批事务。保存逐项可追溯的批次与组决定，
+K3 用补偿修订保护手改，详见[聚类审核](wiki-rag-reading.md#3-聚类审核与局部图谱)。
+G26 能给出图像命中的出处；检索许可不允许把图片直接传给问答模型，不能用相似度推断数字。
 
 **F21**　从手工选区入手，先以固定提议实现审批。请求幂等键和生成指纹分开。前者按所有者、
 操作和请求键唯一，同键异参拒绝。后者覆盖触发方式、目标主题和基版、有序选区及位置、意图、

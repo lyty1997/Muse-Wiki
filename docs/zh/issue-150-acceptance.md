@@ -9,12 +9,12 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 现状和范围
 
-查阅 [#150](https://github.com/lyty1997/DocRestore-pro/issues/150) 正文及 GitHub 原生关系后确认，
-其父项是 [#144](https://github.com/lyty1997/DocRestore-pro/issues/144)。拆分前 #150 没有原生子项或
+查阅 [#150](https://github.com/lyty1997/Muse-Wiki/issues/150) 正文及 GitHub 原生关系后确认，
+其父项是 [#144](https://github.com/lyty1997/Muse-Wiki/issues/144)。拆分前 #150 没有原生子项或
 直接阻塞关系，正文 16 条验收中 6 条勾选。下面的原条目按拆分时的正文顺序编号。
 
 拆分后逐项回读了 18 个子项的父项、正文、直接前置和后继。33 条直接阻塞关系分为六层，
-无环且无冗余依赖。先完成 [#153](https://github.com/lyty1997/DocRestore-pro/issues/153)，
+无环且无冗余依赖。先完成 [#153](https://github.com/lyty1997/Muse-Wiki/issues/153)，
 第二层的九项即可并行，之后各支线仅等待表中所列前置。末两层分别负责汇总评测和决定放行。
 各层可以交叉推进，不需要按层统一等待。
 
@@ -48,19 +48,19 @@ V 必须收到两份结论。只有原条款与可核查记录明确排除的样
 
 | 代号 | 对应原条目 | 直接依赖 | 验收结果 | 原生子项 |
 |---|---|---|---|---|
-| S 对照口径 | 7、10、16 | 无 | 固定输入与批次清单、基线、逐页记录格式和错误分类。用一组同轮记录验证可以定位最早出现差异的阶段。逐组列缺件，不等待所有样本齐备 | [#153](https://github.com/lyty1997/DocRestore-pro/issues/153) |
-| T1、T2、T3 原照标注 | 7、8、12 | S | 分别核对 1–18、19–35、36–52 页。边界归后一页，分别负责 17、17、17 对。纳入 8/9、10/11、35/36 和曾实际归并的边界，记录每页及每个边界的结论和不确定处 | [#154](https://github.com/lyty1997/DocRestore-pro/issues/154)、[#155](https://github.com/lyty1997/DocRestore-pro/issues/155)、[#156](https://github.com/lyty1997/DocRestore-pro/issues/156) |
-| D 文档首尾对齐 | 9、11、12、13、15 | S | 固定已知重拍与相似独立记录，逐处判定截断、错字、拆行、空白和字段冲突。证据充分的重叠只留一次；两边均截断的字符不补写，仍可见的内容不丢失 | [#157](https://github.com/lyty1997/DocRestore-pro/issues/157) |
-| I 表格和图示 | 8、9、13 | S | 单独对照重复表头、跨页行、独立同图及带截断的重拍图。核对数量、引用和排列，含 4/5 页。不能确认的图保留并列明原因 | [#158](https://github.com/lyty1997/DocRestore-pro/issues/158) |
-| R 重复判别 | 14 | S | 对有来源标注的精确循环、近似循环和重复段落分别记录正确处理、误删及待核对数。合法长串、代码、链接和表格为反例，未经证实的重复保留并报告 | [#159](https://github.com/lyty1997/DocRestore-pro/issues/159) |
-| RD、RC、RP 消费者回归 | 2、14 | R | 同一判别规则分别验文档正文、代码 `text_lines` 与组装结果、PPT 文字与版面区域。各自有可重放的正反例、告警及数量对照，不用页面字符串替代下游结果 | [#160](https://github.com/lyty1997/DocRestore-pro/issues/160)、[#161](https://github.com/lyty1997/DocRestore-pro/issues/161)、[#162](https://github.com/lyty1997/DocRestore-pro/issues/162) |
-| K 代码栏真实对照 | 1、3、4 | S | 固定同一输入，对照整图、原像素栏和增强栏。按可追溯原照核对行、字符、缩进、位置、组装与耗时。现有差异候选不得折算为准确率，保留二次栏 OCR 默认关闭 | [#163](https://github.com/lyty1997/DocRestore-pro/issues/163) |
-| P 幻灯片区域 | 5 | S | 分别核验同页独立同文、同一区域重复识别、跨页同文。对照文本、区域、顺序和页归属，和公共清洗回归分开 | [#164](https://github.com/lyty1997/DocRestore-pro/issues/164) |
-| F 自然分页与重叠 PDF | 6 | S | 固定自然分页和确有重叠的两组输入。页眉、表头及独立正文完整保留，证据充分的重拍正确归并。仅自然分页样本通过不足以关闭此项 | [#165](https://github.com/lyty1997/DocRestore-pro/issues/165) |
-| A52 全篇复核 | 7、8、9、11 | T1、T2、T3、D、I、RD | 用同一候选版本核对全部 52 页与 51 个边界。对每个问题回查归并输出，分列可辨遗漏、错拼、虚增、误删、残余重复和不可判定范围 | [#166](https://github.com/lyty1997/DocRestore-pro/issues/166) |
-| A20、A152 其他完整样本 | 7、8、9 | D、I、RD | 先按原条款核查原照和同轮对应，逐份记录适用性。纳入后各验 20 页与 19 个边界、152 页与 151 个边界。缺件保持待核，不能默认为不适用 | [#167](https://github.com/lyty1997/DocRestore-pro/issues/167)、[#168](https://github.com/lyty1997/DocRestore-pro/issues/168) |
-| V 同批前后对照 | 10、11、14、15 | A52、A20、A152、RC、RP、K、P、F | 同口径汇总各支线，逐类列出两版的遗漏、误删、循环、残余重复及位置，区分合成和真实结果。任何失败保留定位和对应修复项 | [#169](https://github.com/lyty1997/DocRestore-pro/issues/169) |
-| G #150 放行 | 1–16 | V | 核验下列放行条件和既有证据，向 #144 单独交付跨页来源对齐结论。缺项或 FAIL 保持开放 | [#170](https://github.com/lyty1997/DocRestore-pro/issues/170) |
+| S 对照口径 | 7、10、16 | 无 | 固定输入与批次清单、基线、逐页记录格式和错误分类。用一组同轮记录验证可以定位最早出现差异的阶段。逐组列缺件，不等待所有样本齐备 | [#153](https://github.com/lyty1997/Muse-Wiki/issues/153) |
+| T1、T2、T3 原照标注 | 7、8、12 | S | 分别核对 1–18、19–35、36–52 页。边界归后一页，分别负责 17、17、17 对。纳入 8/9、10/11、35/36 和曾实际归并的边界，记录每页及每个边界的结论和不确定处 | [#154](https://github.com/lyty1997/Muse-Wiki/issues/154)、[#155](https://github.com/lyty1997/Muse-Wiki/issues/155)、[#156](https://github.com/lyty1997/Muse-Wiki/issues/156) |
+| D 文档首尾对齐 | 9、11、12、13、15 | S | 固定已知重拍与相似独立记录，逐处判定截断、错字、拆行、空白和字段冲突。证据充分的重叠只留一次；两边均截断的字符不补写，仍可见的内容不丢失 | [#157](https://github.com/lyty1997/Muse-Wiki/issues/157) |
+| I 表格和图示 | 8、9、13 | S | 单独对照重复表头、跨页行、独立同图及带截断的重拍图。核对数量、引用和排列，含 4/5 页。不能确认的图保留并列明原因 | [#158](https://github.com/lyty1997/Muse-Wiki/issues/158) |
+| R 重复判别 | 14 | S | 对有来源标注的精确循环、近似循环和重复段落分别记录正确处理、误删及待核对数。合法长串、代码、链接和表格为反例，未经证实的重复保留并报告 | [#159](https://github.com/lyty1997/Muse-Wiki/issues/159) |
+| RD、RC、RP 消费者回归 | 2、14 | R | 同一判别规则分别验文档正文、代码 `text_lines` 与组装结果、PPT 文字与版面区域。各自有可重放的正反例、告警及数量对照，不用页面字符串替代下游结果 | [#160](https://github.com/lyty1997/Muse-Wiki/issues/160)、[#161](https://github.com/lyty1997/Muse-Wiki/issues/161)、[#162](https://github.com/lyty1997/Muse-Wiki/issues/162) |
+| K 代码栏真实对照 | 1、3、4 | S | 固定同一输入，对照整图、原像素栏和增强栏。按可追溯原照核对行、字符、缩进、位置、组装与耗时。现有差异候选不得折算为准确率，保留二次栏 OCR 默认关闭 | [#163](https://github.com/lyty1997/Muse-Wiki/issues/163) |
+| P 幻灯片区域 | 5 | S | 分别核验同页独立同文、同一区域重复识别、跨页同文。对照文本、区域、顺序和页归属，和公共清洗回归分开 | [#164](https://github.com/lyty1997/Muse-Wiki/issues/164) |
+| F 自然分页与重叠 PDF | 6 | S | 固定自然分页和确有重叠的两组输入。页眉、表头及独立正文完整保留，证据充分的重拍正确归并。仅自然分页样本通过不足以关闭此项 | [#165](https://github.com/lyty1997/Muse-Wiki/issues/165) |
+| A52 全篇复核 | 7、8、9、11 | T1、T2、T3、D、I、RD | 用同一候选版本核对全部 52 页与 51 个边界。对每个问题回查归并输出，分列可辨遗漏、错拼、虚增、误删、残余重复和不可判定范围 | [#166](https://github.com/lyty1997/Muse-Wiki/issues/166) |
+| A20、A152 其他完整样本 | 7、8、9 | D、I、RD | 先按原条款核查原照和同轮对应，逐份记录适用性。纳入后各验 20 页与 19 个边界、152 页与 151 个边界。缺件保持待核，不能默认为不适用 | [#167](https://github.com/lyty1997/Muse-Wiki/issues/167)、[#168](https://github.com/lyty1997/Muse-Wiki/issues/168) |
+| V 同批前后对照 | 10、11、14、15 | A52、A20、A152、RC、RP、K、P、F | 同口径汇总各支线，逐类列出两版的遗漏、误删、循环、残余重复及位置，区分合成和真实结果。任何失败保留定位和对应修复项 | [#169](https://github.com/lyty1997/Muse-Wiki/issues/169) |
+| G #150 放行 | 1–16 | V | 核验下列放行条件和既有证据，向 #144 单独交付跨页来源对齐结论。缺项或 FAIL 保持开放 | [#170](https://github.com/lyty1997/Muse-Wiki/issues/170) |
 
 文档首尾对齐 D 和全篇复核 A52 各自完成后，即可将对应的跨页来源证据交给 #144 复核，
 无需等待代码、幻灯片和 PDF 全部验完。后续共用规则变更时，标明哪些结论需要重验。
