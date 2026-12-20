@@ -3,12 +3,12 @@ SPDX-FileCopyrightText: 2026 lyty1997
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# DocRestore Wiki 资料库与引用式 RAG
+# Muse-Wiki 资料库与引用式 Hybrid Graph RAG
 
 > 首版按可独立验收的任务推进。Web 工作台已在本地实现[暂存、录入和正式库恢复](wiki-admission-acceptance.md)，
 > 需[显式启用](wiki-rag-admission.md#81-服务与存储)。下文的全文检索、Wiki 与问答仍属后续设计。
 > Android 开发暂搁。
-> [离线原型](wiki-rag-prototype.html) · [任务与验收总表](wiki-rag-verification.md) · [W1–W34 首版范围](personal-library-product.md#164-电脑端首版冻结清单)
+> [离线原型](wiki-rag-prototype.html) · [任务与验收总表](wiki-rag-verification.md) · [首版基线](personal-library-product.md#164-电脑端首版冻结清单) · [W35–W42](personal-library-product.md#165-muse-wiki-产品与检索决定)
 
 详细设计分为[暂存与录入](wiki-rag-admission.md)、[阅读校对与主题整理](wiki-rag-reading.md)、
 [全文、图与向量检索](wiki-rag-retrieval.md)、[Agent、扩展输入、问答与草稿](wiki-rag-integration.md)。
@@ -84,14 +84,14 @@ Query --> Model : 按需生成
   `WikiService` 管主题修订和链接，`IndexService` 管可重建索引，`RetrievalService` 产生授权证据集，
   `AnswerService` 用该证据集生成带引文的回答。图中箭头表示数据流或调用，模块可在同一进程中运行。
   Pipeline 无需感知 Wiki，CLI 仅调用同机服务，复用鉴权后的业务逻辑。
-- **与原计划衔接**　电脑端先实现 [#69 暂存](https://github.com/lyty1997/DocRestore-pro/issues/69)、
-  [#73 准入](https://github.com/lyty1997/DocRestore-pro/issues/73) 和
-  [#74 导出与丢弃](https://github.com/lyty1997/DocRestore-pro/issues/74) 所需的通用能力，
-  用结果快照或上传批次标识来源。移动端恢复后由 [#60](https://github.com/lyty1997/DocRestore-pro/issues/60)
+- **与原计划衔接**　电脑端先实现 [#69 暂存](https://github.com/lyty1997/Muse-Wiki/issues/69)、
+  [#73 准入](https://github.com/lyty1997/Muse-Wiki/issues/73) 和
+  [#74 导出与丢弃](https://github.com/lyty1997/Muse-Wiki/issues/74) 所需的通用能力，
+  用结果快照或上传批次标识来源。移动端恢复后由 [#60](https://github.com/lyty1997/Muse-Wiki/issues/60)
   增加拍摄会话适配，复用同一份暂存、处置和准入记录。原移动任务保留自身验收范围，桌面独立验收。
-  [#143](https://github.com/lyty1997/DocRestore-pro/issues/143) 负责可组合的转换和脱敏工具，产物
+  [#143](https://github.com/lyty1997/Muse-Wiki/issues/143) 负责可组合的转换和脱敏工具，产物
   可送入同一暂存入口；查询工具与转换、脱敏权限分开。
-- **归并与整理的分工**　[#150](https://github.com/lyty1997/DocRestore-pro/issues/150) 验收到精修前的
+- **归并与整理的分工**　[#150](https://github.com/lyty1997/Muse-Wiki/issues/150) 验收到精修前的
   OCR 清洗、来源对齐和归并。Wiki 接收交付物及其待核对标志，不能用主题相似度重写来源。整理同一主题时
   是否重复生成草稿归 Wiki 负责，直接输入 Markdown 就能验证去重规则。问答转草稿另需实际联调。
 
@@ -236,7 +236,9 @@ Deleting --> Gone : 清理成功
 | KnowledgeChunk / ChunkBlock | 检索片段可覆盖多个块或块内行段，记录顺序、范围、生成代次。不可用片段 ID 作为长期引用 |
 | 字段索引 | 存已确定的主体、字段、限定条件、原值、单位和版本锚点。支持范围内同键反查。与全文同代发布和撤销，每轮取证另签发 `fact_id` |
 | IndexJob | `(revision_id, index_kind, config_hash, generation)` 唯一。自动重试沿用代次，另记尝试号和租约。主动重建创建新代，发布时比较期望代次和有效租约 |
-| Embedding | `(vector_job_id, chunk_id)` 唯一，外键校验任务与片段的修订和分块代次相符。每片段一个定长向量，任务固定模型、维度、归一化和距离算法 |
+| Embedding | `(vector_job_id, chunk_id, view_kind, view_key)` 唯一，同版片段的正文和各幅获准插图分别编码。作业固定修订、分块代次、处理器、模型、维度、归一化与距离算法 |
+| Mention | 已确认别名对应的具体原文位置，绑定别名版本及消歧上下文。只作终点候选，可单独撤销，不写入正式关系 |
+| ReviewBatch | 记录批次、聚类组、提案 ID 和前后修订，撤销另建补偿决定，保留手工修改和撤权记录 |
 | DerivationInput | 输出版本和最小可独立隐藏单元，关联生成时实际读到的全部来源修订、块范围、主题版本和上游输出。按输入反查受影响的输出 |
 | Answer / Citation | 默认会话内使用，显式保存才持久化。记录作用域、生成方式及逐项证据，保留来源删除时的依赖关系 |
 
@@ -378,6 +380,10 @@ Deleting --> Gone : 清理成功
 主题可编辑，修订原文走显式新版本。长文按章节加载，深链先加载目标章节再滚动定位。
 窄屏改为抽屉，支持键盘导航、焦点回退和纯文字状态提示。首版不承诺 `.sy` 格式互通或完整所见即所得编辑。
 
+工作台提供[局部图谱与审核中心](wiki-rag-reading.md#3-聚类审核与局部图谱)。用户可以从当前主题
+逐层展开至原文，显示或隐藏 AI 建议，直接编辑有依据的关系。新增正式关系、采纳和撤销均经统一版本检查。
+图谱与检索共用已发布关系。研究规划和续办归获准外部 Agent，工作台不自主扩大问题范围。
+
 ## 6. 检索与带引文回答
 
 ### 6.1 建库与召回
@@ -471,6 +477,7 @@ Deleting --> Gone : 清理成功
    沿已确认的主题或实体关系最多两跳，每跳检查范围、版本、审核状态和派生依赖，路径去环。
    每跳限制访问的节点和边数，达到上限报告覆盖不足。再由这些节点直接取所引原文，最多补 30 个
    不同片段。已撤销、过期或未审核的边不参与扩展。无起点时只用原有候选。图路径可供读者查看，
+   另测[自动提及](wiki-rag-retrieval.md#3-局部图检索)只在末端补入原文，不能沿提及再次扩展或增加票数。
    答案仍引用原文。明确要求精确短语或指定编号时，所有候选都须通过原文或字段核对。
 3. **按问题和主题排序。** 对相同片段合并各路名次。以
    [RRF](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion)
@@ -496,26 +503,20 @@ Deleting --> Gone : 清理成功
 
 ### 6.4 本地 embedding 选型
 
-| 候选与模型卡许可 | 输入和向量 | 定位 |
+正文和图文分别索引，由同一 [Qwen3-VL-Embedding](https://github.com/QwenLM/Qwen3-VL-Embedding)
+配置生成查询和资料向量。2B 为普通电脑首测候选，8B 为资源允许时的高配对照，选型不代表已下载、
+有权分发或已达标。先核对本机实际加载的处理器与权重，按[本地向量契约](wiki-rag-retrieval.md#4-本地向量)
+验证图片确实进入模型。禁止静默截断、跨空间混排或自动连接云端。
+
+| 对照 | 固定项与变量 | 主要证据 |
 |---|---|---|
-| [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) · Apache-2.0 | 32K 上下文，32–1024 维，支持多语言和查询指令 | 首测 1024 维，覆盖中文笔记、英文资料和混合技术文档；用 512 维做存储对照 |
-| [BGE-M3](https://huggingface.co/BAAI/bge-m3) · MIT | 8192 tokens，1024 维，多语言 | 同一分块下只测稠密向量，保留现有全文通道以区分模型收益 |
+| [2B](https://huggingface.co/Qwen/Qwen3-VL-Embedding-2B) | 同一模型对照 2048、1024、512 维，分别比较正文、图文和融合 | 文字、纯图、图加文字三组的命中及回查、内存、延迟 |
+| [8B](https://huggingface.co/Qwen/Qwen3-VL-Embedding-8B) | 最高 4096 维，控制维度和语料后与 2B 比较 | 单列设备与后端差异，高配不阻塞 |
+| Qwen3-Embedding-0.6B、BGE-M3 | 仅文字基线，独立建代 | 不以缺失图片的基线推断跨模态收益 |
 
-首选 Qwen 的理由是有[官方 GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF)、可调维度，
-便于沿用[本地模型路线](managed-local-llm-roadmap.md)评估
-[llama.cpp 的 embeddings 接口](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)。
-先验证独立的本地 `POST /v1/embeddings` 服务或等价离线适配器。模型选择不意味着已安装、已实测、
-加入发行包或默认下载。模型与运行时分别核对许可、固定 revision 和文件摘要。
-
-- Qwen 查询使用固定英文任务说明和问题，例如 `Instruct: Retrieve passages that answer the question.\nQuery:{query}`，
-  其中 `\n` 表示实际换行。资料侧仅放标题路径和片段，不加查询指令。以官方最后有效 token 池化及
-  L2 归一化为对照。降维按前缀截取后重新归一化。模型最大长度不作分块目标，超长输入不得静默截断。
-- 固定分块、词元器、权重及量化、推理后端、指令、池化、维数和距离的配置指纹。更换指纹生成新代，
-  校验返回条数、序号、维度及向量有效性。重复文本的不同片段各自保留来源与可见性。
-- 10 万片段按 float32 计算，1024 维约 391 MiB，512 维约 195 MiB，仅含向量。
-  此规模用于[首版性能验收](#9-交付与验收)。同机对照原始权重、Q8_0、缩维和 BGE-M3，
-  分开记录检索质量、建库时间、常驻内存、峰值显存和查询延迟。
-  未经本机语料验证先保留全文默认，向量按需打开。
+仅正文的 10 万条 float32 向量在 1024 维约占 391 MiB。图文向量按实际图数另计，
+不能给 10 万片段重复计数。记录模型、图像解码峰值和重建成本。向量关闭时不加载，全文仍可用。
+延迟分块、重排模型和权重量化均须分别验证，不能从模型卡推断本机效果。
 
 ### 6.5 用主题标签限定搜索
 
@@ -550,7 +551,7 @@ Deleting --> Gone : 清理成功
 同一来源同时属于 A、B 两库也不能让不相交的选库条件变为有结果。没有标签时保持原有筛选。
 全文、精确字段、向量、图扩展、勘误、取证及问答历史都在生效范围内工作，先过滤再取前若干条。
 跨库综合段落的输入依赖也必须全部满足范围。范围变化后重验会话，不能混用此前的全库上下文。
-缓存和游标绑定规范化查询、标签 ID 与绑定版本、实际范围和索引代次。撤销绑定后旧结果不得复用。
+缓存和游标绑定规范化查询、查询图的临时请求标识、标签 ID 与绑定版本、实际范围和索引代次。撤销绑定后旧结果不得复用。
 
 ## 7. Web、模型 API 与 Agent 共用同一组证据
 
@@ -582,10 +583,13 @@ Deleting --> Gone : 清理成功
 | `POST /staged-documents/{id}/library-import` | 本人确认、`Idempotency-Key`、快照与策略摘要、保留清单、目标集合和可选追加来源及基版。返回 `source_id, revision_id, state=admitted` |
 | `POST /staged-documents/{id}/exports` 或 `DELETE /staged-documents/{id}` | 仅导出或丢弃暂存副本。重复请求不增加来源，不操作用户外部文件 |
 | `GET /sources/{id}`、`GET /sources/{id}/revisions/{rev}/blocks` | 返回当前版、质量与分项索引进度；按固定版本和块 ID 分页读取正文和锚点 |
-| `POST /search`、`POST /questions` | 首次传 `scope, query, retrieval_mode, limit`，可带 `focus_topic_id, graph_depth`（0–2 跳）。返回命中、引文、路径、冲突及缺口。用 `/search` 传 `scope_ref` 与 `cursor` 或 `evidence_cursor` 续查命中或证据，不重复生成。问答另按 6.2 返回模型、覆盖和状态 |
+| `POST /query-images` | 本人工作台上传单张查询图，返回限时 `query_image_ref`。不入资料库，使用与清理见 [G25](wiki-rag-retrieval.md#4-本地向量) |
+| `POST /search`、`POST /questions` | 首次可带查询图（有图时文字可空），传 `scope, query, retrieval_mode, limit`，可带 `focus_topic_id, graph_depth`（0–2 跳）。返回命中、原文片段、完整可见逻辑路径与固定修订链接、冲突及缺口。用 `/search` 传 `scope_ref` 与 `cursor` 或 `evidence_cursor` 续查命中或证据，不重复生成。问答另按 6.2 返回模型、覆盖和状态 |
 | `GET /evidence/{anchor_id}`、`GET /wiki/pages/{id}`、`GET /wiki/backlinks` | 读取固定出处、发布的主题或指定页/块的来链。检索后的回读沿用本轮 `scope_ref` |
 | `POST /wiki/pages`、`POST /wiki/pages/{id}/revisions` | 工作台手工建页、编辑和发布。提交基版、正文、选区引文和链接。版本过期时拒绝覆盖 |
 | `GET /wiki/suggestions`、`POST /wiki/suggestions/{id}/decisions` | 仅工作台读取与逐项采纳或驳回。重查依赖和基版，显示分类及授权变化。主题更新复用草稿发布事务 |
+| `GET /wiki/graph` | 传 `scope_ref`、中心、方向和可选游标，只返可见节点、正式关系、终点提及、锚点与截断状态。建议层单独读待审接口，编辑继续走主题修订 |
+| `POST /wiki/review-batches/{id}/undo` | 本人提交目标组或项、期望版本和预演标志。返回可恢复、冲突与失效清单。执行时按明确选择和幂等键复核，返回补偿修订与回执 |
 | `POST /agent-grants`、`DELETE /agent-grants/{id}` | 仅工作台可签发和撤销限域授权，列明范围、操作、消费端、目的和期限。返回授权标识与状态 |
 | `POST /wiki/drafts`、`POST /wiki/drafts/{id}/publish` | 创建时传目标主题、基版、有序选区和整理意图；审批时携带草稿版本、基版与采纳项。主题或依赖变化返回冲突 |
 | `GET /operations/{id}`、`POST /sources/{id}/reindex`、`DELETE /sources/{id}` | 可轮询批次、重试索引、请求撤销和清理。状态持久化，返回逐项失败与重试条件 |
@@ -595,7 +599,7 @@ Deleting --> Gone : 清理成功
 统一隐藏对象详情。所有例子均为目标接口和合成参数，当前版本不提供这些命令或端点。
 
 `POST /search`、`POST /questions` 和 CLI 的 `search` 共用服务端标签解析器，`query` 原样传入。
-返回 `applied_tags`、可见的实际范围 `effective_scope` 和去标签后的 `query_text`。仅标签时返回
+返回 `applied_tags`、可见的实际范围 `effective_scope` 和去标签后的 `query_text`。无查询图且仅有标签时返回
 `browse` 结果。未知、失效和不可见标签对外统一为 `TOPIC_TAG_UNAVAILABLE`，不列出隐藏库。
 Skill 须保留用户标签。宿主删掉标签后服务无法还原意图，硬限制由授权固定，后续调用只能缩小。
 
@@ -646,7 +650,7 @@ model = "docrestore-wiki"
 model_provider = "docrestore"
 
 [model_providers.docrestore]
-name = "DocRestore Wiki"
+name = "Muse-Wiki"
 base_url = "http://127.0.0.1:8731/v1"
 env_key = "DOCRESTORE_WIKI_GRANT"
 wire_api = "responses"
@@ -693,32 +697,33 @@ Responses 的上游，保留工具定义、调用 ID、工具结果与多轮状�
 
 ## 9. 交付与验收
 
-[首版父事项 #171](https://github.com/lyty1997/DocRestore-pro/issues/171) 按可展示的能力拆成工作包。
-下表列各包的验收前置。#173–#184 下设 [57 个可独立验收的子项](wiki-rag-verification.md#1-执行次序与交接)。
+[首版父事项 #171](https://github.com/lyty1997/Muse-Wiki/issues/171) 按可展示的能力拆成工作包。
+下表列各包的验收前置。原工作包及 K 下设 [66 个可独立验收的子项](wiki-rag-verification.md#1-执行次序与交接)。
 按下级任务的原生阻塞关系安排开工，收口时同时核对本包所有子项与完成条件。优先级不自动形成依赖。
 
 | 优先级 | 工作包 | 直接前置 | 交付与验收 |
 |---|---|---|---|
-| P0 | [#172](https://github.com/lyty1997/DocRestore-pro/issues/172) S 开工条件 | 无 | 核对[已确认的 30 天期限](personal-library-product.md#163-电脑端-wiki-已确认决策)和[合成基准](wiki-rag-admission.md#7-从输入复现验收样例)，固定原文位置、范围与反例 |
-| P0 | [#173](https://github.com/lyty1997/DocRestore-pro/issues/173) A 暂存和准入 | S | 按 [A1–A6](wiki-rag-admission.md#1-交付边界)验证已有文档、PPT、代码及直入 Markdown、TXT。默认保留获准原件，可取消。确认前零来源、索引和建议。重试只录一次，清理原任务后仍可按版本读块 |
-| P0 | [#174](https://github.com/lyty1997/DocRestore-pro/issues/174) B1 阅读和校对 | A | 来源页可按锚点回读，表格、公式、脚注和跨页可核对。逐字标出增删替换，沿代码行或图侧区域跳转，支持标记和撤回，缺底稿只作人工对照 |
-| P0 | [#175](https://github.com/lyty1997/DocRestore-pro/issues/175) B2 分类和手工 Wiki | A | 从已保存的块创建主题、双链和批注。录入后自动给出本地分类与关联建议，逐项采纳才生效。验证多库成员、标签绑定、同名、改版、删除与反链可见性 |
-| P0 | [#176](https://github.com/lyty1997/DocRestore-pro/issues/176) C 全文与字段索引 | A | 从表格、键值对及人工标注建立字段。验证中英文、编号、未核字段、重启和并发重建。按给定来源集合取候选，维护可反查的同键字段 |
-| P0 | [#177](https://github.com/lyty1997/DocRestore-pro/issues/177) R 限域检索和取证 | B2、C | 合并分类与索引，在所有召回前应用标签、选库、授权和版本。按主题排序，保留反证，分页与后续回读沿用同一范围 |
-| P0 | [#178](https://github.com/lyty1997/DocRestore-pro/issues/178) E Agent 查阅与提交 | B1、R | 真实 Codex 调用 CLI，干净环境复验 Skill。验证范围、重放、越权、撤权和提交后零正式写入 |
-| P1 | [#179](https://github.com/lyty1997/DocRestore-pro/issues/179) D 扩展输入 | A | 导出包、JSON、照片、PDF、PPTX 和屏拍 PPT 逐种验收，批次可单项重试。首次处理前限制云端精修，外来状态不继承 |
-| P1 | [#180](https://github.com/lyty1997/DocRestore-pro/issues/180) F1 引用式问答 | B1、R | 本地和获准云端 provider 分测。按事实核验数字、表头、单位和计算，冲突并列，缺证据拒答，逐项回到阅读器 |
-| P1 | [#181](https://github.com/lyty1997/DocRestore-pro/issues/181) F2 主题草稿 | F1 | 选区、问答及获准自动建议生成主题草稿，逐项审批，版本冲突可见。重放幂等，改变选区或意图另建草稿，删除未引用的实际输入也能使派生内容失效 |
-| P1 | [#182](https://github.com/lyty1997/DocRestore-pro/issues/182) G1 局部 Graph RAG | R | 对照无图、主题重排及一跳和两跳扩展。识别别名、环、未审核边与错连，可沿路径回到原文 |
-| P1 | [#183](https://github.com/lyty1997/DocRestore-pro/issues/183) G2 本地向量 | R | 对照全文、语义和融合，比较 Qwen 两种维数与 BGE-M3。验证重试、换代、不可用、覆盖率和资源占用 |
-| P1 | [#184](https://github.com/lyty1997/DocRestore-pro/issues/184) V 联合评测 | D、E、F2、G1、G2、[V5](https://github.com/lyty1997/DocRestore-pro/issues/243) | 在同一候选上汇合端到端、故障和消融对照。列出各项 PASS、FAIL 与证据。缺测保持待验 |
-| P1 | [#185](https://github.com/lyty1997/DocRestore-pro/issues/185) Z 首版验收 | V | 复核全部必需结果和修复证据。只有满足下述 PASS 条件才可关闭并收口父事项 |
-| 后续 | [#186](https://github.com/lyty1997/DocRestore-pro/issues/186) H 模型网关 | F1 | 单独跟踪可选的 Responses provider。用真实 Codex 验证会话、工具往返、取消和拒绝外发，撤权后旧会话不能续接。首版不依赖 H |
+| P0 | [#172](https://github.com/lyty1997/Muse-Wiki/issues/172) S 开工条件 | 无 | 核对[已确认的 30 天期限](personal-library-product.md#163-电脑端-wiki-已确认决策)和[合成基准](wiki-rag-admission.md#7-从输入复现验收样例)，固定原文位置、范围与反例 |
+| P0 | [#173](https://github.com/lyty1997/Muse-Wiki/issues/173) A 暂存和准入 | S | 按 [A1–A6](wiki-rag-admission.md#1-交付边界)验证已有文档、PPT、代码及直入 Markdown、TXT。默认保留获准原件，可取消。确认前零来源、索引和建议。重试只录一次，清理原任务后仍可按版本读块 |
+| P0 | [#174](https://github.com/lyty1997/Muse-Wiki/issues/174) B1 阅读和校对 | A | 来源页可按锚点回读，表格、公式、脚注和跨页可核对。逐字标出增删替换，沿代码行或图侧区域跳转，支持标记和撤回，缺底稿只作人工对照 |
+| P0 | [#175](https://github.com/lyty1997/Muse-Wiki/issues/175) B2 分类和手工 Wiki | A | 从已保存的块创建主题、双链和批注。录入后自动给出本地分类与关联建议，逐项采纳才生效。验证多库成员、标签绑定、同名、改版、删除与反链可见性 |
+| P0 | [#176](https://github.com/lyty1997/Muse-Wiki/issues/176) C 全文与字段索引 | A | 从表格、键值对及人工标注建立字段。验证中英文、编号、未核字段、重启和并发重建。按给定来源集合取候选，维护可反查的同键字段 |
+| P0 | [#177](https://github.com/lyty1997/Muse-Wiki/issues/177) R 限域检索和取证 | B2、C | 合并分类与索引，在所有召回前应用标签、选库、授权和版本。按主题排序，保留反证，分页与后续回读沿用同一范围 |
+| P0 | [#178](https://github.com/lyty1997/Muse-Wiki/issues/178) E Agent 查阅与提交 | B1、R | 真实 Codex 调用 CLI，干净环境复验 Skill。验证范围、重放、越权、撤权和提交后零正式写入 |
+| P1 | [#179](https://github.com/lyty1997/Muse-Wiki/issues/179) D 扩展输入 | A | 导出包、JSON、照片、PDF、PPTX 和屏拍 PPT 逐种验收，批次可单项重试。首次处理前限制云端精修，外来状态不继承 |
+| P1 | [#180](https://github.com/lyty1997/Muse-Wiki/issues/180) F1 引用式问答 | B1、R | 本地和获准云端 provider 分测。按事实核验数字、表头、单位和计算，冲突并列，缺证据拒答，逐项回到阅读器 |
+| P1 | [#181](https://github.com/lyty1997/Muse-Wiki/issues/181) F2 主题草稿 | F1 | 选区、问答及获准自动建议生成主题草稿，逐项审批，版本冲突可见。重放幂等，改变选区或意图另建草稿，删除未引用的实际输入也能使派生内容失效 |
+| P1 | [#182](https://github.com/lyty1997/Muse-Wiki/issues/182) G1 局部 Graph RAG | R | 对照无图、主题重排及一跳和两跳扩展。识别别名、环、未审核边与错连，可沿路径回到原文 |
+| P1 | [#183](https://github.com/lyty1997/Muse-Wiki/issues/183) G2 本地多模态向量 | R | 对照全文、语义和融合，独立正文与图文向量，三种查询可回查。验证重试、换代、不可用、覆盖率和资源占用 |
+| P1 | [#249](https://github.com/lyty1997/Muse-Wiki/issues/249) K 局部图谱与聚类审核 | F2、G1 | 按组纠错和撤销，局部探索、编辑及待审层隔离。图谱操作与正式 Wiki 同步 |
+| P1 | [#184](https://github.com/lyty1997/Muse-Wiki/issues/184) V 联合评测 | D、E、K、G2、[V5](https://github.com/lyty1997/Muse-Wiki/issues/243) | 在同一候选上汇合端到端、故障和消融对照。列出各项 PASS、FAIL 与证据。缺测保持待验 |
+| P1 | [#185](https://github.com/lyty1997/Muse-Wiki/issues/185) Z 首版验收 | V | 复核全部必需结果和修复证据。只有满足下述 PASS 条件才可关闭并收口父事项 |
+| 后续 | [#186](https://github.com/lyty1997/Muse-Wiki/issues/186) H 模型网关 | F1 | 单独跟踪可选的 Responses provider。用真实 Codex 验证会话、工具往返、取消和拒绝外发，撤权后旧会话不能续接。首版不依赖 H |
 
 **P0 演示**　用明确准许测试宿主读取的合成资料建跨库主题。除 DocRestore 成稿和直入 Markdown 外，
 加一份授权内、标签范围外的同词强干扰项。`##camera` 只浏览，`##camera 快门` 才搜索。
 全库查询能找到干扰项。网页与 Codex 经 CLI 限域查询返回相同的两个版本锚点，无法回读范围外的关联段落。
-删去一份目标后，旧范围失效，重新查询只剩另一份。全程无需为 DocRestore 配置生成模型、向量服务或手机。
+删去一份目标后，旧范围失效，重新查询只剩另一份。全程无需为 Muse-Wiki 配置生成模型、向量服务或手机。
 
 **分工**　A 保存不可变正文、块树、锚点、质量、原件许可和来源删除状态。暂未启用分类时允许未分类录入。
 B1、B2 和 C 复用同一批块 ID，可并行。R 提供统一的范围、排序、冲突和证据服务，
@@ -732,11 +737,11 @@ S 确认规模与输入。C0 预登记[指标预算与分区](wiki-rag-verificat
 开发题用于基线、图与向量选型。V1 锁定候选后由 V4 启用盲测。
 100 万片段只测扩展压力，不作为 Z 放行条件。规模确定不代表延迟或质量已达标。
 
-**Z 的 PASS 条件**　必需工作包 S 至 G2 都有可复查的完成证据，V 在同一候选上验证 P0 演示、各输入、
+**Z 的 PASS 条件**　必需工作包 S 至 G2 及 K 都有可复查的完成证据，V 在同一候选上验证 P0 演示、各输入、
 两种问答路径、草稿、图和向量的功能及失败语义，满足评测前锁定的质量与资源目标，文末违规项为零。
 图和向量各自的默认启用还要有相对基线的收益和成本证据，收益不成立时默认关闭并保留对照记录。
 功能失败、缺测或目标未定不能以关闭开关代替通过。V 可带 FAIL 结论结束，Z 保持开放并关联修复与复测。
-H、移动端、模型随包发行和全局图报告均在此验收范围外。
+H、移动端、模型随包发行和全局图谱、全局图报告、独立还原发行均在此验收范围外。
 
 ### 已做的最小对照
 

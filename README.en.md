@@ -7,7 +7,15 @@ This file contains material from the public DocRestore baseline at
 DocRestore Pro modified this file after 2026-07-03.
 -->
 
-# DocRestore
+# Muse-Wiki
+
+Muse-Wiki is a local-first personal knowledge library with an integrated DocRestore engine.
+This repository hosts development for both. The standalone
+[DocRestore](https://github.com/lyty1997/DocRestore) project receives selected restoration updates.
+Conversion and opt-in library admission are available. The [desktop roadmap](docs/zh/wiki-rag-verification.md)
+covers the planned knowledge graph, multimodal retrieval and cited answers. Android development is on hold.
+
+## DocRestore conversion
 
 Restore a set of document screen-capture photos (or PDFs) into Markdown documents in the original format, with optional export to docx / pdf / xlsx / pptx.
 

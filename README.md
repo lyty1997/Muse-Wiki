@@ -7,14 +7,21 @@ This file contains material from the public DocRestore baseline at
 DocRestore Pro modified this file after 2026-07-03.
 -->
 
-# DocRestore
+# Muse-Wiki
+
+Muse-Wiki 是本地优先的多模态个人知识库。主仓统一开发知识库与内置的 DocRestore 文档还原引擎，
+保留独立转换入口。[DocRestore](https://github.com/lyty1997/DocRestore) 是只接收还原能力的下游项目。
+[电脑端首版](docs/zh/wiki-rag.md)优先推进。现有实现支持文档还原及显式启用的暂存和准入，
+图谱、图文检索和引用式问答按[验收总表](docs/zh/wiki-rag-verification.md)分期交付。
+
+## DocRestore 文档还原
 
 将一组文档屏幕拍摄照片（或 PDF）还原为原文格式的 Markdown 文档，并可按需导出为 docx / pdf / xlsx / pptx。
 
-> **产品方向（设计阶段）**：DocRestore 将演进为移动优先的个人图书馆。每次快门同时保存系统相册，并
+> **移动端规划（暂停中）**　Muse-Wiki 采用相机优先的 Android 采集体验。每次快门同时保存系统相册，并
 > 在同一局域网内后台同步到用户已配对的本地服务端；用户结束拍摄后得到多页连续、高保真的文档，再
 > 决定是否录入个人知识库。首版不提供公网、NAT 穿透或中继；离开该局域网时保留加密待传队列。当前
-> 版本仍是下述批量还原工具，目标能力和分阶段边界见
+> 版本的转换能力见下文，目标能力和分阶段边界见
 > [个人移动图书馆产品设计](docs/zh/personal-library-product.md)。DocRestore 不运营中继；未来远程接入
 > 使用用户自管基础设施，专项边界见
 > [移动连接与用户自托管远程接入设计](docs/zh/mobile-connectivity.md)。首个移动实现只支持 Android；
