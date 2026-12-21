@@ -11,12 +11,22 @@ import subprocess
 import sys
 from collections.abc import Iterable
 
-GATES = frozenset({"backend", "frontend", "mobile", "diagrams"})
+GATES = frozenset({"backend", "frontend", "mobile", "android", "diagrams"})
 CONTROL = {
     "scripts/ci_routes.py",
     "scripts/check_quality.sh",
     "scripts/check_quality.py",
     "scripts/check_diagrams.sh",
+}
+
+# 只放行已核实不参与 Expo 配置、自动链接和原生代码生成的路径。
+# 不能按 *.ts 放行 app.config.ts，也不能按目录放行所有原生模块文件。
+MOBILE_JS_ONLY = {
+    "mobile/App.tsx",
+    "mobile/README.md",
+    "mobile/modules/docrestore-platform/index.ts",
+    "mobile/modules/docrestore-platform/src/contracts.ts",
+    "mobile/modules/docrestore-platform/src/DocRestorePlatformModule.ts",
 }
 
 
@@ -36,6 +46,8 @@ def routes(paths: Iterable[str]) -> frozenset[str]:
                 selected.add("backend")
         elif path.startswith("mobile/"):
             selected.add("mobile")
+            if path not in MOBILE_JS_ONLY and not re.fullmatch(r"mobile/tests/[\w.-]+\.test\.tsx?", path):
+                selected.add("android")
         elif path.startswith("docs/"):
             selected.add("diagrams")
         elif path not in {"README.md", "README.en.md", "AGENTS.md", "CLAUDE.md"}:

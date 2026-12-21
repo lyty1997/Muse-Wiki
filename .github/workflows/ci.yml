@@ -24,6 +24,7 @@ jobs:
       backend: ${{ steps.select.outputs.backend }}
       frontend: ${{ steps.select.outputs.frontend }}
       mobile: ${{ steps.select.outputs.mobile }}
+      android: ${{ steps.select.outputs.android }}
       diagrams: ${{ steps.select.outputs.diagrams }}
     steps:
       - uses: actions/checkout@v5
@@ -53,11 +54,13 @@ jobs:
         env:
           ROUTE_STATUS: ${{ needs.routes.result }}
           DIAGRAMS: ${{ needs.routes.outputs.diagrams }}
+          ANDROID: ${{ needs.routes.outputs.android }}
         run: |
           test "$ROUTE_STATUS" = success
-          for gate in "$BACKEND" "$FRONTEND" "$MOBILE" "$DIAGRAMS"; do
+          for gate in "$BACKEND" "$FRONTEND" "$MOBILE" "$ANDROID" "$DIAGRAMS"; do
             [[ $gate == true || $gate == false ]] || exit 1
           done
+          [[ $ANDROID == false || $MOBILE == true ]] || exit 1
 
       - name: Checkout
         uses: actions/checkout@v5
@@ -170,7 +173,7 @@ jobs:
   android-build:
     name: Android API ${{ matrix.api }}
     needs: routes
-    if: needs.routes.outputs.mobile == 'true'
+    if: needs.routes.outputs.android == 'true'
     runs-on: ubuntu-latest
     # 两次 Expo prebuild --clean 都会重建 mobile/android，必须分开检出。
     strategy:
@@ -217,18 +220,26 @@ jobs:
       - name: Install Android app dependencies
         run: npm ci --prefix mobile
 
-      - name: Build debug app and native tests
+      - name: Generate Android project
         env:
           PREBUILD: ${{ matrix.prebuild }}
-        run: |
-          npm --prefix mobile run "$PREBUILD"
-          npm --prefix mobile run test:kotlin:prepared
-          npm --prefix mobile run build:debug:prepared
+        run: npm --prefix mobile run "$PREBUILD"
+
+      # 在 prebuild 之后校验实际生成的 wrapper。每个 API 只恢复对应矩阵的状态。
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: ${{ github.event_name != 'push' }}
+          gradle-home-cache-strict-match: true
+
+      - name: Build debug app and native tests
+        working-directory: mobile
+        run: bash scripts/check-android.sh
 
   mobile-android:
     name: Android debug and native test compile
     needs: [routes, android-build]
-    if: ${{ !cancelled() && needs.routes.outputs.mobile == 'true' }}
+    if: ${{ !cancelled() && needs.routes.outputs.android == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Require both profiles
