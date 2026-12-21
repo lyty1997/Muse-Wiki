@@ -9,6 +9,13 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-21 · 更新 CI 的 Python 安装步骤
+
+[CI](../../.github/workflows/ci.yml) 的主质量门禁和 Python 3.11 兼容性检查均改用
+[`actions/setup-python@v6`](https://github.com/actions/setup-python/releases/tag/v6.0.0)，
+消除 v5 声明使用 Node.js 20 引发的弃用告警。核对其余四种 Action 的运行时声明，均已使用
+Node.js 24。项目测试仍使用 Python 3.12、3.11 和 Node.js 22，缓存配置与门禁路由保持不变。
+
 ## 2026-12-21 · 删除任务前核实失效前缀
 
 [任务清理](backend/storage.md#86-任务删除事务与并发)与历史加载、详情查询共用登记校验。
