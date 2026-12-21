@@ -1957,14 +1957,22 @@ class TaskManager:
         - 错误信息字符串：任务不可删除
         - 空字符串：删除成功
         """
-        if (_batch and task_id not in self._tasks and task_id in _batch.pending
-                and self._current_batch(_batch)):
-            row = _batch.take_row(task_id)
-            if row is None:
-                return "清理登记无效，已保留任务和文件"
-            task: Task | None = self._from_row(row)
-        else:
-            task = await self.get_task_async(task_id)
+        # 缓存保留运行时占用和登记回执，不能替代本次删除所需的持久化校验。
+        task = self._tasks.get(task_id)
+        try:
+            if self._db and _batch and self._current_batch(_batch):
+                row = _batch.take_row(task_id)
+                if row is None:
+                    return "清理登记无效，已保留任务和文件"
+                task = task or self._from_row(row)
+            elif self._db and task is None:
+                # 普通查询会将读取失败映射成未找到，删除时必须区分两者。
+                row = await self._db.get_task(task_id)
+                if row is not None:
+                    task = self._from_row(row)
+        except Exception as exc:
+            logger.warning("清理登记核对失败，错误类型 %s", type(exc).__name__)
+            return "清理登记核对失败，已保留任务和文件"
         if task is None:
             return None
 
@@ -2021,14 +2029,7 @@ class TaskManager:
             # 共享目录护栏（#20）：检查时排除当前任务，而不是预先摘除记录；
             # 这样 Storage 删除失败时内存/DB 元数据仍完整可见、可重试。
             try:
-                if _statuses is not None:
-                    peers = await self._cleanup_peers(_batch, task, output_prefix)
-                elif task.output_claimed:
-                    peers = await self._output_peers(
-                        task, output_prefix, include_older=True, deleting=True,
-                    )
-                else:
-                    peers = _OutputPeers()
+                peers = await self._cleanup_peers(_batch, task, output_prefix)
             except OutputOwnershipUnavailable:
                 return "输出目录归属核对失败，请稍后重试"
             if peers.uncertain:
@@ -2415,19 +2416,16 @@ class TaskManager:
             for index, tid in enumerate(target_ids):
                 if (batch and self._db and index % 200 == 0
                         and self._current_batch(batch)):
-                    cold = [
-                        key for key in target_ids[index:index + 200]
-                        if key not in self._tasks
-                    ]
-                    if cold:
-                        try:
-                            batch.pending = await self._db.cleanup_rows(cold)
-                        except Exception as exc:
-                            logger.warning(
-                                "清理登记批读失败，逐项核对，错误类型 %s",
-                                type(exc).__name__,
-                            )
-                            batch.watch.close()
+                    try:
+                        batch.pending = await self._db.cleanup_rows(
+                            target_ids[index:index + 200],
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "清理登记批读失败，逐项核对，错误类型 %s",
+                            type(exc).__name__,
+                        )
+                        batch.watch.close()
                 try:
                     err = await self.delete_task(tid, _batch=batch, _statuses=selected)
                 except Exception as exc:  # noqa: BLE001

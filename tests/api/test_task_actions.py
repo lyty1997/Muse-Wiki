@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """任务管理操作测试（cancel / delete / retry）
 
 状态依赖型分支（运行中拒绝、非失败任务不可重试）通过**显式注入** Task
@@ -22,6 +29,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
@@ -29,6 +37,7 @@ from httpx import AsyncClient
 from docrestore.api import routes
 from docrestore.pipeline.config import LLMConfig
 from docrestore.pipeline.task_manager import Task, TaskStatus
+from scripts.bench_task_db import _fixture
 
 
 def _inject_task(
@@ -143,6 +152,49 @@ class TestDeleteTask:
         """删除不存在的任务返回 404。"""
         resp = await api_client.delete("/api/v1/tasks/ghost")
         assert resp.status_code == 404
+
+    @pytest.mark.parametrize("loaded", [True, False])
+    async def test_damaged_exclusion_blocks_deletion_until_repaired(
+        self, api_client: AsyncClient, *, loaded: bool,
+    ) -> None:
+        """登记不可读须与不存在区分，单删及批删均保留成稿并允许修复后重试。"""
+        async with _fixture(2, 1, files=True) as (db, make, root):
+            manager = make()
+            if loaded:
+                assert await manager.load_persisted_tasks() == 2
+            conn = db._get_db()
+            await conn.execute(
+                "INSERT INTO task_output_exclusions VALUES "
+                "('t000001',CAST('outputs/private-sentinel' AS BLOB))",
+            )
+            await conn.commit()
+            path = root / "out/t000001/document.md"
+            original = path.read_bytes()
+            url = "/api/v1/tasks/t000001"
+            with patch.object(routes, "_get_manager", return_value=manager):
+                response = await api_client.delete(url)
+                assert response.status_code == 409
+                assert "private-sentinel" not in response.text
+                result = await api_client.post(
+                    "/api/v1/tasks/cleanup", json={"statuses": ["completed"]},
+                )
+                assert result.status_code == 200
+                data = result.json()
+                assert data["deleted"] == data["failed"] == 1
+                assert data["deleted_ids"] == ["t000000"]
+                assert len(data["errors"]) == 1
+                assert data["errors"][0].startswith("t000001: ")
+                assert "private-sentinel" not in result.text
+                assert path.read_bytes() == original
+                assert await db.cleanup_task_ids(["completed"]) == {"t000001"}
+                repaired = await conn.execute(
+                    "UPDATE task_output_exclusions SET prefix=CAST(prefix AS TEXT)",
+                )
+                assert repaired.rowcount == 1
+                await conn.commit()
+                assert (await api_client.delete(url)).status_code == 200
+                assert not path.exists()
+                assert await db.get_task("t000001") is None
 
     @pytest.mark.asyncio
     async def test_delete_pending_task_rejected(

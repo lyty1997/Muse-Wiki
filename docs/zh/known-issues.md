@@ -25,6 +25,18 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 已知问题
 
+## 清理路径漏查任务失效前缀（2026-12-21，已修复）
+
+两条失败任务中，给一条写入非法 UTF-8 文本或二进制前缀。启动加载会隔离它，原批量清理在
+目录监听可用时只读任务主表，却会删除两份文件和登记并报告零失败。先加载再损坏登记，
+缓存还会让批量清理和单项删除漏查损坏的配置、归属标记或前缀。逐项查询失败曾误报任务不存在。
+
+任务登记需连同前缀一起核实。[SQLite 允许写入非法文本](https://www.sqlite.org/invalidutf.html)，
+把前缀转为字节前先检查存储类型，用未过滤的登记总数核对实际取得的文本前缀，再按库编码逐项
+解码。用[混合类型和多字节关联键](../../tests/persistence/test_database.py)复查。
+切换监听、改变损坏时机、在首次删除后修改下一项，核对[成稿与共享目录](../../tests/pipeline/test_cleanup_batch.py)
+和[接口失败明细及修复后重试](../../tests/api/test_task_actions.py)。
+
 ## 事务异常后的自阻塞与历史批读（2026-12-21，已修复）
 
 - [CI #191](https://github.com/lyty1997/Muse-Wiki/actions/runs/50715903654) 的两版 Python 在

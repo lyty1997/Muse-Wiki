@@ -428,6 +428,65 @@ async def test_single_column_reads_and_history_batches(
         batch[0].decode()
 
 
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+async def test_exclusions_are_checked_per_registration(
+    tmp_path: Path, encoding: str,
+) -> None:
+    """同批混入错型和坏编码时，单查、批读与重启都只能接受前缀完整的任务。"""
+    path = tmp_path / "history.db"
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute(f"PRAGMA encoding='{encoding}'")
+        await conn.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+    db = TaskDatabase(str(path))
+    await db.initialize()
+    try:
+        keys = ["正常📚", "错型", "坏编码", "无前缀"]
+        for key in keys:
+            await db.insert_task(key, "failed", "/in", "/out", output_root="/out")
+        conn = db._get_db()
+        prefixes = {"outputs/子目录", "outputs/另一册📚"}
+        await conn.executemany(
+            "INSERT INTO task_output_exclusions VALUES (?,?)",
+            [(key, prefix) for key in keys[:3] for prefix in prefixes],
+        )
+        # 与有效文本同字节的 BLOB 也应计入总数，不能被文本过滤或集合去重掩盖。
+        await conn.execute(
+            "INSERT INTO task_output_exclusions VALUES (?,CAST(? AS BLOB))",
+            (keys[1], "outputs/子目录"),
+        )
+        await conn.execute(
+            """INSERT INTO task_output_exclusions VALUES (?, CASE ?
+               WHEN 'UTF-8' THEN CAST(X'80' AS TEXT)
+               WHEN 'UTF-16le' THEN CAST(X'00D8' AS TEXT)
+               WHEN 'UTF-16be' THEN CAST(X'D800' AS TEXT) END)""",
+            (keys[2], encoding),
+        )
+        await conn.commit()
+
+        reads: list[str] = []
+        await conn.set_trace_callback(reads.append)
+        try:
+            registrations = await db.cleanup_rows(keys)
+        finally:
+            await conn.set_trace_callback(lambda _: None)
+        assert len(reads) <= 2
+        history, _, _ = await db.history_batch(None, 200)
+        by_id = {item.task_id: item for item in history}
+        for key, reason in ((keys[1], "失效前缀"), (keys[2], "decode")):
+            assert registrations[key] is None
+            with pytest.raises(ValueError, match=reason):
+                await db.get_task(key)
+            with pytest.raises(ValueError, match=reason):
+                by_id[key].decode()
+        for key in (keys[0], keys[3]):
+            row = registrations[key]
+            assert row is not None
+            assert row.excluded_outputs == (prefixes if key == keys[0] else set())
+            assert row == await db.get_task(key) == by_id[key].decode()[0]
+    finally:
+        await db.close()
+
+
 async def test_history_cursor_seeks_past_tied_timestamps(db: TaskDatabase) -> None:
     """只增加游标之前的同秒记录，下一页读取指令不应随之增长。"""
     conn = db._get_db()

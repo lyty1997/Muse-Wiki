@@ -156,6 +156,64 @@ async def test_unloaded_malformed_task_cannot_be_deleted() -> None:
         assert (await db.list_tasks()).total == 1
 
 
+@pytest.mark.parametrize("observe", [True, False])
+@pytest.mark.parametrize("loaded", ["never", "before_damage", "after_damage"])
+async def test_cleanup_rechecks_damaged_registrations(
+    loaded: str, *, observe: bool,
+) -> None:
+    """未加载、已缓存和启动时隔离的登记都必须在物理删除前核实。"""
+    async with _fixture(6, 1, files=True) as (db, make, root):
+        manager = make()
+        conn = db._get_db()
+        await conn.execute("UPDATE tasks SET status='failed'")
+        await conn.execute(
+            "INSERT INTO task_output_exclusions VALUES ('t000000','outputs/旧册')",
+        )
+        await conn.commit()
+        # 坏登记保留回收责任，随后删除同目录的正常任务也不能带走它的文件。
+        shared = str(root / "out/t000001")
+        await db.insert_task(
+            "z-shared", "failed", "/in", shared, output_root=shared,
+            created_at="2025-01-01",
+        )
+        if loaded == "before_damage":
+            assert await manager.load_persisted_tasks() == 7
+        await conn.execute(
+            "INSERT INTO task_output_exclusions VALUES "
+            "('t000001',CAST(X'80' AS TEXT)), ('t000002',CAST('outputs/x' AS BLOB))",
+        )
+        await conn.execute("UPDATE tasks SET pii='{' WHERE task_id='t000003'")
+        await conn.execute(
+            "UPDATE tasks SET output_superseded=2 WHERE task_id='t000004'",
+        )
+        await conn.commit()
+        if loaded == "after_damage":
+            assert await manager.load_persisted_tasks() == 3
+            assert not manager._hydrated_from_db
+        cached = set(manager._tasks)
+        # 只固定目录监听能力，即使测试盘没有 inotify 也实际走两条清理路径。
+        with (
+            patch.object(manager.storage, "output_watch", autospec=True) as new_watch,
+            patch.object(db, "get_task", wraps=db.get_task) as single,
+        ):
+            new_watch.return_value.open.return_value = observe
+            new_watch.return_value.unchanged.return_value = observe
+            deleted, errors = await manager.cleanup_tasks(["failed"])
+        assert deleted == ["t000000", "t000005", "z-shared"]
+        kept = [f"t{i:06}" for i in range(1, 5)]
+        assert [key for key, _ in errors] == kept
+        assert all(reason and "不存在" not in reason for _, reason in errors)
+        if observe:
+            single.assert_not_awaited()
+        assert set(manager._tasks) == cached.intersection(kept)
+        assert await db.cleanup_task_ids(["failed"]) == set(kept)
+        assert {item.name for item in (root / "out").iterdir()} == set(kept)
+        for key in kept:
+            assert (root / "out" / key / "document.md").read_bytes() == key.encode()
+            assert len(await db.get_results(key)) == 1
+        assert not manager._deleting_output_prefixes
+
+
 async def test_unloaded_timestamp_forms_preserve_identity() -> None:
     """旧记录的合法 ISO 写法在载入内存和按批预读时须有相同的清理结论。"""
     async with _fixture(3, 1, files=True) as (db, make, root):
@@ -207,7 +265,9 @@ async def test_shared_ancestors_siblings_and_alias_only_in_db(*, observe: bool) 
         assert (await db.list_tasks()).total == 4
 
 
-@pytest.mark.parametrize("change", ["insert", "external", "alias", "pending", "status"])
+@pytest.mark.parametrize(
+    "change", ["insert", "external", "alias", "pending", "status", "exclusion"],
+)
 async def test_change_after_first_file_delete(change: str) -> None:
     async with _fixture(3, 1, files=True) as (db, make, root):
         manager = make()
@@ -242,6 +302,13 @@ async def test_change_after_first_file_delete(change: str) -> None:
                 peer.symlink_to(second, target_is_directory=True)
             elif change == "pending":
                 manager.create_task("/in", output_dir=str(second))
+            elif change == "exclusion":
+                conn = db._get_db()
+                await conn.execute(
+                    "INSERT INTO task_output_exclusions VALUES "
+                    "('t000001',CAST(X'80' AS TEXT))",
+                )
+                await conn.commit()
             else:
                 await db.update_status("t000001", "failed")
                 await db.update_status("t000002", "failed")
@@ -262,7 +329,7 @@ async def test_change_after_first_file_delete(change: str) -> None:
         else:
             assert deleted == ["t000000", "t000002"]
             assert [key for key, _ in errors] == ["t000001"]
-            assert await db.get_task("t000001")
+            assert await db.cleanup_task_ids(["completed"]) == {"t000001"}
 
 
 def test_lost_root_cannot_reactivate_old_snapshot(tmp_path: Path) -> None:
