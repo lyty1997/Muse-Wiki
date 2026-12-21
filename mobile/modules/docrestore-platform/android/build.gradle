@@ -9,6 +9,14 @@ plugins {
 group = 'com.docrestore.platform'
 version = '0.1.0'
 
+// 测试和严格 lint 需要当前运行的结果，特别是 GradleDependency 对外部版本的检查。
+tasks.configureEach {
+  if (name == 'testDebugUnitTest' || name.startsWith('lint')) {
+    outputs.doNotCacheIf('每次执行首方测试和 lint') { true }
+    outputs.upToDateWhen { false }
+  }
+}
+
 def persistedTargetSdk = providers.gradleProperty('android.targetSdkVersion').orNull
 if (persistedTargetSdk == null) {
   throw new GradleException(

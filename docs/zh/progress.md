@@ -9,6 +9,13 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-21 · Android 门禁路由与 Gradle 增量构建
+
+分开移动质量和 Android 原生门禁。每个 API 一次 Gradle 调用，保留测试、lint、两种 APK 和
+两份打包清单校验。加入 Gradle 用户目录缓存与编译命中统计，见[基线和消融](performance-review.md#android-增量构建与重复验证)。
+本地 Python 5,750 项通过、24 项跳过，Web 714 项和移动端 20 项通过。独立 Gradle 实验已验证
+缓存命中和输入失效，完整 Android 构建及优化后的远端冷暖缓存耗时待实测。
+
 ## 2026-12-21 · 消除 Expo 开发启动器的 Apollo 告警
 
 保留 SDK 57 和锁定版本，加入[可撤销补丁](../../mobile/README.md#sdk-57-的-expo-开发启动器补丁)。

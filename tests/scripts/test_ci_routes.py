@@ -20,6 +20,23 @@ from scripts.ci_routes import GATES, changed_gates, routes
     (["README.md"], set()),
     (["docs/zh/README.md", "README.en.md"], {"diagrams"}),
     (["backend/a.py", "mobile/App.tsx"], {"backend", "mobile"}),
+    (["mobile/App.tsx", "mobile/tests/feature.test.ts"], {"mobile"}),
+    (["mobile/index.ts"], {"mobile", "android"}),
+    (["mobile/modules/docrestore-platform/src/contracts.ts"], {"mobile"}),
+    (["mobile/App.tsx", "mobile/app.config.ts"], {"mobile", "android"}),
+    (
+        ["mobile/modules/docrestore-platform/android/src/test/java/T.kt"],
+        {"mobile", "android"},
+    ),
+    (
+        ["mobile/modules/docrestore-platform/android/src/main/AndroidManifest.xml"],
+        {"mobile", "android"},
+    ),
+    (["mobile/modules/docrestore-platform/src/NativeCamera.ts"], {"mobile", "android"}),
+    (["mobile/plugins/config.js", "mobile/README.md"], {"mobile", "android"}),
+    (["mobile/package-lock.json"], {"mobile", "android"}),
+    (["mobile/scripts/patch-expo-launcher.mjs"], {"mobile", "android"}),
+    (["mobile/unknown"], {"mobile", "android"}),
     (["frontend/src/App.tsx"], {"frontend"}),
     (["frontend/package-lock.json"], {"backend", "frontend"}),
     (["scripts/start.sh", "docs/a.md"], {"backend", "diagrams"}),
@@ -35,6 +52,59 @@ from scripts.ci_routes import GATES, changed_gates, routes
 ])
 def test_routes(paths: list[str], expected: set[str] | frozenset[str]) -> None:
     assert routes(paths) == expected
+
+
+def test_android_build_and_manifests(tmp_path: Path) -> None:
+    """验证合并调用仍保留所有目标，构建或任一清单失败均不能放行。"""
+    root = Path(__file__).resolve().parents[2]
+    script = root / "mobile/scripts/check-android.sh"
+    android = tmp_path / "android"
+    android.mkdir()
+    wrapper = android / "gradlew"
+    wrapper.write_text("""#!/bin/sh
+echo "$NODE_ENV $*" >> calls
+echo '> Task :lib:compileDebugKotlin FROM-CACHE'
+echo '> Task :lib:compileDebugJavaWithJavac NO-SOURCE'
+echo '> Task :lib:compileDebugUnitTestKotlin'
+echo '> Task :lib:compileDebugUnitTestKotlin'
+if [ "$FAIL" = build ]; then exit 17; fi
+""")
+    npm = tmp_path / "npm"
+    npm.write_text("""#!/bin/sh
+echo "$*" >> calls
+if [ "$FAIL" = "$2" ]; then exit 19; fi
+""")
+    wrapper.chmod(0o700)
+    npm.chmod(0o700)
+    bash = shutil.which("bash")
+    assert bash
+    calls = tmp_path / "calls"
+    success = [
+        "development --no-daemon --build-cache --console=plain -p android "
+        ":docrestore-platform:testDebugUnitTest "
+        ":docrestore-platform:assembleDebugAndroidTest "
+        ":docrestore-platform:lintDebug :app:assembleDebug",
+        "run verify:manifest:instrumentation",
+        "run verify:manifest:app",
+    ]
+    for failure, count in (
+        ("", 3), ("build", 1), ("verify:manifest:instrumentation", 2),
+        ("verify:manifest:app", 3),
+    ):
+        calls.write_text("")
+        result = subprocess.run(  # noqa: S603
+            [bash, str(script)], cwd=tmp_path, capture_output=True, text=True,
+            env={
+                **os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                "FAIL": failure, "GRADLE_USER_HOME": str(tmp_path / "gradle"),
+                "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            },
+            check=False,
+        )
+        assert (result.returncode == 0) == (not failure), result.stderr
+        assert calls.read_text().splitlines() == success[:count]
+        if not failure:
+            assert "FROM-CACHE: 1/2" in result.stdout
 
 
 @pytest.fixture
@@ -212,7 +282,7 @@ def test_git_rename_and_late_path(
         (tmp_path / f"docs/{i}.md").touch()
     run("add", "-A")
     run("commit", "-qm", "new")
-    assert changed_gates(base) == {"frontend", "mobile", "diagrams"}
+    assert changed_gates(base) == {"frontend", "mobile", "android", "diagrams"}
     for missing in ("", "0" * 40, "--stat", "f" * 40):
         assert changed_gates(missing) == GATES
 
