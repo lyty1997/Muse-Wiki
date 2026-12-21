@@ -164,6 +164,8 @@ pytest-xdist 3.8.0。另在 3.11.18、pytest 9.2.0、pytest-xdist 3.9.0 下复�
 本地完整入口仍为 `bash scripts/check_quality.sh`。先用 `pip install -e ".[dev]"` 安装当前检出，
 并安装 Web 和移动端的依赖。脚本优先使用仓库内的 `.venv` 或 `venv`。
 [调度器](../../scripts/check_quality.py)启动时打印并行组数和 pytest 工作进程数。
+本地完整门禁与两个 CI Python 作业均用 [pytest 的耗时报告](https://docs.pytest.org/en/stable/how-to/usage.html#profiling-test-execution-duration)
+列出最慢的 10 个阶段，区分准备、执行与清理。并行运行时各阶段可能重叠。
 资源足够时同时启动以下四组，每组内部依次执行。
 
 | 分组 | 执行顺序 |

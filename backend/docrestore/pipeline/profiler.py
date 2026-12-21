@@ -12,11 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """Pipeline Profiler —— 任务全流程阶段耗时埋点
 
 设计要点（详见 docs/zh/backend/performance_toolkit.md §5）：
 - 默认关闭（PipelineConfig.profiling_enable=False）；禁用时 `stage()` 走
-  `NullProfiler`，单次 ~50ns 开销可忽略
+  `NullProfiler`，复用无状态上下文
 - 启用时事件收集到内存，任务结束调 `export_json()` 写 profile.json、
   `export_summary_table()` 打印扁平化耗时表
 - 支持嵌套（stage 内再开 stage，自动维护 depth）
@@ -79,21 +86,27 @@ class Profiler(Protocol):
 
 
 # ─────────────────────────────────────────────────────────────────
-# NullProfiler：禁用路径的零开销实现
+# NullProfiler：禁用路径
 # ─────────────────────────────────────────────────────────────────
 
 
-@contextlib.contextmanager
-def _null_ctx() -> Iterator[None]:
-    yield
+class _NullStage:
+    """支持重入，避免共享可写的返回值或一次性生成器。"""
+
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        pass
+
+
+_NULL_CTX = _NullStage()
 
 
 class NullProfiler:
-    """禁用时的零开销实现：所有方法 no-op。
-
-    `stage()` 每次返回同一个 context manager 对象，不触发任何计时 /
-    对象分配。单次调用约 50ns（仅函数调用 + yield）。
-    """
+    """禁用时不计时、不保留调用参数，也不为每次调用分配上下文。"""
 
     __slots__ = ()
 
@@ -101,7 +114,7 @@ class NullProfiler:
         self, name: str, **attrs: Any,
     ) -> contextlib.AbstractContextManager[None]:
         del name, attrs
-        return _null_ctx()
+        return _NULL_CTX
 
     def record_external(
         self, name: str, duration_s: float, **attrs: Any,
@@ -264,7 +277,7 @@ _current_profiler: ContextVar[Profiler] = ContextVar(
 def current_profiler() -> Profiler:
     """返回当前 asyncio 任务上下文中的 profiler。
 
-    未设置时返回 NullProfiler 单例（零开销 no-op）。
+    未设置时返回 NullProfiler 单例。
     """
     return _current_profiler.get()
 

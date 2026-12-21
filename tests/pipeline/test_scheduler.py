@@ -12,12 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """PipelineScheduler 单元测试"""
 
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 
@@ -120,20 +126,17 @@ class TestLLMSemaphore:
 
     @pytest.mark.asyncio
     async def test_semaphore_throughput(self) -> None:
-        """并发执行比串行快"""
+        """三个任务都持有许可后才能释放，超时只用于防止回归时死锁。"""
         scheduler = PipelineScheduler(max_concurrent_llm_requests=3)
         sem = scheduler.llm_semaphore
+        barrier = asyncio.Barrier(3)
 
         async def worker() -> None:
             async with sem:
-                await asyncio.sleep(0.05)
+                await barrier.wait()
 
-        start = time.monotonic()
-        await asyncio.gather(*(worker() for _ in range(3)))
-        elapsed = time.monotonic() - start
-
-        # 3 个 0.05s 任务并发应在 ~0.05s 完成，远小于串行 0.15s
-        assert elapsed < 0.12
+        async with asyncio.timeout(5):
+            await asyncio.gather(*(worker() for _ in range(3)))
 
 
 class TestSchedulerIntegration:

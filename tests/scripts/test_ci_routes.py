@@ -128,7 +128,8 @@ def test_local_parallel_checks_overlap_and_keep_failure(gate: Path) -> None:
     )
     assert status == 1
     expected = (
-        "python3 -m pytest --tb=short -n 12 --dist loadfile --max-worker-restart=0"
+        "python3 -m pytest --tb=short --durations=10"
+        " -n 12 --dist loadfile --max-worker-restart=0"
     )
     assert expected in failed
     assert "python3 scripts/check_license_boundary.py" in failed
@@ -136,7 +137,7 @@ def test_local_parallel_checks_overlap_and_keep_failure(gate: Path) -> None:
 
 
 def test_quality_executes_selected_commands_and_fails_closed(gate: Path) -> None:
-    serial = "python3 -m pytest --tb=short"
+    serial = "python3 -m pytest --tb=short --durations=10"
     parallel = f"{serial} -n 4 --dist loadfile --max-worker-restart=0"
     identity = "python3 scripts/check_python_checkout.py"
     web = "npm --prefix frontend run test"

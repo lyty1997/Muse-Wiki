@@ -26,7 +26,7 @@ from typing import IO
 
 Command = tuple[str, ...]
 CHECKOUT = ("python3", "scripts/check_python_checkout.py")
-PYTEST = ("python3", "-m", "pytest", "--tb=short")
+PYTEST = ("python3", "-m", "pytest", "--tb=short", "--durations=10")
 
 
 def _read(path: Path) -> str:
