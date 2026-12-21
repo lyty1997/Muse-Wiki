@@ -25,11 +25,63 @@ CI 在完整检出上用推送前版本或 PR 的目标提交与实际检出的�
 | 根目录说明文档 | 无。README 的外部模型示例需要显式配置凭据，常规 CI 不调用外部模型 |
 | backend、tests、test_images、Python 项目配置和普通脚本 | Python 3.12 严格类型检查、Ruff、当前检出身份及完整 pytest，3.11 兼容测试 |
 | frontend | Web 类型、静态检查及 Vitest |
-| mobile | 移动质量检查和两套 Android 原生构建 |
+| mobile | 始终运行移动质量检查。仅明确属于运行时 JS、移动端单测或说明文档的改动可省去原生构建 |
+| Android 原生源码、资源、测试、Expo 配置、插件、依赖、安装脚本及未分类的移动路径 | 追加 API 36 和 37 两套原生构建 |
 
 Python 3.12 额外安装前端依赖，确保 GFM 与数学公式跨解析器的脱敏用例能运行。
 Web 的 package.json、锁文件或 npm 配置改动也跑 Python 门禁。
 两个 Python 作业分别输出测试解释器实际加载的 SQLite 版本，便于复核不同运行环境的编码行为。
+
+### Android 增量构建与重复验证
+
+保持两个 profile 独立检出和干净预构建。将原生单测、instrumentation APK、严格 lint 和应用
+Debug APK 交给同一个 Gradle 任务图调度，随后分别核验两份打包清单。原生源码变更由 Gradle
+按任务输入失效。构建配置和依赖变更仍走两套完整构建，不能仅按文件扩展名把配置脚本归入 JS。
+允许复用编译产物，首方单测和 lint 每次执行。保留全部 ABI。
+
+在相同文件树上，PR 和 push 的比较基线、所选门禁、凭据可见范围及 runner 环境可能不同；
+新发布依赖也可能影响严格 lint。保留三次独立结论，仅复用 Gradle 状态，不以同树成功记录跳过
+整个工作流。PR 只读缓存，分支推送写入，按矩阵隔离。开发分支的缓存不能保证跨分支可见。
+
+#### 2026-12-21 基线和消融
+
+[dev #200](https://github.com/lyty1997/Muse-Wiki/actions/runs/50751095544)、
+[PR #201](https://github.com/lyty1997/Muse-Wiki/actions/runs/50751169069)、
+[main #202](https://github.com/lyty1997/Muse-Wiki/actions/runs/50754738310)
+对应同一批变更。每个 API 各有三次样本。六个作业都下载了 Gradle 9.3.1 分发包。
+每个作业第一次执行 160 项，第二次执行 263 项、73 项已是最新。按每次调用内的任务路径去重，
+排除无源码和跳过项，Kotlin 与 Java 编译共 49 次，其中 13 次复用当前工作区，跨构建缓存命中
+0 次。旧日志不能还原逐个 Maven 依赖的命中率。
+
+| 原工作流两次 Gradle 调用合计 | dev | PR | main |
+|---|---:|---:|---:|
+| API 36 | 18 分 29 秒 | 20 分 27 秒 | 14 分 57 秒 |
+| API 37 | 17 分 16 秒 | 17 分 08 秒 | 18 分 36 秒 |
+
+共 6,413 秒 Gradle 执行时间，含并行任务。用同树复用成功结论还需证明验证范围覆盖、来源可信、
+工具链一致且未过期。PR 常与 dev 同时启动，等待 dev 会延后 PR 反馈。现阶段不引入等待或取消。
+按 [GitHub 缓存可见范围](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)，
+首次部署缓存的三个事件可能全部冷启动，后续不同源码的构建也能按 Gradle 输入复用未变的任务。
+
+以 `4c44400` 和新增的构建脚本逐路径回放，47 个移动端路径中 11 个只触发移动质量门禁，
+36 个还要求原生矩阵。最近六个触及 mobile 的提交均保留原生矩阵。Expo 通过
+`resolveAppEntry` 查找 `mobile/index.ts`，删除入口可能破坏原生配置，该路径仍触发矩阵。
+
+本地用 JDK 17、Gradle 9.3.1、Apollo 4.4.2 和锁定的 Expo 查询，离线复用依赖。单独建立只预置
+`caches/modules-2` 的 Gradle 用户目录，对 `generateServiceApolloSources` 跟踪成功的只读
+`openat`，按文件路径去重。实际打开的依赖 JAR 有 32 个，32 个都在构建前的缓存清单内。
+此项仅验证本地 Apollo 依赖，跟踪会干扰计时，未计入下列耗时。
+
+每轮换独立项目目录，使用同一 Gradle 用户目录，禁用常驻 daemon。首次生成 19 秒，第二次
+同源生成 10 秒，两个生成任务均命中缓存。换回原版 GetUpdates 查询后 11 秒，只有选项生成
+命中，源码生成重新报告弃用字段。另用三个 JavaCompile 任务验证缓存策略，同源重建时仅普通
+编译命中，模拟单测和 lint 的两个任务仍执行，新增源码后三项都执行。单次样本包括 Gradle
+自身暖机成本，不能据此推算 Android 完整构建收益。
+
+远端复测时分别查看 [Gradle Action](https://github.com/gradle/actions/blob/v5/docs/setup-gradle.md)
+的缓存恢复报告和各作业摘要。摘要列出构建前的 JAR/AAR 数量及新增量，包含可能未用的旧依赖。
+编译命中率以 `FROM-CACHE` 除以有源码且未跳过的 Kotlin/Java 编译任务，另报
+`UP-TO-DATE`。对照墙钟用整个作业耗时，包含恢复与保存缓存，不对并行作业直接求和。
 
 ## 实测范围
 
