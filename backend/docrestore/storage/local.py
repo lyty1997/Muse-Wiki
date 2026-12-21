@@ -32,6 +32,7 @@ from pathlib import Path
 import aiofiles
 
 from docrestore.pipeline.path_guard import resolve_work_root
+from docrestore.storage.output_watch import OutputWatch
 from docrestore.storage.base import (
     DEFAULT_CHUNK_SIZE,
     StorageArea,
@@ -89,6 +90,10 @@ class LocalFileSystemStorage:
     def managed_roots(self) -> tuple[Path, ...]:
         """返回实际注入的受管根，用于校验独立资料库的边界。"""
         return tuple(self._roots.values())
+
+    def output_watch(self) -> OutputWatch:
+        """只由批量清理调用者在本次操作内持有。"""
+        return OutputWatch(self._roots[StorageArea.OUTPUTS])
 
     def path_for_key(self, key: str) -> Path:
         """key → 绝对路径；词法非法或越界抛 ``StorageKeyInvalidError``。
@@ -273,6 +278,14 @@ class LocalFileSystemStorage:
             keys.append(key)
         return sorted(keys)
 
+    def _deletion_root(self, prefix: str) -> Path:
+        """删除使用的是已核准的规范 key，不能把后来出现的别名解释成另一个目标。"""
+        area, relative = validate_key_syntax(prefix)
+        base = self.path_for_key(prefix)
+        if base != self._roots[area] / relative:
+            raise StorageKeyInvalidError("待删除目录已改指其他位置")
+        return base
+
     async def delete_prefix(self, prefix: str) -> int:
         """删除 ``prefix`` 下整棵子树，返回删除的对象数；不存在返回 ``0``。
 
@@ -280,7 +293,7 @@ class LocalFileSystemStorage:
         ``rmtree(ignore_errors=True)`` 静默且不可逆）。越界判定已内置在
         ``path_for_key``，调用方不必也不应在外面再补一层。
         """
-        base = self.path_for_key(prefix)
+        base = self._deletion_root(prefix)
         return await asyncio.to_thread(_delete_prefix_sync, base)
 
     def output_dependencies(self, original: str, key: str) -> set[Path]:
@@ -308,7 +321,7 @@ class LocalFileSystemStorage:
 
     async def delete_unshared(self, prefix: str, references: Mapping[str, str]) -> int:
         """分开保护共享子树和到达其他输出所需的路径，沿途独占的文件仍须回收。"""
-        base = self.path_for_key(prefix)
+        base = self._deletion_root(prefix)
 
         def protected_paths() -> tuple[set[Path], set[Path]]:
             keep = set()
@@ -404,6 +417,8 @@ def _delete_unshared_sync(base: Path, keep: set[Path], via: set[Path]) -> int:
     count = 0
     while pending:
         directory = pending.pop()
+        if directory.resolve() != directory:
+            raise StorageKeyInvalidError("待清理的共享目录已改指其他位置")
         if not directory.exists():
             continue
         for path in directory.iterdir():
@@ -423,6 +438,8 @@ def _delete_unshared_sync(base: Path, keep: set[Path], via: set[Path]) -> int:
 
 def _delete_prefix_sync(base: Path) -> int:
     """删子树并返回删除的文件数（阻塞，需放线程）。"""
+    if base.resolve() != base:
+        raise StorageKeyInvalidError("待删除目录已改指其他位置")
     if base.is_file():
         base.unlink(missing_ok=True)
         return 1

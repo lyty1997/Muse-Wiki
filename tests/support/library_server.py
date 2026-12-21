@@ -94,6 +94,8 @@ def _development(port: int) -> int:
         patch.object(engine_manager, "create_engine", return_value=FixtureOCREngine()),
     ):
         application = app.create_app(config, auto_configure=False)
+        # 复用独立进程检查真实启动，避免 pytest 收集时导入的 SDK 干扰。
+        assert "litellm" not in sys.modules
         uvicorn.run(application, host="127.0.0.1", port=port, lifespan="on")
     return 0
 

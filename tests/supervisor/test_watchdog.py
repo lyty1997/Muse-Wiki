@@ -11,18 +11,24 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
 import time
 from unittest.mock import patch
-import venv
 
 import pytest
 
 from docrestore.supervisor.base import StdioSpec, SupervisedProcess
 from docrestore.supervisor.posix import PosixProcessSupervisor
+from tests.support.isolated_control import control_python
+
+
+def test_public_pipeline_config() -> None:
+    from docrestore import PipelineConfig
+    from docrestore.pipeline.config import PipelineConfig as Config
+
+    assert PipelineConfig is Config
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux",
@@ -176,45 +182,7 @@ async def _wait_identity_gone_async(
 @pytest.fixture(scope="module")
 def isolated_control_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """构建无 PYTHONPATH 的隔离 control，验证 ``-I -m`` 只从已安装树导入。"""
-    root = tmp_path_factory.mktemp("watchdog-control")
-    venv.EnvBuilder(
-        with_pip=False,
-        system_site_packages=True,
-        symlinks=True,
-    ).create(root)
-    executable = root / "bin" / "python"
-    query = subprocess.run(  # noqa: S603 - 固定测试解释器与列表 argv
-        [
-            str(executable),
-            "-I",
-            "-c",
-            "import sysconfig; print(sysconfig.get_path('purelib'))",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    site_packages = Path(query.stdout.strip())
-    source_package = Path(__file__).parents[2] / "backend" / "docrestore"
-    shutil.copytree(
-        source_package,
-        site_packages / "docrestore",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-    probe = subprocess.run(  # noqa: S603 - 固定测试解释器与列表 argv
-        [
-            str(executable),
-            "-I",
-            "-c",
-            "import docrestore.supervisor.watchdog as w; print(w.__file__)",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        env={"PATH": os.defpath},
-    )
-    assert str(site_packages / "docrestore") in probe.stdout
-    return executable
+    return control_python(tmp_path_factory.mktemp("watchdog-control"))
 
 
 def test_published_identity_ignores_incomplete_pid_file(tmp_path: Path) -> None:

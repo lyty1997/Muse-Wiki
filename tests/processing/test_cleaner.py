@@ -244,6 +244,16 @@ class TestCollapseDegenerateRuns:
         assert (await cleaner.clean(page)).text == raw
         assert cleaner.has_suspected_degenerate_run(page.text)
 
+    @pytest.mark.parametrize("period", range(1, 17))
+    def test_near_loop_exact_mismatch_limit(
+        self, cleaner: OCRCleaner, period: int,
+    ) -> None:
+        """128 次比较恰好错 16 次，最长连续相符段只有七个字符。"""
+        text = "".join(chr(0x4E00 + i) for i in range(period))
+        for i in range(128):
+            text += chr(0x5E00 + i) if i % 8 == 7 else text[-period]
+        assert cleaner.has_suspected_degenerate_run(text)
+
     def test_near_loop_ignores_dividers_and_protected_link_targets(
         self, cleaner: OCRCleaner,
     ) -> None:
@@ -415,7 +425,7 @@ class TestCollapseDegenerateRuns:
 
     @pytest.mark.parametrize("destination", [
         "/folder" * 50, "a/" + "xy" * 140, "a(b)/" + "/folder" * 50,
-    ])
+    ], ids=["folder", "repeated-pair", "parentheses"])
     def test_link_targets_survive_both_loop_detectors(
         self, cleaner: OCRCleaner, destination: str,
     ) -> None:

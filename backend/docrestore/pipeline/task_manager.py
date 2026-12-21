@@ -59,6 +59,7 @@ from docrestore.pipeline.config import (
 from docrestore.pipeline.pipeline import (
     Pipeline, PrivateProcessingFailure, PrivateValidationFailure,
 )
+from docrestore.pipeline.output_index import OutputIndex
 from docrestore.pipeline.quality_report import (
     DOCUMENT_NOT_READY,
     PRIVATE_OUTPUT_CONFLICT,
@@ -87,7 +88,7 @@ from docrestore.utils.async_lifecycle import finish_before_cancel
 from docrestore.persistence.database import OutputOwner, TaskListItem, TaskListResult
 
 if TYPE_CHECKING:
-    from docrestore.persistence.database import TaskDatabase, TaskRow
+    from docrestore.persistence.database import ResultRow, TaskDatabase, TaskRow
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +163,7 @@ class Task:
     def owner(self) -> OutputOwner:
         return OutputOwner(
             self.task_id, self.output_dir, self.created_at.isoformat(),
-            self.output_root, self.legacy_roots,
+            self.output_root, self.legacy_roots, self.status.value, self.output_claimed,
         )
 
     @property
@@ -239,6 +240,22 @@ def _overlaps(first: str | None, second: str | None) -> bool:
 
 def _occupied(prefix: str | None, held: Iterable[str]) -> bool:
     return any(_overlaps(prefix, other) for other in held)
+
+
+def _direct_root(owner: Task | OutputOwner) -> str | None:
+    """只能用直接登记的规范 POSIX 路径排除无关项。别名和旧路径仍需实际核对。"""
+    root = owner.output_root
+    if (os.name == "posix" and isinstance(root, str) and root == owner.output_dir
+            and owner.legacy_roots is None and root.startswith("/") and root != "/"
+            and not root.startswith("//") and root == os.path.normpath(root)):
+        return root
+    return None
+
+
+def _needs_check(direct_root: str | None, owner: Task | OutputOwner) -> bool:
+    # _output_prefix 只接受仍落在登记根的映射，互不包含的直接根不能接手对方的交付。
+    return (direct_root is None or (other := _direct_root(owner)) is None
+            or _overlaps(direct_root, other))
 
 
 @dataclass
@@ -537,39 +554,43 @@ class TaskManager:
 
         loaded = 0
         incomplete = False
-        page = 1
+        before: tuple[bytes, bytes] | None = None
         while True:
             revision = self._ownership_revision
             try:
-                listing = await self._db.list_tasks(
-                    page=page, page_size=page_size,
+                batch, following, damaged = await self._db.history_batch(
+                    before, page_size,
                 )
             except Exception as exc:
                 if self._production_runtime:
                     logger.error(
-                        "load_persisted_tasks: list_tasks 失败: %s",
+                        "load_persisted_tasks: 读取历史任务失败: %s",
                         stable_failure_summary("TASK_LIST_LOAD_FAILED", exc),
                     )
                 else:
-                    logger.exception("load_persisted_tasks: list_tasks 失败")
+                    logger.exception("load_persisted_tasks: 读取历史任务失败")
                 return loaded
-            for item in listing.tasks:
-                if item.task_id in self._tasks:
-                    continue
+            if damaged:
+                logger.error("load_persisted_tasks: 已隔离排序键不是文本的历史记录")
+                incomplete = True
+            for item in batch:
+                if revision != self._ownership_revision:
+                    break
+                key = "<任务标识损坏>"
                 try:
-                    row = await self._db.get_task(item.task_id)
-                    if row is None:
+                    key = item.task_id
+                    if key in self._tasks:
                         continue
+                    row, rows = item.decode()
                     task = self._from_row(row)
+                    await self._restore_results(task, rows)
                 except Exception as exc:
-                    # 单条行损坏（status 不在枚举 / config JSON 损坏 / 时间格式
-                    # 异常）只跳过该任务，不能让它中断整个分页加载、使后续任务
-                    # 重启后全部从 UI 消失。
+                    # 损坏的配置、状态或不完整的分册、失效前缀只隔离本条记录。
                     incomplete = True
                     if self._production_runtime:
                         logger.error(
                             "load_persisted_tasks: 跳过损坏任务行 (%s): %s",
-                            item.task_id,
+                            key,
                             stable_failure_summary(
                                 "TASK_ROW_HYDRATE_FAILED", exc,
                             ),
@@ -577,55 +598,9 @@ class TaskManager:
                     else:
                         logger.exception(
                             "load_persisted_tasks: 跳过损坏任务行 (%s)",
-                            item.task_id,
+                            key,
                         )
                     continue
-                # 加载结果元信息 + 从磁盘 fallback markdown
-                try:
-                    rows = await self._db.get_results(item.task_id)
-                except Exception as exc:
-                    if self._production_runtime:
-                        logger.error(
-                            "load_persisted_tasks: get_results 失败 (%s): %s",
-                            item.task_id,
-                            stable_failure_summary(
-                                "TASK_RESULTS_LOAD_FAILED", exc,
-                            ),
-                        )
-                    else:
-                        logger.exception(
-                            "load_persisted_tasks: get_results 失败 (%s)",
-                            item.task_id,
-                        )
-                    # 查询失败不能装成零分册旧任务，否则可能发布根目录中的上轮内容。
-                    incomplete = True
-                    continue
-                if len(rows) != item.result_count:
-                    logger.warning(
-                        "load_persisted_tasks: 分册登记条数与清单不符，跳过任务 (%s)",
-                        item.task_id,
-                    )
-                    incomplete = True
-                    continue
-                expected = task.owner.expected_root
-                output_prefix = self._try_output_prefix(
-                    expected or task.output_dir, expected,
-                )
-                task.results = self._checked_results(output_prefix, [
-                    PipelineResult(
-                        output_path=Path(r.output_path), markdown="",
-                        doc_title=r.doc_title or "", doc_dir=r.doc_dir or "",
-                        error=self._error_for_exposure(
-                            r.error if r.warnings is not None else DOCUMENT_NOT_READY,
-                            code="TASK_DOCUMENT_FAILED",
-                        ) or "",
-                        warnings=list(r.warnings or ()), preview_pages=r.preview_pages,
-                        page_keys=r.page_keys,
-                    )
-                    for r in rows
-                ])
-                if output_prefix and task.output_claimed and not task.output_superseded:
-                    await self._load_result_contents(task, output_prefix)
                 if revision != self._ownership_revision:
                     break
                 if task.task_id not in self._tasks:
@@ -634,12 +609,12 @@ class TaskManager:
                     self._tasks[task.task_id] = task
                     loaded += 1
             if revision != self._ownership_revision:
-                # 删除会移动后续页的偏移，已发布的记录已同步撤销，可直接跳过。
-                page = 1
+                # 归属变化时放弃本批快照，已发布的记录已同步撤销，可直接跳过。
+                before = None
                 continue
-            if (page * page_size) >= listing.total:
+            if following is None:
                 break
-            page += 1
+            before = following
 
         self._hydrated_from_db = not incomplete
         if loaded > 0:
@@ -647,6 +622,28 @@ class TaskManager:
                 "load_persisted_tasks: 从 DB 装回 %d 个历史任务", loaded,
             )
         return loaded
+
+    async def _restore_results(self, task: Task, rows: list[ResultRow]) -> None:
+        """先证实分册登记，再读取仍归属本任务的正文。零分册访问时再核验根。"""
+        if not rows:
+            return
+        expected = task.owner.expected_root
+        prefix = self._try_output_prefix(expected or task.output_dir, expected)
+        task.results = self._checked_results(prefix, [
+            PipelineResult(
+                output_path=Path(r.output_path), markdown="",
+                doc_title=r.doc_title or "", doc_dir=r.doc_dir or "",
+                error=self._error_for_exposure(
+                    r.error if r.warnings is not None else DOCUMENT_NOT_READY,
+                    code="TASK_DOCUMENT_FAILED",
+                ) or "",
+                warnings=list(r.warnings or ()), preview_pages=r.preview_pages,
+                page_keys=r.page_keys,
+            )
+            for r in rows
+        ])
+        if prefix and task.output_claimed and not task.output_superseded:
+            await self._load_result_contents(task, prefix)
 
     async def _load_result_contents(self, task: Task, root: str) -> None:
         """分册登记与原落点一致后，另查登记路径当前是否可用。"""
@@ -774,6 +771,7 @@ class TaskManager:
             mode_recorded=True,
         )
         self._tasks[task_id] = task
+        self._ownership_revision += 1
 
         # 异步写 DB（不阻塞创建流程）
         if self._db is not None:
@@ -1465,7 +1463,7 @@ class TaskManager:
 
         all_tasks = sorted(
             self._tasks.values(),
-            key=lambda t: t.created_at,
+            key=lambda t: (t.created_at, t.task_id),
             reverse=True,
         )
         if status is not None:
@@ -1949,7 +1947,8 @@ class TaskManager:
         return True
 
     async def delete_task(  # noqa: C901
-        self, task_id: str,
+        self, task_id: str, *, _batch: OutputIndex | None = None,
+        _statuses: set[str] | None = None,
     ) -> str | None:
         """删除任务及其产物。
 
@@ -1958,17 +1957,27 @@ class TaskManager:
         - 错误信息字符串：任务不可删除
         - 空字符串：删除成功
         """
-        task = await self.get_task_async(task_id)
+        if (_batch and task_id not in self._tasks and task_id in _batch.pending
+                and self._current_batch(_batch)):
+            row = _batch.take_row(task_id)
+            if row is None:
+                return "清理登记无效，已保留任务和文件"
+            task: Task | None = self._from_row(row)
+        else:
+            task = await self.get_task_async(task_id)
         if task is None:
             return None
 
         if task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING):
             return "任务运行中，请先取消"
+        if _statuses is not None and task.status.value not in _statuses:
+            return "任务状态已变化，已保留任务和文件"
 
         if not await self._owns_registration(task):
             # 未登记的内存任务不能删除相同 ID 的历史记录。
             if self._tasks.get(task_id) is task:
                 self._tasks.pop(task_id)
+                self._ownership_revision += 1
             return ""
 
         # Storage 删除前二次校验边界（#34 TOCTOU 防御）：以当前注入的
@@ -1999,7 +2008,10 @@ class TaskManager:
                 return "任务正在删除，请稍后"
             if _occupied(output_prefix, self._resuming_output_prefixes):
                 return "任务正在继续，暂不能删除"
-            reserved = self._reserved_paths()
+            if _batch is not None and not self._current_batch(_batch):
+                _batch = None
+            # 只对建表时无临时写者、且登记和占用均无变化的批次复用空集合。
+            reserved = self._reserved_paths() if _batch is None else {}
             if (self._in_use(output_prefix)
                     or _occupied(output_prefix, reserved.values())):
                 return "任务仍在处理或收尾，暂不能删除"
@@ -2009,9 +2021,14 @@ class TaskManager:
             # 共享目录护栏（#20）：检查时排除当前任务，而不是预先摘除记录；
             # 这样 Storage 删除失败时内存/DB 元数据仍完整可见、可重试。
             try:
-                peers = await self._output_peers(
-                    task, output_prefix, include_older=True,
-                ) if task.output_claimed else _OutputPeers()
+                if _statuses is not None:
+                    peers = await self._cleanup_peers(_batch, task, output_prefix)
+                elif task.output_claimed:
+                    peers = await self._output_peers(
+                        task, output_prefix, include_older=True, deleting=True,
+                    )
+                else:
+                    peers = _OutputPeers()
             except OutputOwnershipUnavailable:
                 return "输出目录归属核对失败，请稍后重试"
             if peers.uncertain:
@@ -2095,7 +2112,9 @@ class TaskManager:
             # DB 后删；若失败则内存记录保留。产物可能已删，但重试时幂等
             # delete_prefix 会收敛，不产生重启后复活的幽灵任务。
             try:
-                await finish_before_cancel(self._forget_task(task_id, peers))
+                await finish_before_cancel(self._forget_task(
+                    task_id, peers, _batch, output_prefix,
+                ))
             except Exception as exc:  # noqa: BLE001
                 if self._production_runtime:
                     error = stable_failure_summary("TASK_DELETE_PERSIST_FAILED", exc)
@@ -2107,32 +2126,65 @@ class TaskManager:
         finally:
             self._deleting_output_prefixes.discard(output_prefix)
 
-    async def _forget_task(self, task_id: str, peers: _OutputPeers) -> None:
+    async def _forget_task(
+        self, task_id: str, peers: _OutputPeers, batch: OutputIndex | None,
+        prefix: str,
+    ) -> None:
         """DB 提交与进程内撤销共同完成后，方可响应取消和释放目录。"""
         if self._db is not None:
-            if peers.superseded or peers.nested:
+            if batch is not None:
+                await self._db.delete_task(
+                    task_id, superseded=peers.superseded, nested=peers.nested,
+                    version=batch.version,
+                )
+            elif peers.superseded or peers.nested:
                 await self._db.delete_task(
                     task_id, superseded=peers.superseded, nested=peers.nested,
                 )
             else:
                 await self._db.delete_task(task_id)
         peers.mark(self._tasks)
-        self._tasks.pop(task_id, None)
+        removed = self._tasks.pop(task_id, None)
         self._ownership_revision += 1
+        if batch is not None:
+            batch.committed(task_id, prefix, loaded=removed is not None)
 
     async def _output_peers(
-        self, task: Task, prefix: str, *, include_older: bool = False,
+        self, task: Task, prefix: str, *,
+        include_older: bool = False, deleting: bool = False,
     ) -> _OutputPeers:
         """按目录段核对交叠范围。写入和删除还须知道哪些旧任务受影响。"""
+        # 删除还要收集不相交目录对路径各段的引用。其余操作先排除无关根，
+        # 保留所有已认领 ID，避免数据库再次装回刚排除的任务。
+        direct = None if deleting else _direct_root(task)
+        loaded = {key: t for key, t in self._tasks.items() if t.output_claimed}
         owners = {
-            other.task_id: other.owner
-            for other in self._tasks.values()
-            if other.output_claimed
+            key: t.owner for key, t in loaded.items() if _needs_check(direct, t)
         }
         if self._db is not None:
             try:
-                for owner in await self._db.output_owners(owners):
+                for owner in await self._db.output_owners(() if deleting else loaded):
+                    if not _needs_check(direct, owner):
+                        continue
+                    known = owners.get(owner.task_id)
+                    if known and (
+                        known.output_dir != owner.output_dir
+                        or known.expected_root != owner.expected_root
+                        or known.legacy_roots != owner.legacy_roots
+                    ):
+                        # 同一 ID 的两个落点都要保护。仅两个直接根均无关时继续。
+                        if owner.task_id == task.task_id or not all(
+                            entry.output_dir == entry.output_root
+                            and (key := self._try_output_prefix(
+                                entry.output_dir, entry.output_root,
+                            )) is not None
+                            and not _overlaps(key, prefix)
+                            for entry in (owner, known)
+                        ):
+                            raise OutputOwnershipUnavailable(task.output_dir, "核对")
                     owners[owner.task_id] = owner
+            except OutputOwnershipUnavailable:
+                raise
             except Exception as exc:
                 logger.warning("核对任务输出归属失败，错误类型 %s", type(exc).__name__)
                 raise OutputOwnershipUnavailable(task.output_dir, "核对") from None
@@ -2213,31 +2265,8 @@ class TaskManager:
             )
 
         if self._db is not None:
-            for status in (
-                "pending", "processing", "completed", "failed",
-            ):
-                page = 1
-                while True:
-                    try:
-                        result = await self._db.list_tasks(
-                            status=status, page=page, page_size=200,
-                        )
-                    except Exception:
-                        # 不能 break 返回"残缺集合"：少收一个被引用目录会让上传
-                        # 清理误删仍在用的 upload_dir（烂图事故）。上抛让调用方按
-                        # 保守策略跳过本轮清理（fail-safe 而非 fail-open）。
-                        logger.warning(
-                            "DB list_tasks 失败 status=%s page=%d，中止引用目录"
-                            "收集并上抛，调用方将跳过本轮清理",
-                            status, page,
-                        )
-                        raise
-                    dirs.update(
-                        t.image_dir for t in result.tasks if t.image_dir
-                    )
-                    if len(result.tasks) < 200:
-                        break
-                    page += 1
+            # 上抛读取失败，由 TTL / 关停清理跳过整轮，不能返回部分引用。
+            dirs.update(await self._db.referenced_image_dirs())
         return dirs
 
     async def _collect_cleanup_targets(
@@ -2254,18 +2283,107 @@ class TaskManager:
             )
 
         if self._db is not None:
-            # 分页拿全量（page_size 上限较大，一次尽量拿多）
-            for status in statuses:
-                page = 1
-                while True:
-                    result = await self._db.list_tasks(
-                        status=status, page=page, page_size=200,
-                    )
-                    target_ids.update(t.task_id for t in result.tasks)
-                    if len(result.tasks) < 200:
-                        break
-                    page += 1
+            target_ids.update(await self._db.cleanup_task_ids(statuses))
         return sorted(target_ids)
+
+    def _current_batch(self, batch: OutputIndex) -> bool:
+        return (
+            self._ownership_revision == batch.revision
+            and len(self._tasks) == batch.in_memory
+            and batch.watch.unchanged()
+        )
+
+    async def _cleanup_index(self) -> OutputIndex | None:
+        """无在途写者时合并内存与库内持有人。建表过程中出现变更则逐项实时核对。"""
+        if any(t.status not in _TERMINAL_STATUSES or t.active_prefix is not None
+               for t in self._tasks.values()):
+            return None
+        revision = self._ownership_revision
+        count = len(self._tasks)
+        owners = {t.task_id: t.owner for t in self._tasks.values()}
+        db = self._db
+        version = None
+        if db:
+            try:
+                version = await db.output_version()
+                persisted = {o.task_id: o for o in await db.output_owners(
+                    include_unclaimed=True,
+                )}
+                if any(persisted.get(key) != owner for key, owner in owners.items()):
+                    return None
+                owners = persisted
+            except Exception as exc:
+                logger.warning(
+                    "批量归属读取失败，逐项复核，错误类型 %s", type(exc).__name__,
+                )
+                return None
+        if not owners:
+            return None
+        batch = OutputIndex(self._storage.output_watch(), revision, version, count)
+        keep = False
+        try:
+            ready = await finish_before_cancel(asyncio.to_thread(
+                batch.build, owners, self._try_output_prefix,
+            ))
+            if not ready or not self._current_batch(batch):
+                return None
+            if db and await db.output_version() != version:
+                return None
+            keep = True
+            return batch
+        except Exception as exc:
+            logger.warning(
+                "批量归属复核失败，逐项复核，错误类型 %s", type(exc).__name__,
+            )
+            return None
+        finally:
+            if not keep:
+                batch.watch.close()
+
+    async def _cleanup_version(
+        self, batch: OutputIndex | None, task: Task,
+    ) -> OutputIndex | None:
+        """批次失效时同样必须核对当前任务状态和登记身份。"""
+        db = self._db
+        try:
+            if batch and db and await db.output_version() != batch.version:
+                batch.watch.close()
+                batch = None
+            if batch is None and db:
+                row = await db.get_task(task.task_id)
+                if row is None or self._from_row(row).owner != task.owner:
+                    raise OutputOwnershipUnavailable(task.output_dir, "核对")
+        except OutputOwnershipUnavailable:
+            raise
+        except Exception as exc:
+            logger.warning("任务库版本复核失败，错误类型 %s", type(exc).__name__)
+            raise OutputOwnershipUnavailable(task.output_dir, "核对") from None
+        return batch
+
+    async def _cleanup_peers(
+        self, batch: OutputIndex | None, task: Task, prefix: str,
+    ) -> _OutputPeers:
+        """已经登记删除占用。只有稳定的无交叠项才能省略重新解析。"""
+        batch = await self._cleanup_version(batch, task)
+        if batch is None:
+            return await self._output_peers(
+                task, prefix, include_older=True, deleting=True,
+            ) if task.output_claimed else _OutputPeers()
+        if not self._current_batch(batch) or not batch.contains(task.owner):
+            raise OutputOwnershipUnavailable(task.output_dir, "核对")
+        if not task.output_claimed:
+            return _OutputPeers()
+        matches = batch.peers(task.task_id, prefix)
+        if not matches:
+            return _OutputPeers()
+        peers = await asyncio.to_thread(
+            self._classify_owners, matches, task, prefix, True,
+        )
+        db = self._db
+        if ((db and await db.output_version() != batch.version)
+                or not self._current_batch(batch)):
+            raise OutputOwnershipUnavailable(task.output_dir, "核对")
+        return peers
 
     async def cleanup_tasks(
         self,
@@ -2288,26 +2406,47 @@ class TaskManager:
             return [], []
 
         target_ids = await self._collect_cleanup_targets(normalized)
+        selected = set(normalized)
+        batch = await self._cleanup_index() if len(target_ids) > 1 else None
 
         deleted: list[str] = []
         errors: list[tuple[str, str]] = []
-        for tid in target_ids:
-            try:
-                err = await self.delete_task(tid)
-            except Exception as exc:  # noqa: BLE001
-                error = (
-                    stable_failure_summary("TASK_DELETE_FAILED", exc)
-                    if self._production_runtime
-                    else str(exc)
-                )
-                errors.append((tid, error))
-                continue
-            if err is None:
-                errors.append((tid, "任务不存在"))
-            elif err:
-                errors.append((tid, err))
-            else:
-                deleted.append(tid)
+        try:
+            for index, tid in enumerate(target_ids):
+                if (batch and self._db and index % 200 == 0
+                        and self._current_batch(batch)):
+                    cold = [
+                        key for key in target_ids[index:index + 200]
+                        if key not in self._tasks
+                    ]
+                    if cold:
+                        try:
+                            batch.pending = await self._db.cleanup_rows(cold)
+                        except Exception as exc:
+                            logger.warning(
+                                "清理登记批读失败，逐项核对，错误类型 %s",
+                                type(exc).__name__,
+                            )
+                            batch.watch.close()
+                try:
+                    err = await self.delete_task(tid, _batch=batch, _statuses=selected)
+                except Exception as exc:  # noqa: BLE001
+                    error = (
+                        stable_failure_summary("TASK_DELETE_FAILED", exc)
+                        if self._production_runtime
+                        else str(exc)
+                    )
+                    errors.append((tid, error))
+                    continue
+                if err is None:
+                    errors.append((tid, "任务不存在"))
+                elif err:
+                    errors.append((tid, err))
+                else:
+                    deleted.append(tid)
+        finally:
+            if batch:
+                batch.watch.close()
         return deleted, errors
 
     async def retry_task(

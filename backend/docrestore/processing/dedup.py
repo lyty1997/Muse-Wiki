@@ -190,9 +190,7 @@ class PageDeduplicator:
     ) -> MergeResult:
         """合并两页文本，检测并去除重叠区域。
 
-        检测策略：
-        1. 先做 suffix-prefix 精确锚定（A 真正尾部 == B 真正头部）
-        2. 否则仅接受 SequenceMatcher 返回的首尾锚定完整行
+        仅接受首尾精确锚定且无字段冲突的完整行。
 
         text_a 为累计成稿时，previous_source 必须是紧邻 text_b 的来源页。
         Page marker 行（<!-- page: xxx -->）会被保留，不参与重叠检测。
@@ -301,60 +299,13 @@ class PageDeduplicator:
     def _match_overlap(
         self, a_content_lines: list[str], b_content_lines: list[str],
     ) -> tuple[int, float]:
-        # 路径 1：suffix-prefix 精确锚定
-        sp_overlap = self._find_suffix_prefix_overlap(
-            a_content_lines, b_content_lines,
-        )
-        if sp_overlap > 0:
-            if _nearby_field_conflict(a_content_lines, b_content_lines, sp_overlap):
-                return 0, 0.0
-            return sp_overlap, 1.0
-
-        # 路径 2：对纯内容做 SequenceMatcher 最长块检测
-        ratio = self._config.search_ratio
-        tail_count = max(1, int(len(a_content_lines) * ratio))
-        head_count = max(1, int(len(b_content_lines) * ratio))
-        tail_a = a_content_lines[-tail_count:]
-        head_b = b_content_lines[:head_count]
-
-        # 用 SequenceMatcher 找最长匹配块
-        matcher = SequenceMatcher(None, tail_a, head_b)
-        match = matcher.find_longest_match(
-            0, len(tail_a), 0, len(head_b)
-        )
-
-        if match.size == 0:
+        # 更短的首尾重叠是最长重叠的前缀，不可能额外提供不同的非空行。
+        overlap = self._find_suffix_prefix_overlap(a_content_lines, b_content_lines)
+        if not overlap or _nearby_field_conflict(
+            a_content_lines, b_content_lines, overlap,
+        ):
             return 0, 0.0
-
-        # **关键约束**：匹配块必须同时锚定 A 真尾部和 B 真头部。
-        # - match.a + match.size == len(tail_a)：块贴在 tail_a 末尾
-        # - match.b == 0：块贴在 head_b 开头
-        # 任一不满足说明匹配到了页中间的巧合重复，不是真的页面重叠
-        anchored_at_a_tail = (match.a + match.size) == len(tail_a)
-        anchored_at_b_head = match.b == 0
-        if not (anchored_at_a_tail and anchored_at_b_head):
-            return 0, 0.0
-
-        # 检查匹配区域中非空行数量，太少则视为无效重叠
-        matched_lines = tail_a[match.a : match.a + match.size]
-        distinct_lines = {line for line in matched_lines if line.strip()}
-        if len(distinct_lines) < 2:
-            return 0, 0.0
-        if _nearby_field_conflict(a_content_lines, b_content_lines, match.size):
-            return 0, 0.0
-
-        # 计算匹配区域的相似度
-        matched_a = "\n".join(matched_lines)
-        matched_b = "\n".join(
-            head_b[match.b : match.b + match.size]
-        )
-        similarity = SequenceMatcher(
-            None, matched_a, matched_b
-        ).ratio()
-
-        if similarity < self._config.similarity_threshold:
-            return 0, similarity
-        return match.size, similarity
+        return overlap, 1.0
 
     def _assemble_merge(
         self,
@@ -489,12 +440,28 @@ class IncrementalMerger:
 
     def __init__(self, config: DedupConfig) -> None:
         self._dedup = PageDeduplicator(config)
-        self._merged_markdown: str = ""
+        # 保留尾随空行，只有读取时才按成稿契约去掉末尾 LF。
+        self._lines: list[str] = []
+        self._has_cr = False
+        self._markdown: str | None = None
         self._previous_page_text: str | None = None
         self._page_names: list[str] = []
         self._markers: set[str] = set()
         self._all_regions: list[Region] = []
         self._labels = PageImageLabels()
+
+    def _tail_start(self, new_page: str) -> int:
+        """最多匹配新页全部行，再多取冲突字段窗口及一个末尾空行。"""
+        if self._has_cr or "\r" in new_page:
+            # 确认重叠时批量算法会规范化整篇 CR/CRLF，不能只更新末尾。
+            return 0
+        remaining = new_page.count("\n") + 1 + _FIELD_CONTEXT_LINES + 1
+        start = len(self._lines)
+        while start and remaining:
+            start -= 1
+            if self._lines[start] not in self._markers:
+                remaining -= 1
+        return start
 
     def add_page(
         self, page: PageOCR, *, page_name: str | None = None,
@@ -506,18 +473,26 @@ class IncrementalMerger:
         body = self._labels.bind(rewrite_image_refs_to_ocr_dir(page, ocr_dirname))
         new_page_text = f"{marker}\n{body}"
 
-        if not self._merged_markdown:
-            self._merged_markdown = new_page_text
+        self._markdown = None
+        if not self._lines:
+            self._lines = new_page_text.split("\n")
+            self._has_cr = "\r" in new_page_text
             page.source_overlap_before = 0
         elif source_join is not None:
-            self._merged_markdown += source_join + new_page_text
+            addition = source_join + new_page_text
+            head, *lines = addition.split("\n")
+            self._lines[-1] += head
+            self._lines.extend(lines)
+            self._has_cr = self._has_cr or "\r" in addition
         else:
+            start = self._tail_start(new_page_text)
             result = self._dedup.merge_two_pages(
-                self._merged_markdown, new_page_text,
+                "\n".join(self._lines[start:]), new_page_text,
                 previous_source=self._previous_page_text,
                 registered=self._markers,
             )
-            self._merged_markdown = result.text
+            self._lines[start:] = result.text.split("\n")
+            self._has_cr = "\r" in result.text
             page.source_overlap_before = result.overlap_lines
 
         self._previous_page_text = new_page_text
@@ -526,7 +501,9 @@ class IncrementalMerger:
 
     def get_markdown(self) -> str:
         """返回当前合并的 markdown（与 merge_all_pages 一致，末尾去换行）。"""
-        return self._merged_markdown.rstrip("\n")
+        if self._markdown is None:
+            self._markdown = "\n".join(self._lines).rstrip("\n")
+        return self._markdown
 
     def get_all_images(self) -> list[Region]:
         """返回所有已合并页面的 Region 汇总。"""

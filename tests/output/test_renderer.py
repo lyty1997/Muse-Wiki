@@ -24,10 +24,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from docrestore.models import MergedDocument, PageOCR, Region
+from docrestore.output import markdown_refs
 from docrestore.output.renderer import (
     ANCHORED_DOCUMENT_FILENAME,
     PageReferences,
@@ -170,6 +172,70 @@ def test_duplicate_page_tokens_are_not_exempt_from_privacy_checks() -> None:
     assert refs.request_ranges(text) == ((0, len(first)),)
     with pytest.raises(ValueError, match="无法区分"):
         refs.original_markers(text)
+
+
+def test_marker_requires_logical_line_start_across_all_entrypoints() -> None:
+    marker = "<!-- page:  a > b -->"
+    for prefix in ("", "\n", "\r", "\r\n", "a\n", "a\r", "a\r\n",
+                   " ", "a", "\t", "\n ", "\u2028", "\f", "<!--"):
+        text = prefix + marker
+        valid = not prefix or prefix.endswith(("\r", "\n"))
+        matches = list(markdown_refs.page_marker_candidates(text))
+        names, sections = markdown_refs.page_marker_sections(text)
+        assert names == ([" a > b"] if valid else [])
+        assert sections == ([prefix, ""] if valid else [text])
+        assert [m[1] for m in matches] == names
+        spans = [(len(prefix), len(text))] if valid else []
+        assert [m.span() for m in matches] == spans
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+def test_appended_request_ranges_preserve_full_marker_checks(newline: str) -> None:
+    """新页与历史示例同名、截到注释中间或一次出现两页都不能放宽检查。"""
+    refs = PageReferences(private=True)
+    page = PageOCR(Path("p.jpg"), (64, 64), "![图](images/7.jpg)")
+    name, directory = refs.register(page)
+    first = f"<!-- page: {name} -->"
+    other = refs.page_key("other.jpg")
+    second = f"<!--page:\t{other}-->"
+    image = page.text
+    assert directory in image
+    for body in (
+        ["原文", first, image],
+        [first, name, second, image],
+        [first, f"<!--page:{name}-->", image, second],
+        [f"<!--\tpage:{other}-->", "正文", second, first, second],
+        [f"行内{first}", "~~~", second, "~~~", first, image],
+        [name, first, "注释并非独立行" + second, second, image],
+    ):
+        text = newline.join(body)
+        expected = refs.request_ranges(text)
+        for start in range(len(text) + 1):
+            assert refs.request_ranges(text, start) == tuple(
+                span for span in expected if span[0] >= start
+            )
+    duplicate = newline.join([second, "正文", second, image])
+    assert refs.request_ranges(duplicate, 2) == (
+        (duplicate.index("]("), len(duplicate)),
+    )
+
+
+def test_new_unique_markers_do_not_repeat_full_regex_scan() -> None:
+    refs = PageReferences(private=True)
+    text = ""
+    pattern = markdown_refs._PAGE_LINE
+    with patch.object(markdown_refs, "_PAGE_LINE", wraps=pattern) as regex:
+        for index in range(40):
+            start = len(text)
+            marker = f"<!-- page: {refs.page_key(str(index))} -->"
+            text += "\n" + marker + "\n正文"
+            expected = (start + 1, start + 1 + len(marker))
+            assert refs.request_ranges(text, start) == (expected,)
+    examined = sum(
+        len(call.args[0]) - (call.args[1] if len(call.args) > 1 else 0)
+        for call in regex.finditer.call_args_list
+    )
+    assert examined <= 2 * len(text)
 
 
 def test_published_regions_preserve_page_identity_and_exclude_missing(

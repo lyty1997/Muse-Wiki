@@ -235,8 +235,13 @@ def connect(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
             raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        yield db
-        db.commit()
+        try:
+            yield db
+            db.commit()
+        except BaseException:
+            # 异常栈可能保留 executemany 游标。仅关闭连接会令回滚延后到补偿写入之后。
+            db.rollback()
+            raise
 
 
 def check_integrity(db: sqlite3.Connection) -> None:
@@ -331,6 +336,57 @@ def _check_existing_backup(path: Path, store_id: str, version: int) -> None:
             raise LibraryError("LIBRARY_MIGRATION_MISMATCH", 503)
 
 
+def ensure_indexes(db: sqlite3.Connection) -> None:
+    """当前版本主库或已验证的隔离副本。仅补索引，不修改行和备份版本。"""
+    db.execute(_BLOCKS_PARENT)
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS revisions_parent ON revisions(source,parent)",
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS artifacts_unit ON artifacts(revision,unit)")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS sources_page ON sources(owner,library,created,id)",
+    )
+    # 完整的来源索引会让修订级联按来源反复扫描所有历史作业。部分索引仅供调度和停读，
+    # 级联仍通过 UNIQUE(revision,kind,config,generation) 的修订前缀定位。
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS jobs_active ON jobs(source,kind)
+        WHERE state<>'superseded' OR lease IS NOT NULL OR deadline IS NOT NULL""",
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS grants_source ON grants(source)")
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS jobs_waiting ON jobs(kind,config,attempt)
+        WHERE state IN ('waiting','failed')""",
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS jobs_deadline ON jobs(deadline)
+        WHERE state='claimed'""",
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS preparing_owner ON operations(owner,created,id)
+        WHERE state='preparing' OR state='failed'""",
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS stages_open ON stages(expires)
+        WHERE outcome IS NULL""",
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS stages_bucket ON stages(state,expires)
+        WHERE outcome IS NULL OR state='discarding'""",
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS refs_expiry ON refs(expires)
+        WHERE expires IS NOT NULL""",
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS collecting_ids ON objects(digest)
+        WHERE state='collecting'""",
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS leases_digest ON leases(digest)
+        WHERE digest IS NOT NULL""",
+    )
+
+
 def migrate(path: Path, store_id: str, *, create: bool = False) -> None:
     """从带原记录的任意支持版本升级。版本过高或身份异常时禁止写。"""
     if create:
@@ -354,8 +410,7 @@ def migrate(path: Path, store_id: str, *, create: bool = False) -> None:
     with connect(path, write=True) as db:
         if version < VERSION:
             _apply(db, version, store_id)
-        # 仅补查询索引，不改变行格式和备份版本，既有正式备份仍可恢复。
-        db.execute(_BLOCKS_PARENT)
+        ensure_indexes(db)
     if version < VERSION:
         sync_dir(path.parent)
     if backup.exists():

@@ -86,7 +86,7 @@ class TestLocalLLMRefinerRefine:
 
         mock_resp = _mock_response("# 精修后的内容\n\n这是测试文本。")
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_resp,
         ):
@@ -112,7 +112,7 @@ class TestLocalLLMRefinerFillGap:
 
         mock_resp = _mock_response("补充的缺失内容段落。")
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_resp,
         ):
@@ -134,7 +134,7 @@ class TestLocalLLMRefinerFillGap:
 
         mock_resp = _mock_response("[无法补充]")
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_resp,
         ):
@@ -155,7 +155,7 @@ class TestLocalLLMRefinerFinalRefine:
 
         mock_resp = _mock_response("整篇精修后的文档内容。")
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_resp,
         ):
@@ -171,7 +171,7 @@ class TestLocalLLMRefinerFinalRefine:
 
         mock_resp = _mock_response("被截断的内容", "length")
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_resp,
         ):

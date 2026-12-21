@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Annotated, Literal, Self
 
@@ -135,19 +137,32 @@ def _materials(unit: Unit) -> list[dict[str, object]]:
     ]
 
 
-def revision_facets(meta: Metadata, units: list[Unit]) -> dict[str, str]:
-    parts: dict[str, object] = {
-        "format": [meta.name, meta.format, meta.format_version, meta.input_kind],
-        "body": [(u.name, u.body.sha256, u.body.size) for u in units],
-        "materials": [_materials(u) for u in units],
-        "missing": [u.missing for u in units],
-        "evidence": [(u.evidence, u.reading.model_dump() if u.reading else None)
-                     for u in units],
-        "quality": meta.quality,
-        "check": meta.decision.model_dump(exclude={"policy"}),
-        "policy": meta.decision.policy.model_dump(),
+def revision_facets(meta: Metadata, units: Iterable[Unit]) -> dict[str, str]:
+    """顺序消费一次。字节与 canonical([...]) 一致，不构造整份阅读树的副本。"""
+    arrays = {
+        key: hashlib.sha256(b"[")
+        for key in ("body", "materials", "missing", "evidence")
     }
-    return {key: digest(canonical(value)) for key, value in parts.items()}
+    for i, unit in enumerate(units):
+        if i:
+            for field in arrays.values():
+                field.update(b",")
+        arrays["body"].update(canonical((unit.name, unit.body.sha256, unit.body.size)))
+        arrays["materials"].update(canonical(_materials(unit)))
+        arrays["missing"].update(canonical(unit.missing))
+        reading = unit.reading.model_dump() if unit.reading else None
+        arrays["evidence"].update(canonical((unit.evidence, reading)))
+    for field in arrays.values():
+        field.update(b"]")
+    return {
+        "format": digest(canonical([
+            meta.name, meta.format, meta.format_version, meta.input_kind,
+        ])),
+        **{key: value.hexdigest() for key, value in arrays.items()},
+        "quality": digest(canonical(meta.quality)),
+        "check": digest(canonical(meta.decision.model_dump(exclude={"policy"}))),
+        "policy": digest(canonical(meta.decision.policy.model_dump())),
+    }
 
 
 def candidate(
@@ -171,12 +186,19 @@ def candidate(
 def select(
     db: sqlite3.Connection, principal: Principal, item: Candidate, choice: Choice,
 ) -> Selection:
-    for collection in choice.collections:
-        if not db.execute(
-            """SELECT 1 FROM collections WHERE id=? AND version=?
-            AND owner=? AND library=?""",
-            (collection.id, collection.version, principal.owner_id, choice.library_id),
-        ).fetchone():
+    for start in range(0, len(choice.collections), 256):
+        # 每对只可能命中一个主键。以请求清单驱动点查，不把库内整批记录复制回来。
+        batch = choice.collections[start:start + 256]
+        pairs = [value for c in batch for value in (c.id, c.version)]
+        marks = ",".join(["(?,?)"] * len(batch))
+        matched = db.execute(
+            f"""WITH requested(id,version) AS (VALUES {marks})
+            SELECT count(*) FROM requested r CROSS JOIN collections c
+            ON c.id=r.id AND c.version=r.version
+            WHERE c.owner=? AND c.library=?""",  # noqa: S608
+            (*pairs, principal.owner_id, choice.library_id),
+        ).fetchone()[0]
+        if matched != len(batch):
             raise LibraryError("COLLECTION_CHANGED")
     retained = set(choice.retained_ids)
     if not retained.issubset(a.ref.id for u in item.units for a in u.assets):

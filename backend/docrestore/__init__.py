@@ -12,8 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DocRestore: 文档照片还原为 Markdown"""
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
 
-from docrestore.pipeline.config import PipelineConfig
+"""DocRestore 文档照片还原为 Markdown。"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from docrestore.pipeline.config import PipelineConfig
 
 __all__ = ["PipelineConfig"]
+
+
+def __getattr__(name: str) -> type[PipelineConfig]:
+    """保留顶层配置入口，独立 watchdog 启动不加载转换依赖。"""
+    if name != "PipelineConfig":
+        raise AttributeError(name)
+    from docrestore.pipeline.config import PipelineConfig
+
+    globals()[name] = PipelineConfig
+    return PipelineConfig

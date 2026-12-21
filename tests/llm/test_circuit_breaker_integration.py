@@ -96,7 +96,7 @@ async def test_consecutive_failures_trip_breaker_and_fail_fast() -> None:
     refiner = CloudLLMRefiner(config)
 
     with patch(
-        "docrestore.llm.base.litellm.acompletion",
+        "litellm.acompletion",
         side_effect=failing_acompletion,
     ):
         # 第 1、2 次实际打到 litellm 并失败
@@ -109,7 +109,7 @@ async def test_consecutive_failures_trip_breaker_and_fail_fast() -> None:
 
     # 第 3 次应 fail-fast，不再触达 litellm
     with patch(
-        "docrestore.llm.base.litellm.acompletion",
+        "litellm.acompletion",
         side_effect=failing_acompletion,
     ):
         with pytest.raises(LLMCircuitOpenError) as exc:
@@ -130,7 +130,7 @@ async def test_success_keeps_breaker_closed() -> None:
     refiner = CloudLLMRefiner(config)
 
     with patch(
-        "docrestore.llm.base.litellm.acompletion",
+        "litellm.acompletion",
         side_effect=ok_acompletion,
     ):
         for _ in range(5):
@@ -165,7 +165,7 @@ async def test_half_open_probe_success_restores_closed() -> None:
     refiner = CloudLLMRefiner(config)
 
     with patch(
-        "docrestore.llm.base.litellm.acompletion",
+        "litellm.acompletion",
         side_effect=flipping_acompletion,
     ):
         for _ in range(2):
@@ -205,7 +205,7 @@ async def test_open_event_triggers_listener() -> None:
         )
         refiner = CloudLLMRefiner(config)
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=failing,
         ):
             for _ in range(2):

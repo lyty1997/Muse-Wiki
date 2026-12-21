@@ -804,6 +804,11 @@ def _is_expired(session: UploadSession, now: datetime) -> bool:
     )
 
 
+def _canonical_dirs(paths: set[str]) -> set[str]:
+    """引用可能覆盖整个历史，文件系统解析在工作线程完成。"""
+    return {_canonical_dir(path) for path in paths}
+
+
 async def _collect_referenced_dirs(
     provider: ReferencedDirsProvider | None,
 ) -> set[str] | None:
@@ -811,7 +816,8 @@ async def _collect_referenced_dirs(
     if provider is None:
         return set()
     try:
-        return {_canonical_dir(path) for path in await provider()}
+        paths = await provider()
+        return await asyncio.to_thread(_canonical_dirs, paths) if paths else set()
     except Exception:
         logger.exception(
             "收集活跃任务的 upload_dir 失败，按保守策略跳过本轮清理",
@@ -983,7 +989,7 @@ async def cleanup_all_sessions(
     在重启时 rmtree 擦掉（resume / retry / 源图预览依赖它，与 TTL 清理同策略）。
     None 时清全部（旧行为，便于测试）。
     """
-    ref = {_canonical_dir(path) for path in (referenced or set())}
+    ref = await asyncio.to_thread(_canonical_dirs, referenced) if referenced else set()
     for sid, session in list(runtime.sessions.items()):
         async with session.lock:
             if runtime.sessions.get(sid) is not session:

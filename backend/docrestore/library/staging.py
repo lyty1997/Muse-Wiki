@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -154,8 +155,8 @@ def publish_stage(store: Store, candidate: Candidate) -> str:
     snapshot = candidate.snapshot
     units = [(stage, i, u.model_dump_json()) for i, u in enumerate(candidate.units)]
     with store.lock:
-        for ref in candidate.refs:
-            store.objects.read(holder, ref)
+        with connect(store.path) as db:
+            store.objects.verify_refs(db, holder, candidate.refs)
         with store.transaction(write=True) as db:
             row = db.execute(
                 """SELECT days,deadline FROM operations
@@ -195,9 +196,11 @@ def fail_operation(db: sqlite3.Connection, operation: str, code: str) -> None:
 
 
 def failure(store: Store, operation: str, code: str) -> None:
-    with store.lock, connect(store.path, write=True) as db:
-        fail_operation(db, operation, code)
-    store.objects.collect()
+    # 先持久化失败及引用撤回，再尝试物理回收。避免轮询在两个事务之间看到半截收尾。
+    with store.lock:
+        with connect(store.path, write=True) as db:
+            fail_operation(db, operation, code)
+        store.objects.collect()
 
 
 def active(
@@ -220,12 +223,10 @@ def active(
 
 def candidate_for(db: sqlite3.Connection, row: sqlite3.Row) -> Candidate:
     import json
-    units = [
-        Unit.model_validate_json(r[0]) for r in db.execute(
-            "SELECT payload FROM stage_units WHERE stage=? ORDER BY ordinal",
-            (row["id"],),
-        )
-    ]
+    with closing(db.execute(
+        "SELECT payload FROM stage_units WHERE stage=? ORDER BY ordinal", (row["id"],),
+    )) as records:
+        units = [Unit.model_validate_json(r[0]) for r in records]
     item = Candidate.model_validate({**json.loads(row["manifest"]), "units": units})
     if (
         item.snapshot != row["snapshot"] or item.decision.policy.hash != row["policy"]

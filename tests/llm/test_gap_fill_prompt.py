@@ -119,7 +119,7 @@ class TestCloudLLMRefinerFillGap:
         mock_response.choices = [mock_choice]
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_response,
         ):
@@ -140,7 +140,7 @@ class TestCloudLLMRefinerFillGap:
         mock_response.choices = [mock_choice]
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_response,
         ):
@@ -161,7 +161,7 @@ class TestCloudLLMRefinerFillGap:
         mock_response.choices = [mock_choice]
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             return_value=mock_response,
         ):

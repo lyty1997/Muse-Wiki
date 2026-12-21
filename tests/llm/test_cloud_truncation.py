@@ -69,7 +69,7 @@ class TestCloudTruncationDetection:
     """finish_reason 截断检测测试"""
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_finish_reason_length_marks_truncated(
         self, mock_acompletion: AsyncMock
     ) -> None:
@@ -84,7 +84,7 @@ class TestCloudTruncationDetection:
         assert result.markdown == "# 标题\n部分内容"
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_finish_reason_stop_not_truncated(
         self, mock_acompletion: AsyncMock
     ) -> None:
@@ -99,7 +99,7 @@ class TestCloudTruncationDetection:
         assert result.markdown == "# 标题\n完整内容"
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_final_refine_truncation(
         self, mock_acompletion: AsyncMock
     ) -> None:
@@ -113,7 +113,7 @@ class TestCloudTruncationDetection:
         assert result.truncated is True
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_final_refine_no_truncation(
         self, mock_acompletion: AsyncMock
     ) -> None:
@@ -131,7 +131,7 @@ class TestEmptyResponseTreatedAsFailure:
     """模型空响应不应被当成"成功精修成空文档"（#地雷修复）"""
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_empty_content_nonempty_input_marks_failure(
         self, mock_acompletion: AsyncMock
     ) -> None:
@@ -143,7 +143,7 @@ class TestEmptyResponseTreatedAsFailure:
         assert result.truncated is True
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_whitespace_only_content_marks_failure(
         self, mock_acompletion: AsyncMock
     ) -> None:
@@ -155,7 +155,7 @@ class TestEmptyResponseTreatedAsFailure:
         assert result.truncated is True
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_empty_input_empty_output_not_failure(
         self, mock_acompletion: AsyncMock
     ) -> None:
@@ -167,7 +167,7 @@ class TestEmptyResponseTreatedAsFailure:
         assert result.truncated is False
 
     @pytest.mark.asyncio
-    @patch("docrestore.llm.base.litellm.acompletion")
+    @patch("litellm.acompletion")
     async def test_final_refine_empty_content_marks_failure(
         self, mock_acompletion: AsyncMock
     ) -> None:

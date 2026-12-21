@@ -1324,6 +1324,7 @@ def test_prefix_test_path_exception_is_exact_server_natype_only() -> None:
             "directory",
         ),
     ],
+    ids=["other-version", "other-root", "client", "other-module", "directory"],
 )
 def test_final_prefix_test_exception_rejects_nonexact_or_nonfile_entries(
     tmp_path: Path,
@@ -1419,32 +1420,39 @@ def test_final_litellm_credentials_exception_rejects_nonexact_shapes(
 
 
 @pytest.mark.parametrize(
-    ("case", "payload"),
+    ("case", "padding", "payload"),
     [
         (
             "spaces",
+            0,
             b"//# sourceMappingURL = data:application/json;base64,e30=\n",
         ),
         (
             "case-tabs",
+            0,
             b"/*# SOURCEMAPPINGURL\t=\tDATA:application/json;base64,e30= */\n",
         ),
         (
             "line-whitespace",
+            0,
             b"/*# sourceMappingURL\r\n=\nDATA:application/json;base64,e30= */\n",
         ),
         (
             "chunk-boundary",
-            b"x" * ((1 << 20) - 8)
-            + b"sourceMappingURL = data:application/json;base64,e30=\n",
+            (1 << 20) - 8,
+            b"sourceMappingURL = data:application/json;base64,e30=\n",
         ),
     ],
+    ids=["spaces", "case-tabs", "line-whitespace", "chunk-boundary"],
 )
 def test_rejects_inline_source_map_semantic_variants(
     tmp_path: Path,
     case: str,
+    padding: int,
     payload: bytes,
 ) -> None:
+    # 执行时才构造跨块输入，避免所有收集进程展开 1 MiB 样本及其用例名。
+    payload = b"x" * padding + payload
     fixture = _make_fixture(
         tmp_path,
         members=[

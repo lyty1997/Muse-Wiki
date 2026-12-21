@@ -27,7 +27,11 @@ vLLM 的 LogitsProcessor 协议只需 __call__(input_ids, scores)。
 
 from __future__ import annotations
 
-import torch
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 
 class NoRepeatNGramLogitsProcessor:
@@ -55,38 +59,32 @@ class NoRepeatNGramLogitsProcessor:
         self.window_size = window_size
         self.whitelist_token_ids = whitelist_token_ids or set()
 
+    def _banned_tokens(self, input_ids: Sequence[int]) -> set[int]:
+        """在窗口内查找与末尾前缀相同的历史片段，排除白名单后继。"""
+        n = self.ngram_size
+        # 旧实现 n=1 时把整个序列作前缀，不屏蔽任何 token。
+        if n == 1 or len(input_ids) < n or self.window_size < n:
+            return set()
+
+        width = n - 1
+        prefix = input_ids[-width:]
+        start = max(0, len(input_ids) - self.window_size)
+        # 先比首个 token，避免为窗口里每个候选都切片并构造元组。
+        banned = {
+            input_ids[i + width]
+            for i in range(start, len(input_ids) - width)
+            if input_ids[i] == prefix[0] and input_ids[i : i + width] == prefix
+        }
+        banned.difference_update(self.whitelist_token_ids)
+        return banned
+
     def __call__(
         self,
-        input_ids: list[int],
+        input_ids: Sequence[int],
         scores: torch.Tensor,
     ) -> torch.Tensor:
         """扫描滑动窗口内的 ngram，ban 掉重复 token。"""
-        if len(input_ids) < self.ngram_size:
-            return scores
-
-        current_prefix = tuple(
-            input_ids[-(self.ngram_size - 1) :]
-        )
-
-        search_start = max(
-            0, len(input_ids) - self.window_size
-        )
-        search_end = (
-            len(input_ids) - self.ngram_size + 1
-        )
-
-        banned_tokens: set[int] = set()
-        for i in range(search_start, search_end):
-            ngram = tuple(
-                input_ids[i : i + self.ngram_size]
-            )
-            if ngram[:-1] == current_prefix:
-                banned_tokens.add(ngram[-1])
-
-        banned_tokens = (
-            banned_tokens - self.whitelist_token_ids
-        )
-
+        banned_tokens = self._banned_tokens(input_ids)
         if banned_tokens:
             scores = scores.clone()
             for token in banned_tokens:

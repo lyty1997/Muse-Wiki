@@ -280,6 +280,8 @@ watchdog；无法建立该拓扑时拒绝 spawn，不降级为普通子进程。
 `pipe2(O_CLOEXEC)` 建立专用 liveness pipe，只把 read fd 通过 `pass_fds` 交给以控制面
 `sys.executable -B -I -m docrestore.supervisor.watchdog` 启动的 watchdog；write fd 封装在
 `SupervisedProcess.cleanup_handle` 中，不放入按 PID 索引的旁路 map。
+watchdog 连同包入口只依赖标准库。顶层的 `PipelineConfig` 仅在显式访问时导入。
+隔离测试单独验证无第三方模块的 watchdog，真实 host 的测试另接入当前解释器的依赖目录。
 
 watchdog 是 session / process-group leader，不使用 `preexec_fn`。它先把 read fd 设为非阻塞并
 确认 host writer 存在，再用 `Popen` 原样传递目标 argv；目标继承 watchdog 的 cwd、

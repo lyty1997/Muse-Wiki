@@ -26,7 +26,9 @@ from docrestore.output.doc_meta_sidecar import (
 from docrestore.output.renderer import (
     ANCHORED_DOCUMENT_FILENAME, PPTX_IMAGES_FILENAME, PUBLIC_IMAGES_FILENAME,
 )
-from docrestore.persistence.database import ResultRow, TaskDatabase
+from docrestore.persistence.database import (
+    ResultRow, TaskDatabase, TaskHistory, TaskRow,
+)
 from docrestore.pipeline import quality_report
 from docrestore.pipeline.config import PIIConfig
 from docrestore.pipeline.task_manager import TaskManager, TaskStatus
@@ -199,7 +201,8 @@ async def test_internal_page_markers_do_not_duplicate_a_partial_notice(
 
 
 @pytest.mark.parametrize("record", [
-    "truncated", "object", "empty", "meta", "report", "clean", "legacy", "structured",
+    "truncated", "object", "empty", "binary", "meta", "report", "clean", "legacy",
+    "structured",
 ])
 async def test_history_requires_readable_warning_receipts(
     tmp_path: Path, api_client: AsyncClient, caplog: pytest.LogCaptureFixture,
@@ -240,6 +243,13 @@ async def test_history_requires_readable_warning_receipts(
         await db.complete_task_with_results(task_id, "completed", [
             (str(a), sample, "a", "", raw), (str(b), "B", "b"),
         ])
+        if record == "binary":
+            conn = db._get_db()
+            await conn.execute(
+                "UPDATE task_results SET warnings=CAST(warnings AS BLOB) "
+                "WHERE doc_dir='a'",
+            )
+            await conn.commit()
         manager = TaskManager(_build_pipeline(), db=db, storage=fx.manager.storage)
         assert await manager.load_persisted_tasks() == 1
         assert sample not in caplog.text
@@ -387,20 +397,20 @@ async def test_history_lookup_failure_never_grants_legacy_root_access(
                 pii=PIIConfig(enable=False),
             )
         await db.insert_results("multi", [(str(current), "", "current")])
-        get_results = db.get_results
+        decode = TaskHistory.decode
 
-        async def load(task_id: str) -> list[ResultRow]:
-            if task_id == "multi":
+        def load(item: TaskHistory) -> tuple[TaskRow, list[ResultRow]]:
+            if item.task_id == "multi":
                 if fault == "io":
                     raise OSError("synthetic")
                 if fault == "truncated":
-                    return []
-            return await get_results(task_id)
+                    item.results.clear()
+            return decode(item)
 
         manager = TaskManager(_build_pipeline(), db=db, storage=fx.manager.storage)
         url = "/api/v1/tasks/multi"
         with patch.object(routes, "_get_manager", return_value=manager):
-            with patch.object(db, "get_results", side_effect=load):
+            with patch.object(TaskHistory, "decode", load):
                 await manager.load_persisted_tasks()
             legacy = await api_client.get("/api/v1/tasks/legacy/assets/document.md")
             assert legacy.text == "legacy"

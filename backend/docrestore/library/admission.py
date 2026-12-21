@@ -73,7 +73,8 @@ class DecisionRequest:
             })
 
     def verify(
-        self, store: Store, item: Candidate, delivery: Delivery | None,
+        self, store: Store, db: sqlite3.Connection,
+        item: Candidate, delivery: Delivery | None,
     ) -> None:
         if item.provenance.get("kind") == "task_result" and (
             delivery is None or item.provenance.get("seal") != delivery.seal
@@ -81,8 +82,7 @@ class DecisionRequest:
         ):
             raise LibraryError("SNAPSHOT_CHANGED")
         try:
-            for ref in item.refs:
-                store.objects.read(Holder("stage", self.stage), ref)
+            store.objects.verify_refs(db, Holder("stage", self.stage), item.refs)
         except (OSError, LibraryError):
             raise LibraryError("SNAPSHOT_CHANGED") from None
 
@@ -94,7 +94,7 @@ class DecisionRequest:
             return result
         approval = self.approval
         item = candidate(db, self.principal, self.stage, approval, store.clock())
-        self.verify(store, item, delivery)
+        self.verify(store, db, item, delivery)
         selected = select(db, self.principal, item, approval)
         if sorted(approval.acknowledged_hashes) != selected.same_hashes:
             raise LibraryError("RETENTION_CONFIRMATION_REQUIRED", 409)
@@ -137,7 +137,7 @@ class DecisionRequest:
             if store.journal.pinned is None:
                 store.reconcile()
         try:
-            sweep(store)
+            sweep(store, stage=self.stage)
         except (OSError, sqlite3.Error, LibraryError) as exc:
             logger.warning("录入已提交，暂存待清理，错误类型 %s", type(exc).__name__)
         return result

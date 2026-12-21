@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """preprocessor 纯函数单元测试
 
 覆盖 tile 网格计算与动态裁切：
@@ -24,22 +31,9 @@ ImagePreprocessor 整体测试依赖 AutoTokenizer（模型权重），留给集
 
 from __future__ import annotations
 
-import pytest
+from PIL import Image
 
-torch = pytest.importorskip(
-    "torch",
-    reason="torch 未安装（仅 OCR extra 需要）",
-)
-# preprocessor 模块级 import torchvision.transforms，缺它会让本文件收集报错
-# （而非 skip）；这里显式跳过，与上面的 torch 守卫保持一致。
-pytest.importorskip(
-    "torchvision",
-    reason="torchvision 未安装（仅 OCR extra 需要）",
-)
-
-from PIL import Image  # noqa: E402
-
-from docrestore.ocr.preprocessor import (  # noqa: E402
+from docrestore.ocr.tiling import (
     _count_tiles,
     _dynamic_preprocess,
     _find_closest_aspect_ratio,
@@ -129,6 +123,20 @@ class TestCountTiles:
 
 class TestDynamicPreprocess:
     """_dynamic_preprocess 产出正确的 tile 列表"""
+
+    def test_tiles_recompose_resized_pixels_in_row_order(self) -> None:
+        """两行三列用不同像素，能捕获行列反转、漏块与裁剪偏移。"""
+        pixels = bytes(i % 256 for i in range(12 * 8 * 3))
+        image = Image.frombytes("RGB", (12, 8), pixels)
+        tiles, ratio = _dynamic_preprocess(
+            image, min_crops=2, max_crops=6, image_size=5,
+        )
+        assert ratio == (3, 2)
+        assert len(tiles) == 6
+        rebuilt = Image.new("RGB", (15, 10))
+        for i, tile in enumerate(tiles):
+            rebuilt.paste(tile, (i % 3 * 5, i // 3 * 5))
+        assert rebuilt.tobytes() == image.resize(rebuilt.size).tobytes()
 
     def test_tile_count_matches_ratio(self) -> None:
         """tiles 数量 = ratio[0] * ratio[1]。"""

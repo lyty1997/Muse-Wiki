@@ -80,7 +80,7 @@ class TestSemaphoreRateLimit:
         refiner = CloudLLMRefiner(config, semaphore=sem)
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             await asyncio.gather(
@@ -107,7 +107,7 @@ class TestSemaphoreRateLimit:
         refiner = CloudLLMRefiner(LLMConfig(model="m", api_key="k"))
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             await asyncio.gather(
@@ -149,7 +149,7 @@ class TestSemaphoreRateLimit:
         )
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             await asyncio.gather(
