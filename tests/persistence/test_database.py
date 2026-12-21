@@ -648,6 +648,7 @@ async def test_scrub_and_history_preserve_database_encoding(
             batch, cursor, _ = await database.history_batch(None, 200)
             assert cursor is not None
             following, _, _ = await database.history_batch(cursor, 200)
+            assert len(following) == 200
             assert following[0].task_id == "t0800"
             task, results = batch[0].decode()
             assert task.llm is not None

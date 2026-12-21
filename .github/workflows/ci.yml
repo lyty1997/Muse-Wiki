@@ -75,6 +75,10 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      - name: Record SQLite runtime
+        if: needs.routes.outputs.backend == 'true'
+        run: python3 -c 'import sqlite3, sys; print("Python", sys.version.split()[0], "SQLite", sqlite3.sqlite_version)'
+
       - name: Align fixed rootfs Python base
         if: needs.routes.outputs.backend == 'true'
         run: |
@@ -139,6 +143,9 @@ jobs:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: pyproject.toml
+
+      - name: Record SQLite runtime
+        run: python -c 'import sqlite3, sys; print("Python", sys.version.split()[0], "SQLite", sqlite3.sqlite_version)'
 
       - name: Align fixed rootfs Python base
         run: |
