@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 编辑器光标块检测 ``blockAtCursor``（Epic E · E3）：挂真实 Tiptap Editor（jsdom），
  * 把光标落进不同段落，断言返回「最近前置页 + 该段文字」，且页随光标跨页更新。
@@ -10,7 +19,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   PageAnchor,
   blockAtCursor,
-} from "../../src/components/MarkdownWysiwygEditor";
+} from "../../src/features/task/editorCursor";
 
 let editor: Editor | undefined;
 

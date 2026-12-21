@@ -9,6 +9,7 @@
     "node": ">=22.13 <23"
   },
   "scripts": {
+    "postinstall": "node ./scripts/patch-expo-launcher.mjs",
     "start": "expo start --dev-client --localhost",
     "android": "cross-env REACT_NATIVE_PACKAGER_HOSTNAME=127.0.0.1 expo run:android --no-bundler",
     "prebuild:android": "expo prebuild --clean --platform android --no-install && node ./scripts/verify-prebuild.mjs",

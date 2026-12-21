@@ -1708,6 +1708,13 @@ Linux/Windows 两个父 Epic，也让 Linux Epic 的终点不唯一。
 Sub-issues 与 33 条内部直接边全部写入 GitHub 原生关系；完整执行要求已固化在
 [GitHub Issue 工作流](../../.agents/rules/github-issues.md)。
 
+## Expo SDK 57 开发启动器的 Apollo 查询告警（2026-12-21，本地已验证）
+
+API 36、37 复用同一组查询。每组的两处 `Update.runtimeVersion` 已弃用，普通分支查询还多传了
+`platform`。锁定的 `expo-dev-launcher` 57.0.15 与 57.0.23 的查询和 schema 相同，更新到后者
+仍会触发。更新列表的 Kotlin 兼容性判断依赖版本值，不能直接删掉该字段。普通分支和兼容分支
+有不同的查询参数，后者仍需平台过滤。见[补丁与撤销步骤](../../mobile/README.md#sdk-57-的-expo-开发启动器补丁)。
+
 ## GitHub Ubuntu runner 不再保证 `sdkmanager` 在 PATH（2026-08-27，已修复）
 
 **现象**：Android CI 在 `ubuntu-latest` 的 “Install pinned Android SDKs” 首行以 exit 127 失败；runner
