@@ -74,7 +74,7 @@ class OutputIndex:
 
     def take_row(self, task_id: str) -> TaskRow | None:
         """仅供当前逐项删除。旧任务沿用取持有人时读取的实际分册根。"""
-        row = self.pending.pop(task_id)
+        row = self.pending.pop(task_id, None)
         owner = self._owners.get(task_id)
         if row is None or owner is None:
             return None

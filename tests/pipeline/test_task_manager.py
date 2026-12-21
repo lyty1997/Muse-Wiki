@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -45,12 +46,7 @@ import pytest
 from docrestore.llm.credentials import ENV_LLM_API_KEY
 from docrestore.models import PipelineResult, TaskProgress
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
-from docrestore.persistence.database import (
-    TaskDatabase,
-    TaskListItem,
-    TaskListResult,
-    TaskRow,
-)
+from docrestore.persistence.database import TaskDatabase, TaskRow
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
@@ -893,6 +889,29 @@ class TestTaskOutputStorage:
         )
 
 
+_RegisteredTask = tuple[TaskManager, TaskDatabase, _RecordingStorage, Task]
+
+
+@pytest.fixture
+async def registered_task(tmp_path: Path) -> AsyncIterator[_RegisteredTask]:
+    """通过真实登记和加载建立删除目标，仅在被测的删除步骤注入故障。"""
+    storage = _RecordingStorage(tmp_path)
+    out = tmp_path / "outputs" / "task"
+    out.mkdir(parents=True)
+    (out / "document.md").write_text("x", encoding="utf-8")
+    db = TaskDatabase(":memory:")
+    await db.initialize()
+    try:
+        await db.insert_task(
+            "task", "completed", "/in", str(out), output_root=str(out),
+        )
+        mgr = _make_manager(db=db, storage=storage)
+        assert await mgr.load_persisted_tasks() == 1
+        yield mgr, db, storage, mgr._tasks["task"]
+    finally:
+        await db.close()
+
+
 class TestDeleteTask:
     """delete_task 三分支"""
 
@@ -930,67 +949,44 @@ class TestDeleteTask:
 
     @pytest.mark.asyncio
     async def test_deletes_via_db_when_configured(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
         """配置了 DB 时应调用 db.delete_task。"""
-        db = AsyncMock(spec=TaskDatabase)
-        db.delete_task = AsyncMock(return_value=True)
-        mgr = _make_manager(db=db)
-        task = _make_completed_task("dd", tmp_path, [])
-        mgr._tasks[task.task_id] = task
-
-        await mgr.delete_task(task.task_id)
-
-        db.delete_task.assert_awaited_once_with(task.task_id)
+        mgr, db, _, task = registered_task
+        with patch.object(db, "delete_task", wraps=db.delete_task) as delete:
+            assert await mgr.delete_task(task.task_id) == ""
+        delete.assert_awaited_once_with(task.task_id)
+        assert await db.get_task(task.task_id) is None
 
     @pytest.mark.asyncio
     async def test_db_delete_failure_returns_error_not_success(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
         """DB 删除失败不能再报成功（否则重启后幽灵任务回来）：返回错误消息。"""
-        db = AsyncMock(spec=TaskDatabase)
-        db.delete_task = AsyncMock(side_effect=RuntimeError("db boom"))
-        mgr = _make_manager(db=db)
-        task = _make_completed_task("dd", tmp_path, [])
-        mgr._tasks[task.task_id] = task
-
-        err = await mgr.delete_task(task.task_id)
+        mgr, db, _, task = registered_task
+        with patch.object(db, "delete_task", side_effect=RuntimeError("db boom")):
+            err = await mgr.delete_task(task.task_id)
 
         assert err  # 非空错误字符串，而非 "" 成功
         assert "db boom" in err
+        assert await db.get_task(task.task_id) is not None
 
     @pytest.mark.asyncio
     async def test_storage_delete_failure_keeps_all_metadata(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
-        storage = _RecordingStorage(tmp_path)
+        mgr, db, storage, task = registered_task
         storage.fail_delete = True
-        db = AsyncMock(spec=TaskDatabase)
-        mgr = _make_manager(db=db, storage=storage)
-        out_dir = tmp_path / "outputs" / "task"
-        out_dir.mkdir(parents=True)
-        task = _make_completed_task("storage-fail", out_dir, [])
-        mgr._tasks[task.task_id] = task
-        db.list_tasks = AsyncMock(return_value=TaskListResult(
-            tasks=[TaskListItem(
-                task_id=task.task_id,
-                status=task.status.value,
-                image_dir=task.image_dir,
-                output_dir=task.output_dir,
-                error=task.error,
-                created_at=task.created_at.isoformat(),
-                result_count=0,
-            )],
-            total=1,
-            page=1,
-            page_size=200,
-        ))
-
-        with pytest.raises(OSError, match="delete boom"):
+        with (
+            patch.object(db, "delete_task", wraps=db.delete_task) as delete,
+            pytest.raises(OSError, match="delete boom"),
+        ):
             await mgr.delete_task(task.task_id)
 
         assert mgr.get_task(task.task_id) is task
-        db.delete_task.assert_not_awaited()
+        delete.assert_not_awaited()
+        assert await db.get_task(task.task_id) is not None
+        assert (Path(task.output_dir) / "document.md").is_file()
         assert (
             storage.key_for_path(StorageArea.OUTPUTS, Path(task.output_dir))
             not in mgr._deleting_output_prefixes
@@ -998,45 +994,23 @@ class TestDeleteTask:
 
     @pytest.mark.asyncio
     async def test_db_failure_after_storage_delete_is_retryable(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
-        storage = _RecordingStorage(tmp_path)
-        db = AsyncMock(spec=TaskDatabase)
-        db.delete_task = AsyncMock(
-            side_effect=[RuntimeError("db boom"), True],
-        )
-        mgr = _make_manager(db=db, storage=storage)
-        out_dir = tmp_path / "outputs" / "task"
-        out_dir.mkdir(parents=True)
-        (out_dir / "document.md").write_text("x", encoding="utf-8")
-        task = _make_completed_task("db-retry", out_dir, [])
-        mgr._tasks[task.task_id] = task
-        db.list_tasks = AsyncMock(return_value=TaskListResult(
-            tasks=[TaskListItem(
-                task_id=task.task_id,
-                status=task.status.value,
-                image_dir=task.image_dir,
-                output_dir=task.output_dir,
-                error=task.error,
-                created_at=task.created_at.isoformat(),
-                result_count=0,
-            )],
-            total=1,
-            page=1,
-            page_size=200,
-        ))
-
-        first = await mgr.delete_task(task.task_id)
+        mgr, db, storage, task = registered_task
+        with patch.object(db, "delete_task", side_effect=RuntimeError("db boom")):
+            first = await mgr.delete_task(task.task_id)
 
         assert first is not None
         assert "db boom" in first
-        assert not out_dir.exists()
+        assert not Path(task.output_dir).exists()
         assert mgr.get_task(task.task_id) is task
+        assert await db.get_task(task.task_id) is not None
 
         second = await mgr.delete_task(task.task_id)
 
         assert second == ""
         assert mgr.get_task(task.task_id) is None
+        assert await db.get_task(task.task_id) is None
         assert len(storage.deleted_prefixes) == 2
 
     @pytest.mark.asyncio

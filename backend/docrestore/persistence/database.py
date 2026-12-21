@@ -150,10 +150,14 @@ def _history_fields(fields: str) -> str:
     return ", ".join(columns)
 
 
+# 所有任务登记都带上未过滤的前缀总数，避免错型或漏读的前缀被当成空集合。
+_EXCLUSION_COUNT = (
+    "(SELECT COUNT(*) FROM task_output_exclusions e WHERE e.task_id=t.task_id)"
+)
 _TASK_FIELDS = _history_fields("""
     task_id status image_dir output_dir llm ocr pii code error created_at updated_at
     ppt output_superseded output_claimed published_reports output_root
-""")
+""") + ", " + _EXCLUSION_COUNT
 _RESULT_FIELDS = _history_fields("""
     task_id output_path doc_title doc_dir error warnings preview_pages page_keys
 """)
@@ -166,6 +170,22 @@ def _decoded(row: aiosqlite.Row, encoding: str) -> tuple[Any, ...]:
             raise ValueError("历史记录的字段类型或归属标记错误")
         values.append(value.decode(encoding) if isinstance(value, bytes) else value)
     return tuple(values)
+
+
+async def _read_exclusions(
+    db: aiosqlite.Connection, rows: Sequence[aiosqlite.Row],
+) -> dict[bytes, set[bytes]]:
+    """在登记的读锁内按原始键取文本前缀，锁外再逐任务核对条数和编码。"""
+    excluded: dict[bytes, set[bytes]] = {row[0]: set() for row in rows}
+    ids = tuple(row[0] for row in rows if row[16])
+    if ids:
+        marks = ",".join(_HISTORY_TEXT_KEY for _ in ids)
+        sql = f"""SELECT CAST(task_id AS BLOB), CAST(prefix AS BLOB)
+                  FROM task_output_exclusions
+                  WHERE task_id IN ({marks}) AND typeof(prefix)='text'"""  # noqa: S608
+        for key, prefix in await db.execute_fetchall(sql, ids):
+            excluded[key].add(prefix)
+    return excluded
 
 
 def _owner_time(value: str) -> str:
@@ -313,7 +333,7 @@ class TaskHistory:
 
     record: aiosqlite.Row
     encoding: str
-    exclusions: set[bytes] = field(default_factory=set)
+    exclusions: set[bytes]
     results: list[aiosqlite.Row] = field(default_factory=list)
 
     @property
@@ -322,11 +342,9 @@ class TaskHistory:
 
     def decode(self) -> tuple[TaskRow, list[ResultRow]]:
         """少读分册不能按零分册旧记录解释，少读撤销也不能开放交付。"""
-        if (len(self.results) != self.record[16]
-                or len(self.exclusions) != self.record[17]):
-            raise ValueError("历史分册或失效前缀与登记条数不符")
-        task = TaskDatabase._row_to_task(_decoded(self.record, self.encoding))
-        task.excluded_outputs = {key.decode(self.encoding) for key in self.exclusions}
+        if len(self.results) != self.record[17]:
+            raise ValueError("历史分册与登记条数不符")
+        task = TaskDatabase._row_to_task(self.record, self.encoding, self.exclusions)
         results = [ResultRow.from_row(_decoded(r, self.encoding)) for r in self.results]
         if task.output_claimed and task.output_root is None:
             task.legacy_roots = _legacy_roots(
@@ -781,24 +799,19 @@ class TaskDatabase:
     async def get_task(self, task_id: str) -> TaskRow | None:
         """查询单个任务。"""
         db = self._get_db()
-        query = f"SELECT {_TASK_FIELDS} FROM tasks WHERE task_id=?"  # noqa: S608
-        exclusions = "SELECT prefix FROM task_output_exclusions WHERE task_id=?"
+        query = f"SELECT {_TASK_FIELDS} FROM tasks t WHERE task_id=?"  # noqa: S608
         async with self._write_lock:
             async with db.execute(query, (task_id,)) as cursor:
                 row = await cursor.fetchone()
             if row is None:
                 return None
-            async with db.execute(exclusions, (task_id,)) as cursor:
-                excluded = {r[0] for r in await cursor.fetchall()}
+            excluded = await _read_exclusions(db, [row])
             legacy: Iterable[aiosqlite.Row] = ()
             if row[13] and row[15] is None:
                 paths = "SELECT output_path, doc_dir FROM task_results WHERE task_id=?"
                 async with db.execute(paths, (task_id,)) as cursor:
                     legacy = await cursor.fetchall()
-        if any(not isinstance(prefix, str) for prefix in excluded):
-            raise ValueError("任务失效前缀类型错误")
-        task = self._row_to_task(_decoded(row, self._encoding))
-        task.excluded_outputs = excluded
+        task = self._row_to_task(row, self._encoding, excluded[row[0]])
         if task.output_claimed and task.output_root is None:
             task.legacy_roots = _legacy_roots(legacy)
         return task
@@ -826,8 +839,7 @@ class TaskDatabase:
         nulls = "0" if before else "EXISTS(SELECT 1 FROM tasks WHERE task_id IS NULL)"
         query = f"""SELECT {_TASK_FIELDS},
                     (SELECT COUNT(*) FROM task_results r WHERE r.task_id=t.task_id),
-                    (SELECT COUNT(*) FROM task_output_exclusions e
-                     WHERE e.task_id=t.task_id), {_TEXT_ORDER}, {nulls}
+                    {_TEXT_ORDER}, {nulls}
                     FROM tasks t"""  # noqa: S608
         order = " ORDER BY created_at DESC, task_id DESC LIMIT ?"
         params = (*(before or ()), size + 1)
@@ -844,19 +856,18 @@ class TaskDatabase:
             if not rows:
                 return [], None, damaged
             more = (rows[size - 1][9], rows[size - 1][0]) if len(rows) > size else None
-            batch = {row[0]: TaskHistory(row, self._encoding) for row in rows[:size]}
+            rows = rows[:size]
+            excluded = await _read_exclusions(db, rows)
+            batch = {
+                row[0]: TaskHistory(row, self._encoding, excluded[row[0]])
+                for row in rows
+            }
             ids = tuple(batch)
             marks = ",".join(_HISTORY_TEXT_KEY for _ in ids)
-            exclusions = f"""SELECT CAST(task_id AS BLOB), CAST(prefix AS BLOB)
-                             FROM task_output_exclusions
-                             WHERE task_id IN ({marks}) AND typeof(prefix)='text'"""  # noqa: S608
             results = f"""SELECT {_RESULT_FIELDS} FROM task_results
                           WHERE task_id IN ({marks})
                           ORDER BY task_id, id"""  # noqa: S608
-            excluded = await db.execute_fetchall(exclusions, ids)
             registered = await db.execute_fetchall(results, ids)
-        for key, prefix in excluded:
-            batch[key].exclusions.add(prefix)
         for result in registered:
             batch[result[0]].results.append(result)
         return list(batch.values()), more, damaged
@@ -887,20 +898,25 @@ class TaskDatabase:
         )
 
     async def cleanup_rows(self, keys: list[str]) -> dict[str, TaskRow | None]:
-        """只供已取得归属快照的删除操作。仍校验配置，无法解码时显式保留该项。"""
+        """只供已取得归属快照的删除操作。登记或前缀损坏时仅保留该项。"""
         if not 1 <= len(keys) <= 200:
             raise ValueError("清理登记须分批读取")
         marks = ",".join("?" for _ in keys)
-        sql = f"""SELECT {_TASK_FIELDS} FROM tasks
+        sql = f"""SELECT {_TASK_FIELDS} FROM tasks t
                   WHERE task_id IN ({marks})"""  # noqa: S608
         async with self._write_lock:
-            rows = await self._get_db().execute_fetchall(sql, keys)
+            db = self._get_db()
+            rows = list(await db.execute_fetchall(sql, keys))
+            excluded = await _read_exclusions(db, rows)
         result: dict[str, TaskRow | None] = {}
         for row in rows:
             key = row[0].decode(self._encoding)
             try:
-                result[key] = self._row_to_task(_decoded(row, self._encoding))
-            except (ValueError, TypeError, RecursionError):
+                result[key] = self._row_to_task(row, self._encoding, excluded[row[0]])
+            except (ValueError, TypeError, RecursionError) as exc:
+                logger.warning(
+                    "清理登记解码失败，任务 %s，错误类型 %s", key, type(exc).__name__,
+                )
                 result[key] = None
         return result
 
@@ -1023,8 +1039,13 @@ class TaskDatabase:
             )
 
     @staticmethod
-    def _row_to_task(row: Sequence[Any]) -> TaskRow:
-        """将 DB 行转换为 TaskRow（反序列化 Config JSON 快照）。"""
+    def _row_to_task(
+        record: aiosqlite.Row, encoding: str, exclusions: set[bytes],
+    ) -> TaskRow:
+        """历史加载、详情和清理共用登记校验。错型前缀不能在过滤后静默消失。"""
+        if len(exclusions) != record[16]:
+            raise ValueError("任务失效前缀与登记条数不符")
+        row = _decoded(record, encoding)
         llm_raw = row[4]
         ocr_raw = row[5]
         pii_raw = row[6]
@@ -1050,6 +1071,7 @@ class TaskDatabase:
             created_at=row[9],
             updated_at=row[10],
             output_superseded=bool(row[12]),
+            excluded_outputs={prefix.decode(encoding) for prefix in exclusions},
             output_claimed=bool(row[13]),
             published_reports=(
                 _REPORTS.validate_json(row[14], strict=True)
