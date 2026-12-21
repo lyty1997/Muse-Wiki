@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -30,7 +30,7 @@ from docrestore.storage.base import StorageArea, StorageKeyInvalidError
 from .candidate import Asset, Attempt, Candidate, Decision, Format, Policy, Unit, decide
 from .contracts import Contract, LibraryError, Principal, canonical, digest
 from .files import read_file, regular
-from .objects import MAX_OBJECT, Ref, Role
+from .objects import MAX_OBJECT, Role
 from .store import Store
 
 
@@ -290,30 +290,36 @@ class Delivery:
             task.status.value,
         ]))
 
+    def _material(self, asset: Material) -> bytes:
+        """用单次调用限定大附件的生命周期，下一次读取前释放前一份文件。"""
+        if isinstance(asset.data, bytes):
+            return asset.data
+        payload = (
+            self.files.original(asset.data, self.source_root)
+            if asset.role == "original" and self.source_root
+            else self.files.read(asset.data)
+        )
+        if payload is None:
+            raise LibraryError("SNAPSHOT_CHANGED")
+        return payload
+
+    def _materials(self) -> Iterator[tuple[Role, bytes]]:
+        """与 Candidate.refs 顺序一致。只在即将写入本批时复读监视文件。"""
+        for unit in self.units:
+            yield "body", unit.body
+            for asset in unit.assets:
+                yield asset.role, self._material(asset)
+
     def save(self, store: Store, attempt: Attempt) -> Candidate:
-        owned: list[Ref] = []
-
-        def put(role: Role, data: bytes | Path) -> Ref:
-            if isinstance(data, Path):
-                payload = (
-                    self.files.original(data, self.source_root)
-                    if role == "original" and self.source_root
-                    else self.files.read(data)
-                )
-                if payload is None:
-                    raise LibraryError("SNAPSHOT_CHANGED")
-                data = payload
-            ref = store.objects.put(attempt.holder, role, data)
-            owned.append(ref)
-            return ref
-
+        owned = store.objects.put_many(attempt.holder, self._materials())
+        refs = iter(owned)
         try:
             units = [
                 Unit(
-                    name=unit.name, body=put("body", unit.body),
+                    name=unit.name, body=next(refs),
                     assets=[Asset(name=asset.name, media_type=asset.media_type,
                                   comparison_kind=asset.comparison_kind,
-                                  ref=put(asset.role, asset.data))
+                                  ref=next(refs))
                             for asset in unit.assets],
                     evidence=unit.evidence, missing=unit.missing,
                 ) for unit in self.units

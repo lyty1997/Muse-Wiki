@@ -70,7 +70,7 @@ async def test_missing_policy_rejects_transport_and_reports_fallback(
     llm = LLMConfig(model="m", api_key="fixture", enable_cache=False)
     quality = QualityReport(include_document_excerpts=False)
     with patch(
-        "docrestore.llm.base.litellm.acompletion", new_callable=AsyncMock,
+        "litellm.acompletion", new_callable=AsyncMock,
     ) as send:
         result, used = await Pipeline._refine_segment_with_cache(
             CloudLLMRefiner(llm), text, 0, 1, LLMCache(tmp_path, enabled=False),

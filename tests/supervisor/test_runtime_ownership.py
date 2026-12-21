@@ -11,14 +11,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
 from unittest.mock import patch
-import venv
 
 import pytest
 
@@ -34,9 +32,9 @@ from docrestore.supervisor.ownership import (
     read_process_identity,
 )
 from docrestore.supervisor.posix import PosixProcessSupervisor
+from tests.support.isolated_control import control_python as install_control
 
 _RELEASE_SCOPE = "a" * 64
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _open_locked_lease(tasks_root: Path) -> int:
@@ -657,9 +655,13 @@ import time
 child = os.fork()
 if child == 0:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # 由孙进程自己发布就绪，防止尚未忽略 TERM 时就开始验证强杀。
+    ready = Path(sys.argv[1])
+    pending = ready.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()), encoding="ascii")
+    pending.replace(ready)
     while True:
         time.sleep(1)
-Path(sys.argv[1]).write_text(str(child), encoding="ascii")
 while True:
     time.sleep(1)
     """
@@ -679,7 +681,7 @@ while True:
         for _ in range(500):
             try:
                 grandchild = int(ready.read_text(encoding="ascii"))
-            except (FileNotFoundError, ValueError):
+            except FileNotFoundError:
                 await asyncio.sleep(0.01)
                 continue
             break
@@ -816,7 +818,8 @@ child = os.fork()
 if child == 0:
     while True:
         time.sleep(1)
-ready.write_text(
+pending = ready.with_suffix(".tmp")
+pending.write_text(
     json.dumps({
         "leader": os.getpid(),
         "grandchild": child,
@@ -825,6 +828,7 @@ ready.write_text(
     }),
     encoding="utf-8",
 )
+pending.replace(ready)
 while True:
     time.sleep(1)
 """
@@ -870,10 +874,12 @@ async def main():
     else:
         raise RuntimeError("server fixture did not become ready")
     supervisor.track_for_emergency_cleanup(proc)
-    host_ready.write_text(
+    pending = host_ready.with_suffix(".tmp")
+    pending.write_text(
         json.dumps({{"host": os.getpid(), "group": proc.pid}}),
         encoding="utf-8",
     )
+    pending.replace(host_ready)
     while True:
         await asyncio.sleep(1)
 
@@ -882,31 +888,8 @@ asyncio.run(main())
 
 
 def _install_isolated_test_package(control_root: Path) -> Path:
-    """将当前包投影到隔离 control，使 watchdog ``-I -m`` 可导入。"""
-    venv.EnvBuilder(
-        with_pip=False,
-        system_site_packages=True,
-        symlinks=True,
-    ).create(control_root)
-    executable = control_root / "bin" / "python"
-    query = subprocess.run(  # noqa: S603
-        [
-            str(executable),
-            "-I",
-            "-c",
-            "import sysconfig; print(sysconfig.get_path('purelib'))",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    site_packages = Path(query.stdout.strip())
-    shutil.copytree(
-        _PROJECT_ROOT / "backend" / "docrestore",
-        site_packages / "docrestore",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-    return executable
+    """真实 host 使用当前环境的依赖，优先读取刚复制的本仓代码。"""
+    return install_control(control_root, host=True)
 
 
 def _wait_until(predicate: object, *, timeout: float = 10.0) -> None:

@@ -21,7 +21,7 @@ from .journal import (
     Entry, Id, check_prefix, checkpoint, history, replay_limits, uncertain,
 )
 from .removals import detach
-from .schema import VERSION, connect
+from .schema import VERSION, connect, ensure_indexes
 from .settings import LibrarySettings
 from .snapshot import File, Manifest, inspect_file, invalid, inventory, verify_formal
 from .store import Head, load_head
@@ -135,6 +135,7 @@ def _prepare(
             or verify_formal(db, incoming, manifest.checkpoint) != manifest.counts
         ):
             raise invalid()
+        ensure_indexes(db)
         files = _restrict(db, manifest, head, entries, generation.name)
     objects = generation / "objects"
     private_dir(objects)

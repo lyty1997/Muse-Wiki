@@ -210,6 +210,9 @@ class TaskResultsResponse(BaseModel):
 
 使用任务库时，列表状态、分册数与总条数取自同一次已提交的读取。
 结果持久化期间可能暂时晚于本会话的任务详情，不能提前显示随后回滚的状态或分册。
+内存和持久化列表都按创建时间、任务 ID 依次倒序。同一创建时间不会在稳定数据集上
+跨页重复或遗漏。先选出请求页，只统计这些任务的全部分册，失败分册同样计数。
+仍按页码分页，跨请求期间新增或删除任务会影响页边界。
 
 ```python
 class TaskListItem(BaseModel):
@@ -668,6 +671,8 @@ doc-2/images/...
 - 响应：`TaskCleanupResponse { deleted: int, failed: int, deleted_ids: list[str], errors: list[str] }`
 - 实现：`TaskManager.cleanup_tasks` 合并内存 + DB 的目标集合后逐个调用 `delete_task`，
   单个失败记入 `errors`（形如 `"<task_id>: <原因>"`）不影响其他条目
+- 仅批内复用已核验的[目录归属](storage.md)。处理到每项时复核请求状态和登记身份，
+  变化或无法核实的目标保留并单独报告，取消仍等在途物理删除收尾。
 
 #### GET /api/v1/filesystem/dirs — 服务器目录浏览
 
@@ -706,7 +711,9 @@ doc-2/images/...
 - TTL / shutdown 清理先删 Storage prefix 再摘 session；删除失败保留记录供重试并留痕，shutdown
   仍继续释放 TaskManager / Pipeline / DB
 - `POST /tasks` 认领上传目录与 TTL 清理共用 session lock：任务在锁内完成校验和内存登记，清理在
-  锁内重取任务引用，因此旧引用 snapshot 不能误删刚成为任务输入的目录
+  锁内重取任务引用，因此旧引用 snapshot 不能误删刚成为任务输入的目录。引用集合只在本次
+  核对有效，批量解析文件系统路径放在工作线程，遇到别名仍核对实际路径。无法取得完整
+  引用时停止清理。关停时沿用同一解析规则。
 
 #### GET /api/v1/ocr/status — 查询当前 OCR 引擎状态
 

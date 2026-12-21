@@ -19,7 +19,7 @@ from docrestore.api.library import Workspace, workspace
 from docrestore.library import grants, jobs, removals, sources
 from docrestore.library.contracts import LibraryError, Principal, new_id
 from docrestore.library.journal import history
-from docrestore.library.objects import Holder, Ref
+from docrestore.library.objects import Ref
 from docrestore.library.schema import check_integrity, connect
 from docrestore.library.store import Store
 
@@ -313,15 +313,15 @@ async def test_reader_expires_during_body_read(
     saved = await admit(desk, store, await prepare(desk, pasted("读取尚未完毕")))
     source = saved["source_id"]
     grant = grants.authorize(store, owner, source, seconds=2)
-    original = store.objects.read
+    original = store.objects.verify
 
-    def slow_read(holder: Holder, ref: Ref) -> bytes:
-        data = original(holder, ref)
+    def slow_read(ref: Ref) -> bytes:
+        data = original(ref)
         clock.now += 2
         return data
 
     with (
-        patch.object(store.objects, "read", slow_read),
+        patch.object(store.objects, "verify", slow_read),
         pytest.raises(LibraryError, match="LIBRARY_NOT_FOUND"),
     ):
         sources.blocks(store, grant, source, saved["revision_id"], None, None, 1)

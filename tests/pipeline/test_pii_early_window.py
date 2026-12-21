@@ -419,7 +419,7 @@ async def test_no_refine_document_occurrence_redaction(
         return_value=[page.image_path],
     ))
     send = AsyncMock(side_effect=AssertionError("关闭精修时不得外发"))
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     cache_read = MagicMock(side_effect=AssertionError("本地成稿不得复用精修段"))
     monkeypatch.setattr(LLMCache, "get_segment", cache_read)
 
@@ -556,7 +556,7 @@ async def test_structured_credential_in_actual_refine_payload(
         return_value=[page.image_path],
     ))
     send = AsyncMock(side_effect=echo)
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     result = await pipeline.process_many(tmp_path, out, llm=cfg.llm, pii=pii)
     assert send.await_count == len(sent) == int(refine)
     for pair in sent:
@@ -616,7 +616,7 @@ async def test_refine_keeps_block_context_across_ocr_pages(
             finish_reason="stop",
         )])
 
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", echo)
+    monkeypatch.setattr("litellm.acompletion", echo)
     _patch_detector(monkeypatch, ["Morgan Reed"])
     pii = PIIConfig(enable=True, ner_backend="spacy" if with_ner else "none")
     result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
@@ -677,7 +677,7 @@ async def test_generated_alias_and_real_author_across_pipeline(
         )])
 
     send = AsyncMock(side_effect=echo)
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     expected = [s.replace(person, pii.person_name_placeholder).replace(word, person)
                 for s in lines]
     out = tmp_path / "out"
@@ -777,7 +777,7 @@ async def test_streaming_refine_preserves_alias_and_image(
             finish_reason="stop",
         )])
 
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", echo)
+    monkeypatch.setattr("litellm.acompletion", echo)
     pii = PIIConfig(enable=True, ner_backend="none",
                     custom_sensitive_words=[CustomWord(word=word, code=code)])
     result = await pipeline.process_many(tmp_path, out, llm=llm, pii=pii)
@@ -833,7 +833,7 @@ async def test_local_document_uses_one_original_for_all_outputs(
         return_value=[page.image_path],
     ))
     send = AsyncMock(side_effect=AssertionError("本地成稿不调用模型传输"))
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
 
     result = await pipeline.process_many(tmp_path, out, llm=cfg.llm, pii=pii)
     assert len(seen) == 2
@@ -982,7 +982,7 @@ async def test_gap_warning_uses_published_filename(
         )])
 
     send = AsyncMock(side_effect=echo)
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     result = await pipeline.process_many(tmp_path, out, llm=cfg.llm, pii=pii)
     send.assert_awaited_once()
     meta = load_doc_meta(out)
@@ -1026,7 +1026,7 @@ def _review_pipeline(
             message=SimpleNamespace(content=transform(text)), finish_reason="stop",
         )])
 
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", echo)
+    monkeypatch.setattr("litellm.acompletion", echo)
     return pipeline, llm, sent, engine
 
 
@@ -2255,7 +2255,7 @@ async def test_plain_final_refinement_cannot_drop_conflicting_field(
             message=SimpleNamespace(content=content), finish_reason="stop",
         )])
 
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     result = await pipeline.process_many(
         tmp_path, out, llm=llm, pii=PIIConfig(enable=False),
     )
@@ -3253,7 +3253,7 @@ async def test_final_refinement_cannot_remove_an_independent_table(
             message=SimpleNamespace(content=content), finish_reason="stop",
         )])
 
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     result = await pipeline.process_many(
         tmp_path, tmp_path / "out", llm=llm,
         pii=PIIConfig(enable=True, ner_backend="none"),
@@ -3337,7 +3337,7 @@ async def test_private_llm_failure_and_profile_do_not_publish_raw_content(
     pipeline, llm, _, _ = _review_pipeline([page], monkeypatch)
     pipeline._config.profiling_enable = True
     monkeypatch.setattr(
-        "docrestore.llm.base.litellm.acompletion",
+        "litellm.acompletion",
         AsyncMock(side_effect=RuntimeError(f"provider echoed {name}")),
     )
     result = await pipeline.process_many(

@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
+from dataclasses import dataclass, replace
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
 from httpx import AsyncClient
 
 from docrestore.library import admission, grants, removals, restore, sources
@@ -22,6 +25,7 @@ from docrestore.library.settings import LibrarySettings
 from docrestore.library.store import Head, Store
 
 from .admit_support import admit, approve, choice, submit
+from .conftest import Clock, make_app, make_desk, settings_at
 from .restore_support import lose_primary, medium
 from .stage_support import pasted, prepare
 
@@ -51,25 +55,75 @@ def _damage_copy(media: Path, settings: LibrarySettings, fault: str) -> None:
         obj.symlink_to(elsewhere)
 
 
+@dataclass(frozen=True)
+class _Recovery:
+    root: Path
+    media: Path
+    old_head: bytes
+    survivor: str
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def recovery_seed(tmp_path_factory: pytest.TempPathFactory) -> _Recovery:
+    """用真实接口制作一次有删源记录的备份，关闭服务后才可复制。"""
+    root = tmp_path_factory.mktemp("recovery")
+    store = Store(settings_at(root), clock=Clock())
+    store.open()
+    try:
+        owner = Principal(store.id, "owner")
+        async with make_desk(make_app(store, owner)) as desk:
+            first = await admit(desk, store, await prepare(desk, pasted("已删")))
+            second = await admit(desk, store, await prepare(desk, pasted("可见")))
+        grant = grants.authorize(store, owner, first["source_id"])
+        await grants.revoke(store, owner, grant)
+        media = medium(store, owner, root)
+        old = store.settings.head.read_bytes()
+        removals.delete(
+            store, owner, first["source_id"], first["revision_id"], new_id(),
+        )
+        assert history(store.settings, store.id)[0].sequence == 2
+        return _Recovery(root, media, old, second["source_id"])
+    finally:
+        store.close()
+
+
+@pytest.fixture
+def recovery_copy(tmp_path: Path, recovery_seed: _Recovery) -> _Recovery:
+    """每例独占全部文件，拒绝用硬链接共享会被篡改的数据库或材料。"""
+    root = shutil.copytree(recovery_seed.root, tmp_path / "instance", symlinks=True)
+    media = root / recovery_seed.media.relative_to(recovery_seed.root)
+    return replace(recovery_seed, root=root, media=media)
+
+
+def test_intact_copy_publishes(recovery_copy: _Recovery) -> None:
+    """同样的复制流程必须允许完好的备份通过，并重放一次删源。"""
+    settings = settings_at(recovery_copy.root)
+    report = restore.restore(settings, recovery_copy.media, publish=True)
+    assert report.published
+    assert report.original_preserved
+    assert report.sources == report.removed_sources == 1
+    reopened = Store(settings, clock=Clock())
+    reopened.open()
+    try:
+        owner = Principal(reopened.id, "owner")
+        items = sources.entries(reopened, owner, reopened.id, None, 10)["items"]
+        assert isinstance(items, list)
+        assert [item["source_id"] for item in items] == [recovery_copy.survivor]
+    finally:
+        reopened.close()
+
+
 @pytest.mark.parametrize("fault", [
     "truncated", "missing_head", "old_head", "fork", "missing_control",
     "wrong_store", "no_seal", "manifest", "database", "no_object",
     "bad_digest", "unexpected", "symlink", "backup_check", "unfinished_journal",
 ])
-async def test_no_publish(
-    tmp_path: Path, store: Store, owner: Principal, desk: AsyncClient, fault: str,
-) -> None:
-    first = await admit(desk, store, await prepare(desk, pasted("已删")))
-    second = await admit(desk, store, await prepare(desk, pasted("可见")))
-    grant = grants.authorize(store, owner, first["source_id"])
-    await grants.revoke(store, owner, grant)
-    media = medium(store, owner, tmp_path)
-    settings = store.settings
-    old = settings.head.read_bytes()
-    removals.delete(store, owner, first["source_id"], first["revision_id"], new_id())
-    assert history(settings, store.id)[0].sequence == 2
-    store.close()
+def test_no_publish(recovery_copy: _Recovery, fault: str) -> None:
+    settings = settings_at(recovery_copy.root)
+    media = recovery_copy.media
+    old = recovery_copy.old_head
     last = settings.control / "limits" / f"{2:020}.json"
+    expected = "LIBRARY_HEAD_UNCERTAIN"
     if fault == "truncated":
         last.unlink()
     elif fault == "missing_head":
@@ -78,10 +132,10 @@ async def test_no_publish(
         replace_head(settings.head, old)
     elif fault == "fork":
         row = json.loads(last.read_bytes())
-        row["change"]["source"] = second["source_id"]
+        row["change"]["source"] = recovery_copy.survivor
         last.write_bytes(canonical(row))
     elif fault == "missing_control":
-        settings.control.rename(tmp_path / "missing")
+        settings.control.rename(recovery_copy.root / "missing")
     elif fault == "wrong_store":
         row = json.loads(settings.head.read_bytes())
         row["store_id"] = new_id()
@@ -91,15 +145,19 @@ async def test_no_publish(
         last.unlink()
         replace_head(settings.head, old)
     elif fault == "unfinished_journal":
-        store.path.with_name("library.db-journal").touch()
+        settings.database.with_name("library.db-journal").touch()
+        expected = "LIBRARY_RECOVERY_BUSY"
     else:
         _damage_copy(media, settings, fault)
-    original = store.path.read_bytes()
-    contents = sorted(p.name for p in store.objects.root.iterdir())
-    with pytest.raises(LibraryError):
+        expected = "LIBRARY_STORAGE_INVALID" if fault == "symlink" else "BACKUP_INVALID"
+    objects = settings.library_root / "objects"
+    original = settings.database.read_bytes()
+    contents = {p.name: p.read_bytes() for p in objects.iterdir()}
+    with pytest.raises(LibraryError) as rejected:
         restore.restore(settings, media, publish=True)
-    assert store.path.read_bytes() == original
-    assert sorted(p.name for p in store.objects.root.iterdir()) == contents
+    assert rejected.value.code == expected
+    assert settings.database.read_bytes() == original
+    assert {p.name: p.read_bytes() for p in objects.iterdir()} == contents
     assert not list((settings.library_root / "restored").glob("*"))
 
 

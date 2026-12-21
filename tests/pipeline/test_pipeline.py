@@ -110,7 +110,6 @@ class BatchRecordingOCREngine:
         )
 
 
-@pytest.mark.usefixtures("require_ocr_data")
 class TestPipelineE2E:
     """Pipeline 端到端测试（无 LLM）"""
 
@@ -211,7 +210,6 @@ class TestPipelineE2E:
         await pipeline.shutdown()
 
 
-@pytest.mark.usefixtures("require_ocr_data")
 class TestTaskManager:
     """TaskManager 测试"""
 

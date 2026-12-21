@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from typing import Literal
 
 from pydantic import JsonValue
@@ -58,22 +59,41 @@ def _version(
     return row, Metadata.model_validate_json(result[0])
 
 
-def _summary(db: sqlite3.Connection, row: sqlite3.Row) -> dict[str, object]:
-    source = row["id"]
-    revision = row["current_revision_id"]
-    jobs = db.execute(
-        """SELECT kind,state,attempt,reason FROM jobs WHERE source=? AND revision=?
-        AND state<>'superseded' ORDER BY kind""", (source, revision),
-    )
-    return {
-        "source_id": source, "name": row["name"], "current_revision_id": revision,
-        "created_at": timestamp(row["created"]), "jobs": [dict(j) for j in jobs],
-        "collections": [r[0] for r in db.execute(
-            """SELECT c.id FROM memberships m JOIN collections c ON m.collection=c.id
-            WHERE source=? AND c.library=? AND c.owner=? ORDER BY c.id""",
-            (source, row["library"], row["owner"]),
-        )],
-    }
+def _summaries(
+    db: sqlite3.Connection, principal: Principal, rows: list[sqlite3.Row],
+) -> list[dict[str, object]]:
+    """只展开本页的当前修订，受控范围不读取工作台专有字段。"""
+    if not rows:
+        return []
+    jobs: dict[str, list[dict[str, object]]] = {}
+    collections: dict[str, list[str]] = {}
+    if principal.purpose == "workbench":
+        marks = ",".join("?" for _ in rows)
+        # 页面上限 100。修订 ID 在库内唯一，仍要核对作业登记的来源。
+        current = {r["current_revision_id"]: r["id"] for r in rows}
+        for job in db.execute(
+            f"""SELECT source,revision,kind,state,attempt,reason FROM jobs
+            WHERE revision IN ({marks}) AND state<>'superseded'
+            ORDER BY kind""", tuple(current),  # noqa: S608
+        ):
+            if current[job["revision"]] == job["source"]:
+                jobs.setdefault(job["source"], []).append({
+                    key: job[key] for key in ("kind", "state", "attempt", "reason")
+                })
+        for key, collection in db.execute(
+            f"""SELECT m.source,c.id FROM memberships m
+            JOIN collections c ON m.collection=c.id
+            WHERE m.source IN ({marks}) AND c.library=? AND c.owner=?
+            ORDER BY m.source,c.id""",  # noqa: S608
+            (*current.values(), principal.library_id, principal.owner_id),
+        ):
+            collections.setdefault(key, []).append(collection)
+    return [{
+        "source_id": row["id"], "name": row["name"],
+        "current_revision_id": row["current_revision_id"],
+        "created_at": timestamp(row["created"]), "jobs": jobs.get(row["id"], []),
+        "collections": collections.get(row["id"], []),
+    } for row in rows]
 
 
 def entries(
@@ -81,36 +101,32 @@ def entries(
 ) -> dict[str, object]:
     principal.require(store.id)
     principal.require(library)
-    with store.lock, connect(store.path, write=True) as db:
+    # 受控身份只能看到一个来源，永远不需要登记下一页游标。
+    with store.lock, connect(store.path, write=principal.purpose == "workbench") as db:
         store.journal.guard(db)
         now = store.clock()
         only = read_scope(db, principal, now)
         scope = f"entries:{principal.purpose}:{principal.grant_id}"
         start = page_position(db, principal, scope, cursor, now)
+        constraint = "AND s.id=?" if only is not None else ""
+        permitted = (only,) if only is not None else ()
         rows = db.execute(
-            """SELECT * FROM sources s WHERE owner=? AND library=?
+            f"""SELECT * FROM sources s WHERE owner=? AND library=? {constraint}
             AND NOT EXISTS (SELECT 1 FROM restrictions WHERE source=s.id)
-            AND (? IS NULL OR s.id=?)
-            AND (created,id)<(?,?) ORDER BY created DESC,id DESC LIMIT ?""",
-            (principal.owner_id, library, only, only, *start, limit + 1),
+            AND (created,id)<(?,?) ORDER BY created DESC,id DESC LIMIT ?""",  # noqa: S608
+            (principal.owner_id, library, *permitted, *start, limit + 1),
         ).fetchall()
         token = None
         if len(rows) > limit:
             last = rows[limit - 1]
             token = next_page(db, principal, scope, last["created"], last["id"], now)
-        collections = db.execute(
+        collections = [] if only is not None else [dict(c) for c in db.execute(
             """SELECT id,name,version FROM collections WHERE owner=? AND library=?
             ORDER BY name,id""", (principal.owner_id, library),
-        )
-        items = [_summary(db, r) for r in rows[:limit]]
-        if only:
-            for item in items:
-                item.update(collections=[], jobs=[])
+        )]
+        items = _summaries(db, principal, rows[:limit])
         read_scope(db, principal, store.clock())
-        return {
-            "items": items, "next_cursor": token,
-            "collections": [dict(c) for c in collections] if not only else [],
-        }
+        return {"items": items, "next_cursor": token, "collections": collections}
 
 
 def info(store: Store, principal: Principal, source: str) -> dict[str, object]:
@@ -119,14 +135,19 @@ def info(store: Store, principal: Principal, source: str) -> dict[str, object]:
         store.journal.guard(db)
         require_scope(db, principal, source, store.clock())
         row = visible(db, principal, source)
-        versions = db.execute(
-            """SELECT id,parent,created,metadata FROM revisions
-            WHERE source=? AND (? OR id=?) ORDER BY rowid DESC""",
-            (source, principal.purpose == "workbench", row["current_revision_id"]),
-        ).fetchall()
-        summary = _summary(db, row)
-        if principal.purpose != "workbench":
-            summary.update(collections=[], jobs=[])
+        if principal.purpose == "workbench":
+            # 按登记逆序交付完整版本链，只有当前版需要展开质量报告等元数据。
+            versions = db.execute(
+                """SELECT id,parent,created,CASE WHEN id=? THEN metadata END AS metadata
+                FROM revisions WHERE source=? ORDER BY rowid DESC""",
+                (row["current_revision_id"], source),
+            ).fetchall()
+        else:
+            versions = db.execute(
+                """SELECT id,parent,created,metadata FROM revisions
+                WHERE source=? AND id=?""", (source, row["current_revision_id"]),
+            ).fetchall()
+        summary, = _summaries(db, principal, [row])
         require_scope(db, principal, source, store.clock())
         return {
             **summary,
@@ -141,12 +162,8 @@ def info(store: Store, principal: Principal, source: str) -> dict[str, object]:
 
 
 def _block(
-    db: sqlite3.Connection, row: sqlite3.Row, data: bytes,
+    row: sqlite3.Row, data: bytes, anchors: list[sqlite3.Row],
 ) -> tuple[dict[str, object], Span]:
-    anchors = db.execute(
-        """SELECT id,payload FROM anchors WHERE revision=? AND unit=? AND block=?
-        ORDER BY ordinal""", (row["revision"], row["unit"], row["id"]),
-    ).fetchall()
     decoded = [Anchor.model_validate_json(a["payload"]) for a in anchors]
     block = Block.model_validate({**json.loads(row["payload"]), "anchors": decoded})
     span = block.span
@@ -203,37 +220,81 @@ def _page_evidence(unit: Unit, spans: list[Span]) -> dict[str, JsonValue]:
     return result
 
 
+def _anchors(
+    db: sqlite3.Connection, revision: str, rows: list[sqlite3.Row],
+) -> dict[str, list[sqlite3.Row]]:
+    """只读本页的锚点，不含探测下一页的那一块。"""
+    owners = {row["id"]: row["unit"] for row in rows}
+    marks = ",".join("?" for _ in owners)
+    anchors: dict[str, list[sqlite3.Row]] = {}
+    for row in db.execute(
+        f"""SELECT id,block,unit,ordinal,payload FROM anchors
+        WHERE revision=? AND block IN ({marks}) ORDER BY block,ordinal""",  # noqa: S608
+        (revision, *owners),
+    ):
+        group = anchors.setdefault(row["block"], [])
+        if owners[row["block"]] != row["unit"] or row["ordinal"] != len(group):
+            raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+        group.append(row)
+    if len(anchors) != len(rows):
+        raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+    return anchors
+
+
 def _page_units(
     db: sqlite3.Connection, store: Store, principal: Principal, revision: str,
     rows: list[sqlite3.Row],
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """按单元处理本页，避免按块复制清单或同时缓存多份完整正文。"""
+    if not rows:
+        return [], []
+    anchors = _anchors(db, revision, rows)
     grouped: dict[str, list[sqlite3.Row]] = {}
     for row in rows:
         grouped.setdefault(row["unit"], []).append(row)
-    units = []
+    units: dict[str, dict[str, object]] = {}
     parts: dict[str, dict[str, object]] = {}
-    for key, matches in grouped.items():
-        manifest = db.execute(
-            "SELECT ordinal,payload FROM units WHERE revision=? AND id=?",
-            (revision, key),
-        ).fetchone()
-        if manifest is None:
-            raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
-        unit = Unit.model_validate_json(manifest["payload"])
-        data = store.objects.read(Holder("revision", revision), unit.body)
-        spans = []
-        for row in matches:
-            parts[row["id"]], span = _block(db, row, data)
-            spans.append(span)
-        units.append({
-            "unit_id": key, "ordinal": manifest["ordinal"],
-            "name": unit.name, "body": unit.body.model_dump(),
-            "missing": unit.missing, "evidence": _page_evidence(unit, spans),
-            "assets": [a.model_dump() for a in unit.assets]
-            if principal.purpose == "workbench" else [],
-        })
-    return units, [parts[row["id"]] for row in rows]
+    # 同一事务确认分册、角色、持有人、文件大小及可读状态。清单按单元流式读取。
+    marks = ",".join("?" for _ in grouped)
+    manifests = db.execute(
+        f"""SELECT u.id,u.ordinal,u.payload,a.ref,a.digest,o.size,f.expires FROM units u
+        LEFT JOIN artifacts a ON a.revision=u.revision AND a.unit=u.id AND a.role='body'
+        LEFT JOIN refs f ON f.id=a.ref AND f.digest=a.digest AND f.role=a.role
+            AND f.scope='revision' AND f.holder=u.revision
+        LEFT JOIN objects o ON o.digest=f.digest AND o.state='ready'
+        WHERE u.revision=? AND u.id IN ({marks})""",  # noqa: S608
+        (revision, *grouped),
+    )
+    with closing(manifests):
+        for manifest in manifests:
+            key = manifest["id"]
+            if key in units:
+                raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+            unit = Unit.model_validate_json(manifest["payload"])
+            expires = manifest["expires"]
+            if (
+                manifest["ref"] != unit.body.id
+                or manifest["digest"] != unit.body.sha256
+                or manifest["size"] != unit.body.size
+                or (expires is not None and expires <= store.clock())
+            ):
+                raise missing()
+            data = store.objects.verify(unit.body)
+            spans = []
+            for row in grouped[key]:
+                parts[row["id"]], span = _block(row, data, anchors[row["id"]])
+                spans.append(span)
+            del data
+            units[key] = {
+                "unit_id": key, "ordinal": manifest["ordinal"],
+                "name": unit.name, "body": unit.body.model_dump(),
+                "missing": unit.missing, "evidence": _page_evidence(unit, spans),
+                "assets": [a.model_dump() for a in unit.assets]
+                if principal.purpose == "workbench" else [],
+            }
+    if len(units) != len(grouped):
+        raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+    return [units[key] for key in grouped], [parts[row["id"]] for row in rows]
 
 
 def blocks(
@@ -243,22 +304,27 @@ def blocks(
     principal.require(store.id)
     if block_id is not None and cursor is not None:
         raise LibraryError("INVALID_CURSOR")
-    with store.lock, connect(store.path, write=True) as db:
+    # 点查不产生游标，无需抢占 SQLite 写锁。
+    with store.lock, connect(store.path, write=block_id is None) as db:
         store.journal.guard(db)
         now = store.clock()
         require_scope(db, principal, source, now)
         row, meta = _version(db, principal, source, revision)
         scope = f"blocks:{principal.grant_id}:{source}:{revision}"
         position, _ = page_position(db, principal, scope, cursor, now)
-        rows = db.execute(
-            """SELECT b.* FROM blocks b
-            WHERE b.revision=? AND b.position>? AND (? IS NULL OR b.id=?)
-            ORDER BY b.position LIMIT ?""",
-            (revision, -1 if cursor is None else position,
-             block_id, block_id, limit + 1),
-        ).fetchall()
-        if block_id is not None and not rows:
-            raise missing()
+        if block_id is not None:
+            rows = db.execute(
+                "SELECT * FROM blocks WHERE id=? AND revision=? AND position>=0",
+                (block_id, revision),
+            ).fetchall()
+            if not rows:
+                raise missing()
+        else:
+            rows = db.execute(
+                """SELECT * FROM blocks WHERE revision=? AND position>?
+                ORDER BY position LIMIT ?""",
+                (revision, -1 if cursor is None else position, limit + 1),
+            ).fetchall()
         token = None
         if len(rows) > limit:
             last = rows[limit - 1]

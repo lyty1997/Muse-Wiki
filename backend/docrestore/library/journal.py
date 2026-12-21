@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from typing import Annotated, Literal, Self
 
@@ -65,8 +66,10 @@ def _check_pair(last: Change | None, current: Change) -> None:
         raise uncertain()
 
 
-def history(settings: LibrarySettings, identity: str) -> tuple[Head, list[Entry]]:
-    """读取受管实例的终点及全链。多出未固定的文件也不能按旧终点开放。"""
+def history(
+    settings: LibrarySettings, identity: str, *, retain: bool = True,
+) -> tuple[Head, list[Entry]]:
+    """始终核验终点及全链。只有重放和对账需要保留已解析的全部条目。"""
     folder = settings.control / "limits"
     try:
         marker = Identity.model_validate_json(
@@ -78,23 +81,27 @@ def history(settings: LibrarySettings, identity: str) -> tuple[Head, list[Entry]
             or folder.is_symlink() or settings.control.is_symlink()
         ):
             raise uncertain()
-        names = sorted(path.name for path in folder.iterdir())
+        names = sorted(os.listdir(folder))
         if len(names) != head.sequence:
             raise uncertain()
         entries: list[Entry] = []
+        last: Change | None = None
         previous = ""
+        root = os.fspath(folder)
         for n, filename in enumerate(names, 1):
             if filename != f"{n:020}.json":
                 raise uncertain()
-            raw = read_file(folder / filename, 4096)
+            raw = read_file(os.path.join(root, filename), 4096)
             entry = Entry.model_validate_json(raw)
             if (
                 entry.sequence != n or entry.previous != previous
                 or entry.store_id != identity or canonical(entry.model_dump()) != raw
             ):
                 raise uncertain()
-            _check_pair(entries[-1].change if entries else None, entry.change)
-            entries.append(entry)
+            _check_pair(last, entry.change)
+            last = entry.change
+            if retain:
+                entries.append(entry)
             previous = digest(raw)
         if previous != head.digest or head != load_head(settings):
             raise uncertain()
@@ -184,7 +191,9 @@ def apply_limit(
     db.execute("DELETE FROM grants WHERE source=?", (change.source,))
     db.execute(
         """UPDATE jobs SET state='superseded',lease=NULL,deadline=NULL
-        WHERE source=?""", (change.source,),
+        WHERE source=? AND
+        (state<>'superseded' OR lease IS NOT NULL OR deadline IS NOT NULL)""",
+        (change.source,),
     )
 
 
@@ -226,7 +235,7 @@ class Journal:
         saved = checkpoint(db, self.store.id)
         if self.pinned is None or saved != self.pinned:
             raise uncertain()
-        current, _ = history(self.store.settings, self.store.id)
+        current, _ = history(self.store.settings, self.store.id, retain=False)
         if saved != current:
             raise uncertain()
         return saved

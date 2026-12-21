@@ -209,7 +209,7 @@ Expo 配置、模块源 manifest 或“APK 编译成功”替代。两种 APK �
 | TypeScript contract | typecheck、ESLint、Expo config 与 9 个 Vitest 用例通过 | 原生 API 在 OEM 真机上的行为 |
 | baseline API 36 | 安全 prebuild、4 个 Kotlin unit test、instrumented APK 编译、Android Lint、`assembleDebug` 均通过；APK manifest 复核为 `minSdk=29 / targetSdk=36`，无 `ACCESS_LOCAL_NETWORK` | 两台真机安装、权限交互、后台/切网和 probe 运行 |
 | API 37 probe | 同一组 prebuild、unit、instrumented compile、Lint 与 `assembleDebug` 均通过；profile 单独声明 `ACCESS_LOCAL_NETWORK` | Expo 当前 Android Gradle Plugin 对 API 37 的生产支持，以及权限授予/拒绝/撤销实测 |
-| CI | 独立 Android job 固定安装两套 SDK，分别重建 API 36 与 API 37 profile | GitHub runner 不能替代 Camera、Keystore、MediaStore、NSD 和 OEM 后台行为 |
+| CI | 两个独立 Android runner 各自固定安装两套 SDK，并行重建 API 36 与 API 37 profile。两者都通过后才通过原名汇总检查 | GitHub runner 不能替代 Camera、Keystore、MediaStore、NSD 和 OEM 后台行为 |
 
 API 37 构建会明确报告 Expo 当前 Android Gradle Plugin 8.12.0 只测试到 compile SDK 36；该告警刻意
 保留，不以 `android.suppressUnsupportedCompileSdk` 隐藏。构建中的其余 Kotlin/Gradle 弃用提示来自 Expo

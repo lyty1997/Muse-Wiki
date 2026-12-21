@@ -18,7 +18,7 @@ from .schema import connect
 from .staging import Group, active, candidate_for, timing
 from .store import Store
 
-_LIST = """
+_COLUMNS = """
     SELECT o.id AS operation,o.batch,o.ordinal,o.created,o.reason,
            o.state AS status,s.id,s.version,s.name,s.published,s.expires,
            s.state,s.error,s.outcome,
@@ -27,9 +27,14 @@ _LIST = """
                 WHEN s.outcome IS NOT NULL OR o.state='dismissed' THEN 'closed'
                 WHEN s.expires<=? THEN 'cleanup'
                 ELSE s.state END AS bucket
+"""
+_LIST = _COLUMNS + """
     FROM operations o LEFT JOIN stages s ON o.id=s.op
     WHERE o.owner=?
 """
+# 先扫描未关闭或待清理的暂存，再按主键回查操作。普通 JOIN 可能为排序先扫
+# operations_owner，导致每个空分组仍需回查全部已结束记录。
+_OPEN = _COLUMNS + " FROM stages s CROSS JOIN operations o ON o.id=s.op WHERE o.owner=?"
 
 
 def _summary(row: sqlite3.Row, principal: Principal, now: float) -> dict[str, object]:
@@ -67,6 +72,48 @@ def _summary(row: sqlite3.Row, principal: Principal, now: float) -> dict[str, ob
     return item
 
 
+def _operation_page(
+    db: sqlite3.Connection, owner: str, group: Group, now: float,
+    position: tuple[float, str], size: int,
+) -> list[sqlite3.Row]:
+    """size 包含下一页探测行。所有候选仍须用同一时钟检查实际分组和所有者。"""
+    args: tuple[str | float, ...] = ()
+    if group == "preparing":
+        query = _LIST + " AND (o.state='preparing' OR o.state='failed')"
+    else:
+        if group == "cleanup":
+            match = "s.state='discarding' OR (s.outcome IS NULL AND s.expires<=?)"
+            args = (now,)
+        else:
+            match = "s.state=? AND s.outcome IS NULL AND s.expires>?"
+            args = (group, now)
+        # 只数到一页。全库无候选可以直接返回，有候选仍要按本人身份过滤。
+        amount = db.execute(
+            f"SELECT count(*) FROM (SELECT 1 FROM stages s WHERE {match} LIMIT ?)",  # noqa: S608
+            (*args, size),
+        ).fetchone()[0]
+        if not amount:
+            return []
+        if amount == size:
+            # 密集分组沿操作时间倒排，至多探查四页。局部不足一页不能断言已到底。
+            recent: list[sqlite3.Row] = db.execute(
+                f"""SELECT * FROM ({_LIST} AND (o.created,o.id)<(?,?)
+                ORDER BY o.created DESC,o.id DESC LIMIT ?) WHERE bucket=?
+                ORDER BY created DESC,operation DESC LIMIT ?""",  # noqa: S608
+                (now, owner, *position, 4 * size, group, size),
+            ).fetchall()
+            if len(recent) == size:
+                return recent
+        query = _OPEN + " AND (" + match + ")"
+
+    rows: list[sqlite3.Row] = db.execute(
+        f"""SELECT * FROM ({query}) WHERE bucket=? AND (created,operation)<(?,?)
+        ORDER BY created DESC,operation DESC LIMIT ?""",  # noqa: S608
+        (now, owner, *args, group, *position, size),
+    ).fetchall()
+    return rows
+
+
 def operations(
     store: Store, principal: Principal, group: Group, cursor: str | None,
     limit: int,
@@ -76,12 +123,7 @@ def operations(
     with store.transaction(write=True) as db:
         now = store.clock()
         position = page_position(db, principal, scope, cursor, now)
-        rows = db.execute(
-            f"""SELECT * FROM ({_LIST})
-            WHERE bucket=? AND (created,operation)<(?,?)
-            ORDER BY created DESC,operation DESC LIMIT ?""",  # noqa: S608
-            (now, principal.owner_id, group, *position, limit + 1),
-        ).fetchall()
+        rows = _operation_page(db, principal.owner_id, group, now, position, limit + 1)
         token = None
         if len(rows) > limit:
             last = rows[limit - 1]
@@ -135,9 +177,9 @@ def preview(store: Store, principal: Principal, stage: str) -> dict[str, object]
         _, item = load_stage(store, principal, stage, allow_isolated=True)
         holder = Holder("stage", stage)
         units: list[dict[str, object]] = []
-        for i, unit in enumerate(item.units):
-            body = store.objects.read(holder, unit.body).decode()
-            entry: dict[str, object] = {"ordinal": i, "text": body}
+        bodies = store.objects.read_many(holder, [unit.body for unit in item.units])
+        for i, (unit, data) in enumerate(zip(item.units, bodies, strict=True)):
+            entry: dict[str, object] = {"ordinal": i, "text": data.decode()}
             if not item.decision.isolated:
                 entry.update(unit.model_dump(exclude={"reading"}))
                 if unit.reading:
@@ -186,16 +228,20 @@ def _assemble(store: Store, stage: str, item: Candidate) -> Download:
         a.ref.role == "attachment" for unit in item.units for a in unit.assets
     ):
         return Download(filename, store.objects.read(holder, item.units[0].body))
+    files = []
+    for unit in item.units:
+        path = "files/" + unit.name if item.format == "code" else filename
+        files.append((path, unit.body))
+        files.extend(
+            (a.name, a.ref) for a in unit.assets
+            if a.ref.role == "attachment" and a.retainable
+        )
     out = io.BytesIO()
+    contents = store.objects.read_many(holder, [ref for _, ref in files])
     with ZipFile(out, "w", compression=ZIP_DEFLATED) as archive:
-        for unit in item.units:
-            path = "files/" + unit.name if item.format == "code" else filename
-            archive.writestr(path, store.objects.read(holder, unit.body))
-            for material in unit.assets:
-                if material.ref.role == "attachment" and material.retainable:
-                    archive.writestr(
-                        material.name, store.objects.read(holder, material.ref),
-                    )
+        # zip 迭代器会保留上一对值。单独取件，写完即释放大附件再读下一份。
+        for path, _ in files:
+            archive.writestr(path, next(contents))
     return Download("document.zip", out.getvalue())
 
 

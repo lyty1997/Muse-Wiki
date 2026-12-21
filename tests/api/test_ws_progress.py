@@ -32,10 +32,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
-
-import pytest
 
 from ..conftest import WsTestEnv
 
@@ -73,7 +72,6 @@ def _wait_for_subscriber_count(
     assert env.manager.subscriber_count(task_id) == expected
 
 
-@pytest.mark.usefixtures("require_ocr_data", "stub_canvas_stages")
 class TestTaskProgressWebSocket:
     """WebSocket 进度推送测试"""
 
@@ -108,6 +106,7 @@ class TestTaskProgressWebSocket:
             assert msg1.get("message_key") == "progress.waiting"
             assert isinstance(msg1.get("message_params"), dict)
 
+            ws_env.start()
             msg2 = ws.receive_json()
             assert msg2["stage"] in {
                 "preprocess",
@@ -138,14 +137,16 @@ class TestTaskProgressWebSocket:
         ) as ws1, ws_env.client.websocket_connect(
             f"/api/v1/tasks/{task_id}/progress"
         ) as ws2:
-            _ = ws1.receive_json()
-            _ = ws2.receive_json()
+            assert ws1.receive_json()["message_key"] == "progress.waiting"
+            assert ws2.receive_json()["message_key"] == "progress.waiting"
 
+            ws_env.start()
             msg2_1 = ws1.receive_json()
             msg2_2 = ws2.receive_json()
 
-            assert msg2_1.get("message") != "等待开始"
-            assert msg2_2.get("message") != "等待开始"
+            for message in (msg2_1, msg2_2):
+                assert message["message_key"] != "progress.waiting"
+                assert message["stage"] != "failed"
 
     def test_ws_disconnect_cleanup_subscriber(
         self,
@@ -161,4 +162,22 @@ class TestTaskProgressWebSocket:
             _ = ws.receive_json()
             _wait_for_subscriber_count(ws_env, task_id, expected=1)
 
+        _wait_for_subscriber_count(ws_env, task_id, expected=0)
+
+    def test_subscribe_after_completion(
+        self, ws_env: WsTestEnv, work_dir: Path,
+    ) -> None:
+        """任务已经完成时，新订阅的首帧就是终帧。"""
+        task_id = _create_task(ws_env, work_dir)
+        portal = ws_env.client.portal
+        assert portal is not None
+        running = ws_env.manager._running_tasks[task_id]
+        ws_env.start()
+        portal.call(asyncio.wait_for, running, 10)
+        with ws_env.client.websocket_connect(
+            f"/api/v1/tasks/{task_id}/progress"
+        ) as late:
+            frame = late.receive_json()
+            assert frame["stage"] == "completed"
+            assert not frame["subtask"]
         _wait_for_subscriber_count(ws_env, task_id, expected=0)

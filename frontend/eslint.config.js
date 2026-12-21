@@ -1,3 +1,10 @@
+// SPDX-FileCopyrightText: 2026 lyty1997
+// SPDX-License-Identifier: Apache-2.0
+//
+// This file contains material from the public DocRestore baseline at
+// 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+// DocRestore Pro modified this file after 2026-07-03.
+
 import js from '@eslint/js'
 import globals from 'globals'
 import importPlugin from 'eslint-plugin-import'
@@ -37,7 +44,8 @@ export default defineConfig([
       },
       'import/resolver': {
         typescript: {
-          project: ['./tsconfig.app.json', './tsconfig.node.json'],
+          // 根配置已经引用应用和 Node 项目，解析导入时只需一个入口。
+          project: './tsconfig.json',
         },
       },
     },

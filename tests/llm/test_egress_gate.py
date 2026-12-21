@@ -124,7 +124,7 @@ async def test_document_egress_checks_actual_messages_and_prediction(
         "prediction": {"type": "content", "content": f"{person}\n{technical}"},
     }
     send = AsyncMock(return_value=_make_response())
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     with egress_scope(CloudEgressPolicy(
         guard=PIIGuard(cfg), pii_enabled=True, document_mode=True,
     )):
@@ -151,7 +151,7 @@ async def test_document_all_targets_check_retry_gap_and_prediction(
         provider="local", model="mock", api_base=target, enable_prediction=True,
     ))
     send = AsyncMock(return_value=_make_response())
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     ctx = RefineContext(segment_index=1, total_segments=2,
                         overlap_before=words[1], overlap_after=words[2])
     with egress_scope(CloudEgressPolicy(
@@ -195,7 +195,7 @@ async def test_document_egress_failure_stops_actual_transport(
     )
     refiner = CloudLLMRefiner(LLMConfig(model="stub", api_key="fixture"))
     send = AsyncMock(return_value=_make_response())
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     with egress_scope(policy), pytest.raises(CloudEgressBlockedError):
         await refiner._call_llm({"messages": [{"role": "user", "content": "source"}]})
     send.assert_not_awaited()
@@ -541,7 +541,7 @@ class TestCallLlmGate:
 
         refiner = _cloud_refiner()
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ), egress_scope(_policy(block_cloud=True)):
             with pytest.raises(CloudEgressBlockedError):
@@ -559,7 +559,7 @@ class TestCallLlmGate:
         refiner = LocalLLMRefiner(LLMConfig(
             provider="local", model="m", api_base=api_base,
         ))
-        with patch("docrestore.llm.base.litellm.acompletion") as send:
+        with patch("litellm.acompletion") as send:
             with egress_scope(_policy(block_cloud=True)):
                 with pytest.raises(CloudEgressBlockedError):
                     await refiner.final_refine(f"正文 {_PERSON}")
@@ -578,7 +578,7 @@ class TestCallLlmGate:
         refiner = LocalLLMRefiner(LLMConfig(
             provider="local", model="ollama/m", api_base="http://localhost:11434",
         ))
-        with patch("docrestore.llm.base.litellm.acompletion") as send:
+        with patch("litellm.acompletion") as send:
             with egress_scope(_policy(block_cloud=True)):
                 with pytest.raises(CloudEgressBlockedError):
                     await refiner.final_refine("private fixture")
@@ -587,7 +587,7 @@ class TestCallLlmGate:
     @pytest.mark.asyncio
     async def test_absent_policy_blocks_real_call(self) -> None:
         refiner = _cloud_refiner()
-        with patch("docrestore.llm.base.litellm.acompletion") as send:
+        with patch("litellm.acompletion") as send:
             with pytest.raises(CloudEgressBlockedError):
                 await refiner.refine(f"正文 {_PERSON}", _make_context())
         send.assert_not_called()
@@ -596,7 +596,7 @@ class TestCallLlmGate:
     async def test_explicit_pii_off_allows_real_call(self) -> None:
         refiner = _cloud_refiner()
         with patch(
-            "docrestore.llm.base.litellm.acompletion", return_value=_make_response(),
+            "litellm.acompletion", return_value=_make_response(),
         ) as send, egress_scope(CloudEgressPolicy(pii_enabled=False)):
             await refiner.refine(f"正文 {_PERSON}", _make_context())
         send.assert_awaited_once()
@@ -608,7 +608,7 @@ class TestCallLlmGate:
             provider="local", model="m", api_base=api_base, enable_prediction=True,
         ))
         with patch(
-            "docrestore.llm.base.litellm.acompletion", return_value=_make_response(),
+            "litellm.acompletion", return_value=_make_response(),
         ) as send, egress_scope(_policy(block_cloud=False)):
             await refiner.final_refine(f"正文 {_PERSON}")
         send.assert_awaited_once()
@@ -632,7 +632,7 @@ class TestCallLlmGate:
             LLMConfig(model="m", api_key="k", enable_prediction=True),
         )
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ), egress_scope(_policy(block_cloud=False)):
             await refiner.final_refine(f"作者 {_PERSON} 来自 {_ORG}")
@@ -657,7 +657,7 @@ class TestCallLlmGate:
 
         refiner = _local_refiner()
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ), egress_scope(_policy(block_cloud=False, with_pii=False)):
             await refiner.final_refine(f"本地 {_PERSON}")
@@ -699,7 +699,7 @@ class TestConcurrencyIsolation:
                 return tag
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             results = await asyncio.gather(
@@ -724,7 +724,7 @@ async def test_readme_cloud_example_has_explicit_policy(
 
     monkeypatch.setattr(test_cloud, "_API_KEY", "synthetic")
     send = AsyncMock(return_value=_make_response("Markdown OCR"))
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     await test_cloud.TestCloudLLMRefiner().test_refine_basic()
     send.assert_awaited_once()
 
@@ -762,7 +762,7 @@ async def test_real_ocr_example_installs_private_egress_policy(
     monkeypatch.setattr(OCRCleaner, "clean", clean)
     monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
     send = AsyncMock(return_value=_make_response("Document body."))
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     task = test_integration.TestMultiPagePipeline().test_full_chain_with_llm()
     if fail:
         with pytest.raises(CloudEgressBlockedError):

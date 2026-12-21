@@ -39,8 +39,9 @@ DocRestore Pro modified this file after 2026-07-03.
 | `ocr/deepseek_ocr2.py` | DeepSeek-OCR-2 **子进程客户端**（JSON Lines IPC） |
 | `ocr/paddle_ocr.py` | PaddleOCR 子进程客户端（JSON Lines IPC） |
 | `ocr/column_filter.py` | 侧栏检测与过滤（grounding 坐标分析） |
-| `ocr/preprocessor.py` | 图片预处理（动态分辨率 + tile 切分，仅 worker 内使用） |
-| `ocr/ngram_filter.py` | NoRepeatNGram 循环抑制（仅 worker 内使用） |
+| `ocr/tiling.py` | 用 Pillow 计算动态分辨率、切分 tile，按行提供分块 |
+| `ocr/preprocessor.py` | worker 内执行图片预处理，调用分块逻辑并组装模型输入 |
+| `ocr/ngram_filter.py` | NoRepeatNGram 循环抑制，先按 token 窗口筛选，再更新 worker 内的分数张量 |
 | `scripts/deepseek_ocr_worker.py` | DeepSeek-OCR-2 worker 进程（vLLM 推理，独立 conda 环境） |
 | `scripts/paddle_ocr_worker.py` | PaddleOCR worker 进程（布局分析 + server 调用，独立 conda 环境） |
 
@@ -353,6 +354,10 @@ class DeepSeekOCR2Engine:
 - 加载 vLLM AsyncLLMEngine + ImagePreprocessor
 - OCR 流程：预处理 → 推理 → 侧栏过滤与必要的裁剪重识别 → grounding 解析和图片裁剪
 - 使用 `asyncio.new_event_loop()` 驱动 vLLM async API
+
+分块与候选 token 计算可脱离模型验证。只有找到未豁免的重复后继时才复制分数并屏蔽。
+切分的网格、像素、顺序与推理窗口、白名单均沿用原约定。工作进程仍在引擎加载前导入
+完整的预处理器并检查 Torch 等依赖。收集单元测试不应触发这些导入或探测 GPU。
 
 ## 6. 输出目录结构
 

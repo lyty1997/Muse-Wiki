@@ -150,7 +150,7 @@ async def test_private_code_repair_compiles_local_source(
             message=SimpleNamespace(content=json.dumps(reply)), finish_reason="stop",
         )])
 
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", echo)
+    monkeypatch.setattr("litellm.acompletion", echo)
     out = tmp_path / "out"
     with patch(
         "docrestore.llm.code_repair.diagnose_text", wraps=diagnose_text,
@@ -236,7 +236,7 @@ async def test_code_refine_entity_gate_and_partial_delivery(
     from unittest.mock import AsyncMock
 
     send = AsyncMock(return_value=response)
-    monkeypatch.setattr("docrestore.llm.base.litellm.acompletion", send)
+    monkeypatch.setattr("litellm.acompletion", send)
     out = tmp_path / "out"
     result = await pipe.process_many(
         images, out, llm=llm, pii=PIIConfig(enable=True),

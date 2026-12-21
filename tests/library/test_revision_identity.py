@@ -12,9 +12,11 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from docrestore.library.candidate import Policy
-from docrestore.library.contracts import Principal
+from docrestore.library.contracts import Principal, canonical, digest
 from docrestore.library.schema import connect
-from docrestore.library.selection import Choice, candidate, revision_facets, select
+from docrestore.library.selection import (
+    Choice, _materials, candidate, revision_facets, select,
+)
 from docrestore.library.store import Store
 
 from .admit_support import admit, approve, choice, compare, submit
@@ -37,6 +39,21 @@ async def test_facets(
     meta = selected.metadata
     decision = meta.decision
     unit = selected.units[0]
+    # 用完整数组独立重算旧版字节，包括嵌套证据、空数组、中文及特殊字符。
+    units = [unit, unit.model_copy(update={
+        "name": "测试\n文档", "missing": [], "assets": [],
+        "evidence": {"z": True, "a": [1.5, None, "分隔,[]"]},
+    })]
+    old = {
+        "body": [(u.name, u.body.sha256, u.body.size) for u in units],
+        "materials": [_materials(u) for u in units],
+        "missing": [u.missing for u in units],
+        "evidence": [(u.evidence, u.reading.model_dump() if u.reading else None)
+                     for u in units],
+    }
+    streamed = revision_facets(meta, iter(units))
+    for name, values in old.items():
+        assert streamed[name] == digest(canonical(values))
     quality: dict[str, object] = {**meta.quality}
     cases: list[tuple[str, dict[str, object], dict[str, object]]] = [
         ("quality", {"quality": {**quality, "gaps": [{"after_image": "p"}]}}, {}),
