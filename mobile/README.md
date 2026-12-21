@@ -58,6 +58,18 @@ npm run build:debug:prepared
 instrumentation APK，不把 emulator 结果冒充真机证据。所有设计与脱敏矩阵见
 [Android 工程基线](../docs/zh/android-platform-baseline.md)。
 
+## SDK 57 的 Expo 开发启动器补丁
+
+`npm ci` 通过 `postinstall` 自动运行[补丁脚本](scripts/patch-expo-launcher.mjs)，仅修改
+`expo-dev-launcher@57.0.15` 的 Android 调试源码。已有安装可在 `mobile/` 运行
+`npm run postinstall`。用 `node scripts/patch-expo-launcher.mjs --reverse` 可临时撤销，
+下次安装会重新应用。不要跳过安装脚本。
+
+启动器在更新列表中改读 `runtime.version`，继续判断版本兼容性。兼容分支查询保留版本及平台
+过滤，普通分支查询移除未使用的变量。依赖版本或替换片段不匹配时安装失败。
+升级时对照[上游修复](https://github.com/expo/expo/pull/53410)复核两个查询及 Kotlin 调用。
+上游解决后移除安装钩子、补丁和对应回归测试，刷新锁文件并重跑两组 Android 构建。
+
 ## 边界
 
 - 不生成或维护 `ios/`，没有 iOS/HarmonyOS script；

@@ -11,7 +11,7 @@
  * 只读预览侧「指针所在块」求解（Epic E · E4，#88）。
  *
  * 预览模式没有 Tiptap 节点，改从渲染后的 DOM 求光标块，语义与编辑器
- * ``blockAtCursor``（MarkdownWysiwygEditor.tsx）一一对应：
+ * ``blockAtCursor``（editorCursor.ts）一一对应：
  *   - 「块」= 命中元素向上到**容器直接子节点**（对应编辑器 ``$from.node(1)``，
  *     即 doc 的直接子块；react-markdown v9 把块直接渲染为容器直接子节点，
  *     列表/表格作为整块，与编辑器 depth-1 一致 → 匹配面与 E3 完全相同）；

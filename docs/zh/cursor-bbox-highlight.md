@@ -192,7 +192,7 @@ mock sidecar → 端点返回数组，字段/类型符合契约（zod 通过）�
 
 ### 6.2 光标 → 块
 
-扩展 `pageAtCursor`（`MarkdownWysiwygEditor.tsx:125`）为 `blockAtCursor`：
+[光标定位模块](../../frontend/src/features/task/editorCursor.ts) 的 `blockAtCursor` 调用 `pageAtCursor` 确定所在页。
 `onSelectionUpdate` 时取光标所在**顶层块节点**的纯文本 `textContent` + 最近前置 `pageAnchor` 的 filename。
 （debounce ~80ms 防抖。）
 
