@@ -124,6 +124,11 @@ CREATE TABLE IF NOT EXISTS task_output_exclusions (
 
 _TEXT_ORDER = "typeof(created_at)='text' AND typeof(task_id)='text'"
 
+# 参数是本库 TEXT 原样取出的字节。SQLite 3.45.1 的 CAST(? AS TEXT) 会将绑定的
+# UTF-16 字节按 UTF-8 再转码。拼接空文本在库内保留原字节，表达式也没有类型亲和性，
+# 相同时间的记录仍可用联合索引第二列定位。游标和分册、失效前缀的关联键必须一致。
+_HISTORY_TEXT_KEY = "(? || '')"
+
 
 def _history_fields(fields: str) -> str:
     """逐行解码 TEXT。类型异常时只取类型名，不把旧表的 BLOB 误认成有效文本。"""
@@ -813,9 +818,10 @@ class TaskDatabase:
         """返回本批、下一批游标和是否发现非法排序键。多取一条判断末批。"""
         db = self._get_db()
         size = max(1, min(limit, 500))
-        # 一元 + 消除参数 CAST 的类型亲和性，保留原值且让同秒记录也沿联合索引定位。
-        where = ("(created_at, task_id) < (+CAST(? AS TEXT), +CAST(? AS TEXT))"
-                 if before else "")
+        where = (
+            f"(created_at, task_id) < ({_HISTORY_TEXT_KEY}, {_HISTORY_TEXT_KEY})"
+            if before else ""
+        )
         # 普通 TEXT 主键允许 NULL，它与同秒游标比较不会命中。首批沿主键索引检查一次。
         nulls = "0" if before else "EXISTS(SELECT 1 FROM tasks WHERE task_id IS NULL)"
         query = f"""SELECT {_TASK_FIELDS},
@@ -840,7 +846,7 @@ class TaskDatabase:
             more = (rows[size - 1][9], rows[size - 1][0]) if len(rows) > size else None
             batch = {row[0]: TaskHistory(row, self._encoding) for row in rows[:size]}
             ids = tuple(batch)
-            marks = ",".join("CAST(? AS TEXT)" for _ in ids)
+            marks = ",".join(_HISTORY_TEXT_KEY for _ in ids)
             exclusions = f"""SELECT CAST(task_id AS BLOB), CAST(prefix AS BLOB)
                              FROM task_output_exclusions
                              WHERE task_id IN ({marks}) AND typeof(prefix)='text'"""  # noqa: S608

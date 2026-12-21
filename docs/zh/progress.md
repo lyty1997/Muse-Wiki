@@ -9,6 +9,14 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-21 · 修复 SQLite 跨版本的历史任务续读
+
+[远端 CI #191](https://github.com/lyty1997/Muse-Wiki/actions/runs/50715903654) 的两版
+Python 在 UTF-16 大小端库复现空页。游标与分册、失效前缀查询现共用同一参数表达式，
+保留坏键后的任务及失效范围。CI 同时记录各测试解释器加载的 SQLite 版本。
+SQLite 3.45.1、3.53.2 和 3.55.0 各通过 182 项持久化、重启与清理测试。
+另用[九组编码及索引对照](performance-review.md#任务列表引用与启动)检查覆盖与工作量。
+
 ## 2026-12-21 · 本地门禁默认并行
 
 - `bash scripts/check_quality.sh` 仍跑全量。按 CPU、内存和容器配额分配 pytest 工作进程，

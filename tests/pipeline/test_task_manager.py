@@ -39,6 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiosqlite
 import pytest
 
 from docrestore.llm.credentials import ENV_LLM_API_KEY
@@ -1936,6 +1937,48 @@ class TestLoadPersistedStorage:
 
 class TestLoadPersistedResilience:
     """#14：单条损坏行不应中断整个历史任务装回。"""
+
+    @pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+    async def test_utf16_history_continues_past_damaged_cursor(
+        self, tmp_path: Path, encoding: str,
+    ) -> None:
+        """损坏的第一条 ID 仍可翻页，随后同秒的多字节 ID 和失效前缀须逐个还原。"""
+        path = tmp_path / "legacy.db"
+        async with aiosqlite.connect(path) as conn:
+            await conn.execute(f"PRAGMA encoding='{encoding}'")
+            await conn.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+            await conn.commit()
+        db = TaskDatabase(str(path))
+        await db.initialize()
+        try:
+            keys = ("卷一", "卷二📚", "卷三")
+            for key in (*keys, "bad"):
+                await db.insert_task(
+                    key, "failed", "/in", "/out",
+                    created_at="2026-01-02" if key == "bad" else "2026-01-01",
+                )
+            conn = db._get_db()
+            # 用字面量写入孤立的高代理项，避开被测的参数转换。
+            await conn.execute(
+                "UPDATE tasks SET task_id=CAST(X'00D8' AS TEXT) WHERE task_id='bad'"
+                if encoding == "UTF-16le" else
+                "UPDATE tasks SET task_id=CAST(X'D800' AS TEXT) WHERE task_id='bad'",
+            )
+            await conn.executemany(
+                "INSERT INTO task_output_exclusions VALUES (?,?)",
+                [(key, f"历史/{key}") for key in keys],
+            )
+            await conn.commit()
+            await db.close()
+            await db.initialize()
+            manager = _make_manager(db=db)
+            assert await manager.load_persisted_tasks(page_size=1) == len(keys)
+            assert set(manager._tasks) == set(keys)
+            for key in keys:
+                assert manager._tasks[key].excluded_outputs == {f"历史/{key}"}
+            assert not manager._hydrated_from_db
+        finally:
+            await db.close()
 
     @pytest.mark.parametrize("size", [1, 20])
     @pytest.mark.parametrize("broken", ["id_blob", "id_null", "time_blob"])
