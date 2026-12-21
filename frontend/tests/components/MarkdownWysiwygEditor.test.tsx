@@ -7,7 +7,8 @@ import { act, cleanup, render } from "@testing-library/react";
 import type { TiptapEditorHTMLElement } from "@tiptap/core";
 import { afterEach, expect, it } from "vitest";
 
-import { blockAtCursor, MarkdownWysiwygEditor } from "../../src/components/MarkdownWysiwygEditor";
+import { MarkdownWysiwygEditor } from "../../src/components/MarkdownWysiwygEditor";
+import { blockAtCursor } from "../../src/features/task/editorCursor";
 import { markdownToHtml } from "../../src/features/task/markdownRoundtrip";
 import { LanguageProvider } from "../../src/i18n";
 
