@@ -144,7 +144,7 @@ class TestTimeoutPassedToLitellm:
         refiner = CloudLLMRefiner(cfg)
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             await refiner.refine("短段", _make_context())
@@ -173,7 +173,7 @@ class TestTimeoutPassedToLitellm:
         refiner = CloudLLMRefiner(cfg)
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             await refiner.refine("x" * 30_000, _make_context())
@@ -212,7 +212,7 @@ class TestTimeoutPassedToLitellm:
         # 这个用例验证的是 num_retries=3 被传入 kwargs —— 真实 retry 发生在
         # litellm 内部，靠 vendor 代码。这里只保证参数穿透不丢。
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             with pytest.raises(TimeoutError):
@@ -239,7 +239,7 @@ class TestTimeoutPassedToLitellm:
         refiner = CloudLLMRefiner(cfg)
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             # 随意长度，动态项归零 → 始终 120

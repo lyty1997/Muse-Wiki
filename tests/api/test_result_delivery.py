@@ -82,7 +82,6 @@ async def test_asset_ownership_follows_registered_documents(
     assert manager.create_task(task.image_dir, task.output_dir)
 
 
-@pytest.mark.usefixtures("require_ocr_data", "stub_canvas_stages")
 class TestResultDelivery:
     """结果资源访问与下载测试"""
 
@@ -103,10 +102,13 @@ class TestResultDelivery:
         task_id = resp.json()["task_id"]
         await wait_task_done(api_client, task_id)
 
-        resp = await api_client.get(
-            f"/api/v1/tasks/{task_id}/assets/../secret"
-        )
+        base = f"/api/v1/tasks/{task_id}/assets"
+        assert (await api_client.get(f"{base}/document.md")).status_code == 200
+        # 直接传 ../ 会被 HTTP 客户端归一化，404 可能只表示没匹配到路由。
+        resp = await api_client.get(f"{base}/%2E%2E/secret")
+        assert resp.request.url.path.endswith("/assets/../secret")
         assert resp.status_code == 404
+        assert resp.json()["detail"] == "资源不存在"
 
     @pytest.mark.asyncio
     async def test_download_zip_contains_document_and_images(
@@ -137,28 +139,16 @@ class TestResultDelivery:
         names = set(z.namelist())
         assert "document.md" in names
 
-        # zip 中必须包含 output_dir/images/ 下实际存在的文件（若无插图则允许为空）
-        output_images_dir = (work_dir / "output") / "images"
-        expected_images = []
-        if output_images_dir.exists():
-            for p in sorted(output_images_dir.rglob("*")):
-                if p.is_file():
-                    expected_images.append(
-                        p.relative_to(work_dir / "output").as_posix()
-                    )
-
-        for img in expected_images:
-            assert img in names
-
         doc = z.read("document.md").decode("utf-8")
 
         # 从 markdown 图片语法中提取 images/ 引用，
         # 避免误把说明文本里的 images/ 当成引用
         refs = re.findall(r"!\[[^\]]*\]\((images/[^)]+)\)", doc)
 
-        # 若输出目录存在图片，则 markdown 中应至少引用到 1 张图片
-        if expected_images:
-            assert refs
-
-        for r in refs:
-            assert r in names
+        # 每页恰有一张不同的插图。对照输入，避免输出错误地丢图后空集合通过。
+        originals = sorted((work_dir / "output").glob("*_OCR/images/*.png"))
+        assert len(refs) == len(originals) > 0
+        assert set(refs) == {name for name in names if name.startswith("images/")}
+        assert sorted(z.read(r) for r in refs) == sorted(
+            p.read_bytes() for p in originals
+        )

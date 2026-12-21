@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -15,7 +15,6 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from docrestore.api import app as app_module
-from docrestore.api import auth as auth_module
 from docrestore.ocr import engine_manager as engine_manager_module
 from docrestore.ocr.engine_manager import EngineManager
 from docrestore.ocr.paddle_ocr import PaddleOCREngine
@@ -143,22 +142,11 @@ class _VersionMismatchRuntimeContext(_FakeRuntimeContext):
 
 
 @pytest.fixture(autouse=True)
-def _runtime_auth_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """固定认证输入，并在每例后还原 auth 模块级状态。"""
-    saved = (
-        auth_module._API_TOKEN,
-        auth_module._INSECURE_MODE,
-        auth_module._TOKEN_SOURCE,
-    )
+def _runtime_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定认证输入。模块级状态由 API 公共 fixture 恢复。"""
     monkeypatch.setenv("DOCRESTORE_API_TOKEN", _TOKEN)
     monkeypatch.setenv("DOCRESTORE_BIND_HOST", "127.0.0.1")
     monkeypatch.delenv("DOCRESTORE_ALLOW_INSECURE", raising=False)
-    yield
-    (
-        auth_module._API_TOKEN,
-        auth_module._INSECURE_MODE,
-        auth_module._TOKEN_SOURCE,
-    ) = saved
 
 
 def _make_frontend(root: Path) -> Path:

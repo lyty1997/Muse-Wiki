@@ -73,6 +73,14 @@ _NEAR_RUN_WINDOW = 128
 _NEAR_RUN_MAX_PERIOD = 16
 _NEAR_RUN_MAX_MISMATCHES = 16
 
+# 128 次比较至多 16 处不同，至少 112 处相同分布在至多 17 段中。
+# 用前瞻保留原位置，使小于 7 的周期也能匹配相互重叠的两段。
+_SEED_LENGTH = _NEAR_RUN_WINDOW // (_NEAR_RUN_MAX_MISMATCHES + 1)
+_PERIOD_SEEDS = tuple(
+    re.compile(rf"(?=(.{{{_SEED_LENGTH}}})).{{{period}}}\1")
+    for period in range(1, _NEAR_RUN_MAX_PERIOD + 1)
+)
+
 #: 短单元（1–4 字符）重复 ≥9 次（含首项）的游程。真正阈值由
 #: ``DEGENERATE_RUN_MIN_CHARS`` 在回调里按字符数把关；此处量词压低以统一覆盖
 #: 各单元长度。``.`` 不跨行（无 DOTALL），游程天然限定单行内。反向引用游程为
@@ -256,6 +264,8 @@ def _has_near_degenerate_run(text: str) -> bool:
             continue
         for period in range(1, min(_NEAR_RUN_MAX_PERIOD,
                                    len(line) - _NEAR_RUN_WINDOW) + 1):
+            if not _PERIOD_SEEDS[period - 1].search(line):
+                continue
             mismatches = sum(
                 line[i] != line[i - period]
                 for i in range(period, period + _NEAR_RUN_WINDOW)
@@ -401,6 +411,10 @@ class OCRCleaner:
 
     def has_suspected_degenerate_run(self, text: str) -> bool:
         """报告包括受保护代码在内的超长重复，但不据此改写原文。"""
+        # 两个精确重复正则的点号都只排除 LF，不能用 splitlines 缩短上界。
+        width = max(map(len, text.split("\n")))
+        if width < min(DEGENERATE_RUN_MIN_CHARS, _NEAR_RUN_WINDOW + 1):
+            return False
         ranges = merge(
             _link_target_ranges(text), (m.span() for m in _MARKUP_RE.finditer(text)),
         )
@@ -408,11 +422,13 @@ class OCRCleaner:
             if not editable:
                 continue
             for pattern in (DEGENERATE_RUN_RE, _TOKEN_RUN_RE):
+                if pattern is _TOKEN_RUN_RE and width < _TOKEN_RUN_MIN_CHARS:
+                    continue
                 if any(_degenerate_match(m, DEGENERATE_RUN_MIN_CHARS,
                                          protect_context=False)
                        for m in pattern.finditer(part)):
                     return True
-            if _has_near_degenerate_run(part):
+            if width > _NEAR_RUN_WINDOW and _has_near_degenerate_run(part):
                 return True
         return False
 

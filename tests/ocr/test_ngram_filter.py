@@ -37,21 +37,36 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-if TYPE_CHECKING:
-    import torch
-else:
-    torch = pytest.importorskip(
-        "torch", reason="torch 未安装（仅 OCR extra 需要）",
-    )
-
-from docrestore.ocr.ngram_filter import (  # noqa: E402
+from docrestore.ocr.ngram_filter import (
     NoRepeatNGramLogitsProcessor,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 
 def _make_scores(vocab_size: int = 100, value: float = 0.0) -> torch.Tensor:
     """构造形如 logits 的 FloatTensor。"""
+    torch = pytest.importorskip("torch", reason="张量断言需要 OCR 环境的 torch")
     return torch.full((vocab_size,), value, dtype=torch.float32)
+
+
+def test_banned_tokens_for_each_window_boundary() -> None:
+    """对每个解码步枚举完整历史片段，核对前缀碰撞、窗口边界和豁免。"""
+    ids = [3, 4, 5, 3, 4, 6, 3, 8, 6, 3, 4, 5, 3, 4]
+    for n in (1, 2, 3, 4, 20):
+        for window in (1, 3, 5, 10, 90):
+            processor = NoRepeatNGramLogitsProcessor(n, window, {5})
+            for end in range(len(ids) + 1):
+                current = ids[:end]
+                history = current[-window:]
+                grams = [history[i : i + n] for i in range(len(history) - n + 1)]
+                expected = {
+                    gram[-1] for gram in grams if gram[:-1] == current[-(n - 1) :]
+                }
+                assert processor._banned_tokens(current) == expected - {5}
+                # vLLM 0.8.5 的 SequenceData.output_token_ids 返回元组。
+                assert processor._banned_tokens(tuple(current)) == expected - {5}
 
 
 class TestConstructor:

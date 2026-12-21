@@ -81,6 +81,55 @@ class TestBasicBehavior:
 class TestConsistencyWithBatch:
     """关键不变量：增量合并 ≡ 批量合并。"""
 
+    @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+    def test_merge_window_matches_full_history(
+        self, ending: str, dedup_config: DedupConfig, tmp_path: Path,
+    ) -> None:
+        """尾部包含跨页字段、空页和多个页标，较早的原文不能丢失或归一错位。"""
+        rows = [f"row {i}" for i in range(95)]
+        block = "\n".join(rows[42:])
+        source = [
+            ending.join(rows) + ending,
+            "样品: A\n" + block,
+            block,
+            block + "\n样品: B",
+            "",
+            "其他\u2028记录\n末行\n",
+            "其他\u2028记录\n末行\n保留",
+        ]
+        pages = [
+            _make_page(f"{i}.jpg", text, tmp_path) for i, text in enumerate(source)
+        ]
+        stream = IncrementalMerger(dedup_config)
+        reference = PageDeduplicator(dedup_config)
+        for i, page in enumerate(pages):
+            stream.add_page(page)
+            original = reference.merge_all_pages(pages[:i + 1]).markdown
+            assert stream.get_markdown() == original
+        assert pages[3].source_overlap_before == 0
+        assert pages[6].source_overlap_before == 2
+
+    def test_short_pages_do_not_rescan_history(
+        self, dedup_config: DedupConfig, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from docrestore.output.markdown_refs import markdown_lines
+        from docrestore.processing import dedup
+
+        scanned = 0
+
+        def counted(text: str, *, keepends: bool = False) -> list[str]:
+            nonlocal scanned
+            scanned += len(text)
+            return markdown_lines(text, keepends=keepends)
+
+        monkeypatch.setattr(dedup, "markdown_lines", counted)
+        stream = IncrementalMerger(dedup_config)
+        for i in range(160):
+            text = "\n".join(f"{i:03}-{j:03}" for j in range(32))
+            stream.add_page(_make_page(f"{i:03}.jpg", text, tmp_path))
+        assert scanned < len(stream.get_markdown()) * 8
+
     def test_two_pages_no_overlap(
         self, dedup_config: DedupConfig, tmp_path: Path,
     ) -> None:

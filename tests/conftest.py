@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,6 +120,7 @@ class WsTestEnv:
 
     client: TestClient
     manager: TaskManager
+    start: Callable[[], None]
 
 
 def get_test_image_path(directory: Path, stem: str) -> Path:
@@ -238,30 +239,19 @@ def _has_ocr_data(
     )
 
 
-def prepare_work_dir(
-    tmp_path: Path,
-    require_ocr_data: Path,
-    *,
-    count: int = 4,
-    copy_real_images: bool = False,
-) -> Path:
-    """准备测试工作目录。"""
+@pytest.fixture
+def pipeline_work_dir(tmp_path: Path, require_ocr_data: Path) -> Path:
+    """真实数据链路同时复制原图和对应的 OCR 产物。"""
     input_dir = tmp_path / "input"
     output_dir = tmp_path / "output"
     input_dir.mkdir()
     output_dir.mkdir()
 
-    stems = TEST_STEMS[:count]
-    for stem in stems:
+    for stem in TEST_STEMS[:4]:
         src = require_ocr_data / f"{stem}_OCR"
-        if src.exists():
-            shutil.copytree(src, output_dir / f"{stem}_OCR")
-
-        if copy_real_images:
-            real_img = get_test_image_path(require_ocr_data, stem)
-            shutil.copy2(real_img, input_dir / real_img.name)
-        else:
-            (input_dir / f"{stem}.JPG").write_bytes(b"fake")
+        shutil.copytree(src, output_dir / f"{stem}_OCR")
+        real_img = get_test_image_path(require_ocr_data, stem)
+        shutil.copy2(real_img, input_dir / real_img.name)
 
     return tmp_path
 
@@ -323,6 +313,10 @@ async def ocr_data_dir() -> Path | None:
     if not _has_gpu() or not _has_model():
         return None
 
+    # xdist 的 session fixture 每进程各有一份，不能让多个引擎同时写同一批原图的结果。
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        pytest.fail("缺少本地 OCR 结果，请先串行运行 pytest 生成 GPU fixture")
+
     # 跑 OCR
     from docrestore.ocr.deepseek_ocr2 import DeepSeekOCR2Engine
     from docrestore.pipeline.config import OCRConfig
@@ -348,20 +342,24 @@ def require_ocr_data(
 
 
 @pytest.fixture
-def work_dir(tmp_path: Path, require_ocr_data: Path) -> Path:
-    """准备 API/WS 测试使用的工作目录。"""
-    return prepare_work_dir(tmp_path, require_ocr_data, count=4)
+def work_dir(tmp_path: Path, stub_canvas_stages: None) -> Path:
+    """API 与 WS 只需可回放的任务。临时生成两页，每页带一张插图。"""
+    from PIL import Image
 
-
-@pytest.fixture
-def pipeline_work_dir(tmp_path: Path, require_ocr_data: Path) -> Path:
-    """准备 Pipeline 测试使用的工作目录（复制真实图片）。"""
-    return prepare_work_dir(
-        tmp_path,
-        require_ocr_data,
-        count=4,
-        copy_real_images=True,
-    )
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    for i, suffix in enumerate((".jpg", ".JPG")):
+        page = inputs / f"page{i}{suffix}"
+        output = tmp_path / "output" / f"{page.stem}_OCR"
+        (output / "images").mkdir(parents=True)
+        image = Image.new("RGB", (80, 96), (50 + i * 80, 65, 90))
+        image.save(page)
+        image.crop((0, 0, 36, 28)).save(output / "images" / "0.png")
+        (output / OCR_RESULT_FILENAME).write_text(
+            f"合成页面 {page.name} 的正文。\n\n![{page.stem}](images/0.png)\n",
+            encoding="utf-8",
+        )
+    return tmp_path
 
 
 @pytest.fixture
@@ -398,16 +396,21 @@ async def api_client() -> AsyncIterator[AsyncClient]:
 
 
 @pytest.fixture
-def ws_env() -> Iterator[WsTestEnv]:
-    """创建 WebSocket 测试环境：手动初始化 Pipeline + TaskManager。"""
+def ws_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[WsTestEnv]:
+    """先订阅再由测试启动真实任务。初始化、运行和关闭共用客户端的服务循环。"""
     config = PipelineConfig()
     pipeline = Pipeline(config)
     engine = FixtureOCREngine()
     pipeline.set_ocr_engine(engine)
-    asyncio.run(pipeline.initialize())
-
     manager = TaskManager(pipeline)
-    set_task_manager(manager)
+    run = manager.run_task
+    ready = asyncio.Event()
+
+    async def after_subscribe(task_id: str) -> None:
+        await ready.wait()
+        await run(task_id)
+
+    monkeypatch.setattr(manager, "run_task", after_subscribe)
 
     app = FastAPI()
     app.include_router(router, prefix="/api/v1")
@@ -416,19 +419,22 @@ def ws_env() -> Iterator[WsTestEnv]:
     app.state.upload_runtime = UploadRuntime(manager.storage)
 
     with TestClient(app) as tc:
-        yield WsTestEnv(client=tc, manager=manager)
-
-    asyncio.run(pipeline.shutdown())
-    set_task_manager(None)
+        portal = tc.portal
+        assert portal is not None
+        portal.call(pipeline.initialize)
+        set_task_manager(manager)
+        try:
+            yield WsTestEnv(tc, manager, lambda: portal.call(ready.set))
+        finally:
+            set_task_manager(None)
+            portal.call(manager.shutdown)
+            portal.call(pipeline.shutdown)
 
 
 # ── OCR fixture 数据缺失的 skip 统计与告警（#24）──────────────────────────
 #
-# 19 条依赖 require_ocr_data 的测试（WS 进度契约 / assets 路径穿越安全断言 /
-# pipeline e2e / routes / integration）在无 GPU、且未入库 _OCR fixture 的门禁环境
-# 永久 skip。裸 pytest 只汇总"47 skipped"，这些安全/契约/e2e 断言零执行却被 CI
-# 全绿掩盖。下面的钩子把这类 skip 单独计数、在终端摘要醒目呈现受影响用例，并可
-# 选地对数量设上限告警（DOCRESTORE_OCR_SKIP_MAX），防止零覆盖面在无人察觉中扩大。
+# Pipeline 与多页集成的真实数据测试在无模型、无缓存环境跳过。
+# 单独计数、逐条列出用例并设上限。API、WS 和空目录用例独立运行。
 
 #: 本 session 内因缺 OCR fixture 数据被 skip 的用例 nodeid（去重）
 _ocr_skipped_nodeids: set[str] = set()
@@ -440,7 +446,7 @@ OCR_SKIP_MAX_ENV = "DOCRESTORE_OCR_SKIP_MAX"
 #: 若此类 skip 数 > 基线则判定 session 失败——迫使"新增缺 OCR fixture 用例导致零
 #: 覆盖面扩大"在提交时暴露，而非悄悄合入。GPU 环境这些用例真实执行、count=0 不触发。
 #: 需新增此类用例时，补 fixture 让其可跑、或显式上调本基线（可见的确认动作）。
-OCR_SKIP_BASELINE = 19
+OCR_SKIP_BASELINE = 6
 
 
 def _skip_reason_text(report: pytest.TestReport) -> str:
@@ -494,8 +500,7 @@ def pytest_terminal_summary(terminalreporter: object) -> None:
     )
     write_line(f"⚠️  skip 理由：{OCR_DATA_SKIP_REASON}")
     write_line(
-        "    覆盖 WS 进度契约 / assets 路径穿越安全断言 / pipeline e2e / routes /"
-        " integration，",
+        "    依赖真实 OCR 产物的 Pipeline 或多页集成用例，",
     )
     write_line(
         "    在无 GPU、未入库 _OCR fixture 的门禁环境零执行——"

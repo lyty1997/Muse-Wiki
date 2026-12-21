@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import groupby
 from pathlib import Path
-from typing import Annotated, TypeAlias
+from typing import Annotated, Any, TypeAlias
 
 import aiosqlite
 from pydantic import Field, TypeAdapter
@@ -85,10 +85,11 @@ CREATE TABLE IF NOT EXISTS tasks (
 )"""
 
 _CREATE_TASKS_IDX_STATUS = (
-    "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)"
+    "CREATE INDEX IF NOT EXISTS idx_tasks_status_created_id "
+    "ON tasks(status, created_at, task_id)"
 )
 _CREATE_TASKS_IDX_CREATED = (
-    "CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at)"
+    "CREATE INDEX IF NOT EXISTS idx_tasks_created_id ON tasks(created_at, task_id)"
 )
 
 _CREATE_RESULTS = """\
@@ -121,8 +122,107 @@ CREATE TABLE IF NOT EXISTS task_output_exclusions (
     PRIMARY KEY(task_id, prefix)
 )"""
 
+_TEXT_ORDER = "typeof(created_at)='text' AND typeof(task_id)='text'"
 
-def _legacy_roots(rows: Iterable[aiosqlite.Row]) -> frozenset[str]:
+# 参数是本库 TEXT 原样取出的字节。SQLite 3.45.1 的 CAST(? AS TEXT) 会将绑定的
+# UTF-16 字节按 UTF-8 再转码。拼接空文本在库内保留原字节，表达式也没有类型亲和性，
+# 相同时间的记录仍可用联合索引第二列定位。游标和分册、失效前缀的关联键必须一致。
+_HISTORY_TEXT_KEY = "(? || '')"
+
+
+def _history_fields(fields: str) -> str:
+    """逐行解码 TEXT。类型异常时只取类型名，不把旧表的 BLOB 误认成有效文本。"""
+    columns = []
+    for name in fields.split():
+        if name in {"output_superseded", "output_claimed"}:
+            columns.append(
+                f"CASE WHEN {name} IN (0,1) THEN {name} ELSE typeof({name}) END",
+            )
+        else:
+            # 三个可单独拒读的 JSON 列交给分册解析器。空字节串不能解析为合法 JSON，
+            # 也不会被当成旧记录缺省的 NULL。
+            soft = name in {"warnings", "preview_pages", "page_keys"}
+            invalid = "X''" if soft else f"typeof({name})"
+            columns.append(
+                f"CASE WHEN typeof({name})='blob' THEN {invalid} "
+                f"ELSE CAST({name} AS BLOB) END",
+            )
+    return ", ".join(columns)
+
+
+# 所有任务登记都带上未过滤的前缀总数，避免错型或漏读的前缀被当成空集合。
+_EXCLUSION_COUNT = (
+    "(SELECT COUNT(*) FROM task_output_exclusions e WHERE e.task_id=t.task_id)"
+)
+_TASK_FIELDS = _history_fields("""
+    task_id status image_dir output_dir llm ocr pii code error created_at updated_at
+    ppt output_superseded output_claimed published_reports output_root
+""") + ", " + _EXCLUSION_COUNT
+_RESULT_FIELDS = _history_fields("""
+    task_id output_path doc_title doc_dir error warnings preview_pages page_keys
+""")
+
+
+def _decoded(row: aiosqlite.Row, encoding: str) -> tuple[Any, ...]:
+    values = []
+    for value in row:
+        if isinstance(value, str):
+            raise ValueError("历史记录的字段类型或归属标记错误")
+        values.append(value.decode(encoding) if isinstance(value, bytes) else value)
+    return tuple(values)
+
+
+async def _read_exclusions(
+    db: aiosqlite.Connection, rows: Sequence[aiosqlite.Row],
+) -> dict[bytes, set[bytes]]:
+    """在登记的读锁内按原始键取文本前缀，锁外再逐任务核对条数和编码。"""
+    excluded: dict[bytes, set[bytes]] = {row[0]: set() for row in rows}
+    ids = tuple(row[0] for row in rows if row[16])
+    if ids:
+        marks = ",".join(_HISTORY_TEXT_KEY for _ in ids)
+        sql = f"""SELECT CAST(task_id AS BLOB), CAST(prefix AS BLOB)
+                  FROM task_output_exclusions
+                  WHERE task_id IN ({marks}) AND typeof(prefix)='text'"""  # noqa: S608
+        for key, prefix in await db.execute_fetchall(sql, ids):
+            excluded[key].add(prefix)
+    return excluded
+
+
+def _owner_time(value: str) -> str:
+    """内存按 ISO 解析后重新序列化，旧库的等价时间写法不能导致误判。"""
+    try:
+        return datetime.fromisoformat(value).isoformat()
+    except (TypeError, ValueError):
+        # 无法确定先后时交给归属检查保守处理。
+        return value
+
+
+def _clean_configs(
+    rows: list[aiosqlite.Row], encoding: str,
+) -> tuple[list[tuple[str, int]], int]:
+    """仅返回需要写回的脱敏配置和坏行计数。诊断不携带原始配置。"""
+    updates = []
+    skipped = 0
+    for rowid, raw in rows:
+        try:
+            data = json.loads(raw.decode(encoding))
+        except (ValueError, RecursionError):
+            skipped += 1
+            if "api_key".encode(encoding) in raw:
+                logger.warning(
+                    "scrub: tasks.llm JSON 损坏无法清洗，疑似残留明文 "
+                    "api_key rowid=%s", rowid,
+                )
+            continue
+        if isinstance(data, dict) and data.get("api_key"):
+            data.pop("api_key")
+            updates.append((json.dumps(data, ensure_ascii=False), rowid))
+    return updates, skipped
+
+
+def _legacy_roots(
+    rows: Iterable[aiosqlite.Row | tuple[str, str]],
+) -> frozenset[str]:
     """仅按完整分册后缀核对旧成稿。相互矛盾时不得按行序猜测整树归属。"""
     roots = set()
     for row in rows:
@@ -145,6 +245,15 @@ def _legacy_owner_roots(rows: list[aiosqlite.Row]) -> dict[str, frozenset[str]]:
     }
 
 
+@dataclass
+class OutputVersion:
+    """同连接写入和其他连接提交分别计数。只供单次清理批次核对。"""
+
+    connection: aiosqlite.Connection
+    data_version: int
+    changes: int
+
+
 @dataclass(frozen=True)
 class OutputOwner:
     """内存任务和未加载任务共用的归属快照。旧库的空集合表示只有登记路径。"""
@@ -154,6 +263,8 @@ class OutputOwner:
     created_at: str
     output_root: str | None
     legacy_roots: frozenset[str] | None = None
+    status: str = ""
+    claimed: bool = True
 
     @property
     def expected_root(self) -> str | None:
@@ -204,6 +315,42 @@ class ResultRow:
     warnings: list[PipelineWarning] | None = field(default_factory=list)
     preview_pages: dict[str, str] | None = None
     page_keys: set[str] | None = None
+
+    @classmethod
+    def from_row(cls, row: Sequence[Any]) -> ResultRow:
+        """单项回查和批量加载共用告警、预览和页标验证。"""
+        return cls(
+            task_id=row[0], output_path=row[1], doc_title=row[2], doc_dir=row[3],
+            error=row[4] or "", warnings=_parse_warnings_json(row[5]),
+            preview_pages=_parse_preview_pages(row[6]),
+            page_keys=_parse_page_keys(row[7]),
+        )
+
+
+@dataclass
+class TaskHistory:
+    """只在单批内持有原始登记。锁外逐任务解码，坏记录不影响同批其他任务。"""
+
+    record: aiosqlite.Row
+    encoding: str
+    exclusions: set[bytes]
+    results: list[aiosqlite.Row] = field(default_factory=list)
+
+    @property
+    def task_id(self) -> str:
+        return bytes(self.record[0]).decode(self.encoding)
+
+    def decode(self) -> tuple[TaskRow, list[ResultRow]]:
+        """少读分册不能按零分册旧记录解释，少读撤销也不能开放交付。"""
+        if len(self.results) != self.record[17]:
+            raise ValueError("历史分册与登记条数不符")
+        task = TaskDatabase._row_to_task(self.record, self.encoding, self.exclusions)
+        results = [ResultRow.from_row(_decoded(r, self.encoding)) for r in self.results]
+        if task.output_claimed and task.output_root is None:
+            task.legacy_roots = _legacy_roots(
+                (r.output_path, r.doc_dir) for r in results
+            )
+        return task, results
 
 
 @dataclass
@@ -306,6 +453,9 @@ class TaskDatabase:
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
 
         self._db = await aiosqlite.connect(self._db_path)
+        # CAST(TEXT AS BLOB) 沿用数据库编码，不能对已有 UTF-16 库猜测为 UTF-8。
+        encoding, = await self._db.execute_fetchall("PRAGMA encoding")
+        self._encoding: str = encoding[0]
         # 启用外键约束和 WAL 模式
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.execute("PRAGMA foreign_keys=ON")
@@ -313,6 +463,9 @@ class TaskDatabase:
         await self._db.execute(_CREATE_TASKS)
         await self._db.execute(_CREATE_TASKS_IDX_STATUS)
         await self._db.execute(_CREATE_TASKS_IDX_CREATED)
+        # 两个新索引均覆盖旧前缀。先建后删，升级中断可重复执行。
+        await self._db.execute("DROP INDEX IF EXISTS idx_tasks_status")
+        await self._db.execute("DROP INDEX IF EXISTS idx_tasks_created")
         await self._db.execute(_CREATE_RESULTS)
         await self._db.execute(_CREATE_RESULTS_IDX)
         await self._db.execute(_CREATE_EXCLUSIONS)
@@ -582,30 +735,49 @@ class TaskDatabase:
     async def delete_task(
         self, task_id: str, *, superseded: tuple[str, ...] = (),
         nested: tuple[tuple[str, str], ...] = (),
+        version: OutputVersion | None = None,
     ) -> bool:
         """与删除同一事务撤销旧任务对复用输出的归属，不因后继消失重新开放。"""
         async with self._write_txn() as db:
+            before = db.total_changes
             await self._exclude_outputs(db, superseded, nested)
             cursor = await db.execute(
                 "DELETE FROM tasks WHERE task_id=?", (task_id,)
             )
-            # return 触发 _write_txn.__aexit__ → commit（失败则回滚重抛）
-            return cursor.rowcount > 0
+            after = db.total_changes
+        # 仅在成功提交且之前没有插入其他写入时，认领本次删除和外键级联的变化。
+        if version and version.connection is db and version.changes == before:
+            version.changes = after
+        return cursor.rowcount > 0
 
     # ── 读操作 ──────────────────────────────────────────
 
+    async def output_version(self) -> OutputVersion:
+        """data_version 不统计同一连接自己的提交，必须同时比对 total_changes。"""
+        async with self._write_lock:
+            db = self._get_db()
+            row, = await db.execute_fetchall("PRAGMA data_version")
+            return OutputVersion(db, row[0], db.total_changes)
+
     async def output_owners(
-        self, known: Collection[str] = (),
+        self, known: Collection[str] = (), *, include_unclaimed: bool = False,
     ) -> list[OutputOwner]:
-        """只补查内存之外取得过归属的记录。旧任务按批次读取成稿路径。"""
+        """默认只补查已认领者。批量清理同时核对未认领任务的登记和状态。"""
         db = self._get_db()
-        query = """SELECT task_id, output_dir, created_at, output_root
-                   FROM tasks WHERE output_claimed=1"""
+        query = "SELECT task_id, output_dir, created_at, output_root"
+        if include_unclaimed:
+            query += """, status, CASE WHEN output_claimed IN (0,1)
+                         THEN output_claimed END FROM tasks"""
+        else:
+            # 只有明确的 0 能排除持有人。坏标记不允许接手删除，也不能让旁人误删。
+            query += ", '', 1 FROM tasks WHERE output_claimed IS NOT 0"
         paths: list[aiosqlite.Row] = []
         async with self._write_lock:
             async with db.execute(query) as cursor:
                 rows = [r for r in await cursor.fetchall() if r[0] not in known]
-            legacy = [r[0] for r in rows if r[3] is None]
+            if include_unclaimed and any(r[5] is None for r in rows):
+                raise ValueError("归属标记损坏，须逐项核对")
+            legacy = [r[0] for r in rows if r[3] is None and r[5]]
             for start in range(0, len(legacy), 500):
                 batch = legacy[start:start + 500]
                 marks = ",".join("?" for _ in batch)
@@ -617,8 +789,9 @@ class TaskDatabase:
         roots = await asyncio.to_thread(_legacy_owner_roots, paths) if paths else {}
         return [
             OutputOwner(
-                r[0], r[1], r[2], r[3],
-                roots.get(r[0], frozenset()) if r[3] is None else None,
+                r[0], r[1], _owner_time(r[2]) if include_unclaimed else r[2], r[3],
+                roots.get(r[0], frozenset()) if r[3] is None and r[5] else None,
+                r[4], bool(r[5]),
             )
             for r in rows
         ]
@@ -626,27 +799,19 @@ class TaskDatabase:
     async def get_task(self, task_id: str) -> TaskRow | None:
         """查询单个任务。"""
         db = self._get_db()
-        query = """\
-            SELECT task_id, status, image_dir, output_dir,
-                   llm, ocr, pii, code,
-                   error, created_at, updated_at, ppt, output_superseded,
-                   output_claimed, published_reports, output_root
-            FROM tasks WHERE task_id=?"""
-        exclusions = "SELECT prefix FROM task_output_exclusions WHERE task_id=?"
+        query = f"SELECT {_TASK_FIELDS} FROM tasks t WHERE task_id=?"  # noqa: S608
         async with self._write_lock:
             async with db.execute(query, (task_id,)) as cursor:
                 row = await cursor.fetchone()
             if row is None:
                 return None
-            async with db.execute(exclusions, (task_id,)) as cursor:
-                excluded = {r[0] for r in await cursor.fetchall()}
+            excluded = await _read_exclusions(db, [row])
             legacy: Iterable[aiosqlite.Row] = ()
             if row[13] and row[15] is None:
                 paths = "SELECT output_path, doc_dir FROM task_results WHERE task_id=?"
                 async with db.execute(paths, (task_id,)) as cursor:
                     legacy = await cursor.fetchall()
-        task = self._row_to_task(row)
-        task.excluded_outputs = excluded
+        task = self._row_to_task(row, self._encoding, excluded[row[0]])
         if task.output_claimed and task.output_root is None:
             task.legacy_roots = _legacy_roots(legacy)
         return task
@@ -654,26 +819,106 @@ class TaskDatabase:
     async def get_results(self, task_id: str) -> list[ResultRow]:
         """查询任务的所有结果。"""
         db = self._get_db()
-        query = """\
-            SELECT task_id, output_path, doc_title, doc_dir, error, warnings,
-                   preview_pages, page_keys
-            FROM task_results WHERE task_id=?
-            ORDER BY id"""
-        async with self._write_lock, db.execute(query, (task_id,)) as cursor:
-            rows = await cursor.fetchall()
-        return [
-            ResultRow(
-                task_id=r[0],
-                output_path=r[1],
-                doc_title=r[2],
-                doc_dir=r[3],
-                error=r[4] or "",
-                warnings=_parse_warnings_json(r[5]),
-                preview_pages=_parse_preview_pages(r[6]),
-                page_keys=_parse_page_keys(r[7]),
-            )
-            for r in rows
-        ]
+        query = f"""SELECT {_RESULT_FIELDS} FROM task_results
+                    WHERE task_id=? ORDER BY id"""  # noqa: S608
+        async with self._write_lock:
+            rows = await db.execute_fetchall(query, (task_id,))
+        return [ResultRow.from_row(_decoded(r, self._encoding)) for r in rows]
+
+    async def history_batch(
+        self, before: tuple[bytes, bytes] | None, limit: int,
+    ) -> tuple[list[TaskHistory], tuple[bytes, bytes] | None, bool]:
+        """返回本批、下一批游标和是否发现非法排序键。多取一条判断末批。"""
+        db = self._get_db()
+        size = max(1, min(limit, 500))
+        where = (
+            f"(created_at, task_id) < ({_HISTORY_TEXT_KEY}, {_HISTORY_TEXT_KEY})"
+            if before else ""
+        )
+        # 普通 TEXT 主键允许 NULL，它与同秒游标比较不会命中。首批沿主键索引检查一次。
+        nulls = "0" if before else "EXISTS(SELECT 1 FROM tasks WHERE task_id IS NULL)"
+        query = f"""SELECT {_TASK_FIELDS},
+                    (SELECT COUNT(*) FROM task_results r WHERE r.task_id=t.task_id),
+                    {_TEXT_ORDER}, {nulls}
+                    FROM tasks t"""  # noqa: S608
+        order = " ORDER BY created_at DESC, task_id DESC LIMIT ?"
+        params = (*(before or ()), size + 1)
+        async with self._write_lock:
+            sql = query + (" WHERE " + where if where else "") + order
+            rows = list(await db.execute_fetchall(sql, params))
+            # BLOB 与同字节 TEXT 可共存。预读行也要检查，异常批次重新选取文本键。
+            invalid = any(not row[18] for row in rows)
+            damaged = invalid or bool(rows and rows[0][19])
+            if invalid:
+                valid = _TEXT_ORDER + (" AND " + where if where else "")
+                sql = query + " WHERE " + valid + order
+                rows = list(await db.execute_fetchall(sql, params))
+            if not rows:
+                return [], None, damaged
+            more = (rows[size - 1][9], rows[size - 1][0]) if len(rows) > size else None
+            rows = rows[:size]
+            excluded = await _read_exclusions(db, rows)
+            batch = {
+                row[0]: TaskHistory(row, self._encoding, excluded[row[0]])
+                for row in rows
+            }
+            ids = tuple(batch)
+            marks = ",".join(_HISTORY_TEXT_KEY for _ in ids)
+            results = f"""SELECT {_RESULT_FIELDS} FROM task_results
+                          WHERE task_id IN ({marks})
+                          ORDER BY task_id, id"""  # noqa: S608
+            registered = await db.execute_fetchall(results, ids)
+        for result in registered:
+            batch[result[0]].results.append(result)
+        return list(batch.values()), more, damaged
+
+    async def _read_keys(self, sql: str, params: Sequence[str] = ()) -> set[str]:
+        """在一个读取窗口内分批收齐唯一值。查询中断时不返回部分结果。"""
+        db = self._get_db()
+        keys: set[str] = set()
+        async with self._write_lock, db.execute(sql, params) as cursor:
+            while batch := await cursor.fetchmany(500):
+                keys.update(row[0] for row in batch)
+        return keys
+
+    async def referenced_image_dirs(self) -> set[str]:
+        """所有状态都可能持有输入，包含旧库中无法解码的任务。"""
+        return await self._read_keys(
+            "SELECT image_dir FROM tasks WHERE image_dir != ''",
+        )
+
+    async def cleanup_task_ids(self, statuses: Collection[str]) -> set[str]:
+        """只投影终态任务 ID，不查分册与总数。"""
+        selected = sorted({"completed", "failed"}.intersection(statuses))
+        if not selected:
+            return set()
+        marks = ",".join("?" for _ in selected)
+        return await self._read_keys(
+            f"SELECT task_id FROM tasks WHERE status IN ({marks})", selected,  # noqa: S608
+        )
+
+    async def cleanup_rows(self, keys: list[str]) -> dict[str, TaskRow | None]:
+        """只供已取得归属快照的删除操作。登记或前缀损坏时仅保留该项。"""
+        if not 1 <= len(keys) <= 200:
+            raise ValueError("清理登记须分批读取")
+        marks = ",".join("?" for _ in keys)
+        sql = f"""SELECT {_TASK_FIELDS} FROM tasks t
+                  WHERE task_id IN ({marks})"""  # noqa: S608
+        async with self._write_lock:
+            db = self._get_db()
+            rows = list(await db.execute_fetchall(sql, keys))
+            excluded = await _read_exclusions(db, rows)
+        result: dict[str, TaskRow | None] = {}
+        for row in rows:
+            key = row[0].decode(self._encoding)
+            try:
+                result[key] = self._row_to_task(row, self._encoding, excluded[row[0]])
+            except (ValueError, TypeError, RecursionError) as exc:
+                logger.warning(
+                    "清理登记解码失败，任务 %s，错误类型 %s", key, type(exc).__name__,
+                )
+                result[key] = None
+        return result
 
     async def list_tasks(
         self,
@@ -694,24 +939,21 @@ class TaskDatabase:
         # 总数
         count_sql = f"SELECT COUNT(*) FROM tasks t {where}"  # noqa: S608
 
-        # 分页查询（LEFT JOIN 统计结果数）
+        # 先沿联合索引截取目标页，只在本页对 idx_results_task 做覆盖计数。
         offset = (page - 1) * page_size
         query = f"""\
             SELECT t.task_id, t.status, t.image_dir, t.output_dir,
                    t.error, t.created_at,
-                   COUNT(r.id) AS result_count
+                   (SELECT COUNT(*) FROM task_results r
+                    WHERE r.task_id = t.task_id) AS result_count
             FROM tasks t
-            LEFT JOIN task_results r ON t.task_id = r.task_id
             {where}
-            GROUP BY t.task_id
-            ORDER BY t.created_at DESC
+            ORDER BY t.created_at DESC, t.task_id DESC
             LIMIT ? OFFSET ?"""  # noqa: S608
         async with self._write_lock:
-            async with db.execute(count_sql, params) as cursor:
-                row = await cursor.fetchone()
-                total: int = row[0] if row else 0
-            async with db.execute(query, [*params, page_size, offset]) as cursor:
-                rows = await cursor.fetchall()
+            count, = await db.execute_fetchall(count_sql, params)
+            total: int = count[0]
+            rows = await db.execute_fetchall(query, [*params, page_size, offset])
 
         items = [
             TaskListItem(
@@ -767,34 +1009,27 @@ class TaskDatabase:
         有误；若损坏原文残留 ``api_key`` 子串则单独告警，提示可能仍留明文凭据）。
         """
         db = self._get_db()
-        cursor = await db.execute(
-            "SELECT task_id, llm FROM tasks "
-            "WHERE llm IS NOT NULL AND llm != ''",
-        )
-        rows = await cursor.fetchall()
-        scrubbed = 0
-        skipped = 0
-        for row in rows:
-            try:
-                data = json.loads(row[1])
-            except (TypeError, ValueError):
-                # 损坏 JSON 不阻断启动，但不再静默：若原文残留 api_key 子串，
-                # 该行明文凭据未被清洗，必须让运维可见。
-                skipped += 1
-                if isinstance(row[1], str) and "api_key" in row[1]:
-                    logger.warning(
-                        "scrub: tasks.llm JSON 损坏无法清洗，疑似残留明文 "
-                        "api_key task_id=%s", row[0],
-                    )
-                continue
-            if not isinstance(data, dict) or not data.get("api_key"):
-                continue  # 已干净 / 非对象，无需重写
-            data.pop("api_key", None)
-            await db.execute(
-                "UPDATE tasks SET llm=? WHERE task_id=?",
-                (json.dumps(data, ensure_ascii=False), row[0]),
-            )
-            scrubbed += 1
+        scrubbed = skipped = 0
+        after: int | None = None
+        while True:
+            # 写回前耗尽并关闭该批读取，避免在同一连接上修改仍在扫描的表。
+            sql = ("SELECT rowid, CAST(llm AS BLOB) FROM tasks "
+                   "WHERE llm IS NOT NULL AND llm != ''")
+            if after is not None:
+                sql += " AND rowid > ?"
+            rows = list(await db.execute_fetchall(
+                sql + " ORDER BY rowid LIMIT 500", () if after is None else (after,),
+            ))
+            if not rows:
+                break
+            updates, damaged = _clean_configs(rows, self._encoding)
+            skipped += damaged
+            if updates:
+                await db.executemany("UPDATE tasks SET llm=? WHERE rowid=?", updates)
+                scrubbed += len(updates)
+            if len(rows) < 500:
+                break
+            after = rows[-1][0]
         if scrubbed:
             logger.info("已清洗 %d 条历史任务的明文 api_key（#37）", scrubbed)
             await db.commit()
@@ -804,8 +1039,13 @@ class TaskDatabase:
             )
 
     @staticmethod
-    def _row_to_task(row: aiosqlite.Row) -> TaskRow:
-        """将 DB 行转换为 TaskRow（反序列化 Config JSON 快照）。"""
+    def _row_to_task(
+        record: aiosqlite.Row, encoding: str, exclusions: set[bytes],
+    ) -> TaskRow:
+        """历史加载、详情和清理共用登记校验。错型前缀不能在过滤后静默消失。"""
+        if len(exclusions) != record[16]:
+            raise ValueError("任务失效前缀与登记条数不符")
+        row = _decoded(record, encoding)
         llm_raw = row[4]
         ocr_raw = row[5]
         pii_raw = row[6]
@@ -831,6 +1071,7 @@ class TaskDatabase:
             created_at=row[9],
             updated_at=row[10],
             output_superseded=bool(row[12]),
+            excluded_outputs={prefix.decode(encoding) for prefix in exclusions},
             output_claimed=bool(row[13]),
             published_reports=(
                 _REPORTS.validate_json(row[14], strict=True)

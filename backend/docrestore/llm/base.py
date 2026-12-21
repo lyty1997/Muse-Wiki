@@ -33,9 +33,8 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator
+from types import ModuleType
 from typing import Any, Protocol
-
-import litellm
 
 from docrestore.llm.circuit_breaker import (
     LLMCircuitOpenError,
@@ -55,6 +54,14 @@ from docrestore.pipeline.profiler import current_profiler
 
 logger = logging.getLogger(__name__)
 _timing_logger = logging.getLogger("docrestore.llm.timing")
+
+
+def _checked_client(kwargs: dict[str, object], provider: str) -> ModuleType:
+    """复用检查线程加载客户端，避免无精修任务和事件循环承担首次导入。"""
+    enforce_egress(kwargs, provider)
+    import litellm
+
+    return litellm
 
 
 def _ensure_timing_file_handler() -> None:
@@ -257,7 +264,9 @@ class BaseLLMRefiner:
         （本地和云端调用共用策略）；拒发抛 CloudEgressBlockedError，
         与熔断同样被上层 fallback 接住，不占 semaphore、不计熔断。
         """
-        await asyncio.to_thread(enforce_egress, kwargs, self._config.provider)
+        litellm = await asyncio.to_thread(
+            _checked_client, kwargs, self._config.provider,
+        )
 
         prof = current_profiler()
         model = str(kwargs.get("model", ""))

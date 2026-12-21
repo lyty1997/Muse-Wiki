@@ -9,6 +9,7 @@ import asyncio
 import io
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -28,7 +29,10 @@ from docrestore.library.cleanup import sweep
 from docrestore.library.contracts import LibraryError, Principal, new_id
 from docrestore.library.objects import LEASE_SECONDS, Objects
 from docrestore.library.schema import connect
-from docrestore.library.staging import DAY, Paste, publish_stage, reserve
+from docrestore.library.staging import (
+    DAY, Paste, attempt_for, failure, publish_stage, reserve,
+)
+from docrestore.library.stage_views import operation_info
 from docrestore.library.store import Store
 from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
 
@@ -38,6 +42,35 @@ from .stage_support import assert_unadmitted, counts, pasted, prepare, wait_item
 from .task_support import fixture_task
 
 STAGES = "staged-documents/"
+
+
+def test_failure_holds_lock_until_first_collection(
+    store: Store, owner: Principal,
+) -> None:
+    """在写入失败状态和发起对象回收的交界处强制插入一次轮询。"""
+    operation = reserve(store, owner, Paste.model_validate(pasted("超限")), new_id())
+    store.objects.put(attempt_for(operation).holder, "body", b"test")
+    original = store.objects.collect
+    observations: list[object] = []
+
+    def poll() -> object:
+        if not store.lock.acquire(blocking=False):
+            return None
+        try:
+            state = operation_info(store, owner, operation)["state"]
+            return state, store.objects.usage()["actual"]
+        finally:
+            store.lock.release()
+
+    def probe() -> None:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            observations.append(executor.submit(poll).result(timeout=5))
+        original()
+
+    with patch.object(store.objects, "collect", probe):
+        failure(store, operation, "READING_LIMIT_EXCEEDED")
+    assert observations == [None]
+    assert poll() == ("failed", 0)
 
 
 @pytest.mark.parametrize("exported", [False, True])

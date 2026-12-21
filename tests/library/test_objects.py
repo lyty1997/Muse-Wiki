@@ -9,6 +9,7 @@ import asyncio
 import io
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -108,6 +109,68 @@ def test_actual_quota_size_and_checksum(settings: LibrarySettings) -> None:
         assert other.read_bytes() == DATA
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("quota", [True, False])
+def test_live_stream_counts_against_space_and_quota(
+    settings: LibrarySettings, *, quota: bool,
+) -> None:
+    """第一份预留刚好抵达配额或可用盘上限，未写完时第二份也不能抢占。"""
+    remaining = len(DATA) if quota else None
+    store = Store(settings.model_copy(update={"quota_bytes": remaining}))
+    store.open()
+    entered, resume = Event(), Event()
+
+    class Stalled(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            entered.set()
+            assert resume.wait(10)
+            return super().read(size)
+
+    objects = store.objects
+    try:
+        with (
+            patch("docrestore.library.objects.shutil.disk_usage",
+                  return_value=SimpleNamespace(free=len(DATA) + int(quota))),
+            patch.object(objects, "_occupied", wraps=objects._occupied) as occupied,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            first = pool.submit(objects.publish, A, "body", Stalled(DATA), len(DATA))
+            try:
+                assert entered.wait(10)
+                with pytest.raises(LibraryError, match="LIBRARY_QUOTA_EXCEEDED") as err:
+                    objects.put(B, "body", b"x")
+                assert err.value.status == 507
+                assert occupied.call_count == (2 if quota else 0)
+            finally:
+                resume.set()
+            ref = first.result(10)
+        assert objects.read(A, ref) == DATA
+        assert objects.usage()["leases"] == 0
+        assert objects.usage()["refs"] == 1
+    finally:
+        store.close()
+
+
+def test_expiry_during_shared_batch(store: Store, clock: Clock) -> None:
+    holder = Holder("operation", "live")
+    objects = store.objects
+    refs = [objects.put(holder, "body", DATA) for _ in range(2)]
+    verify = objects.verify
+
+    def delayed(ref: Ref) -> bytes:
+        data = verify(ref)
+        clock.now += LEASE_SECONDS
+        return data
+
+    with (
+        patch.object(objects, "verify", side_effect=delayed) as checked,
+        pytest.raises(LibraryError, match="LIBRARY_NOT_FOUND"),
+    ):
+        list(objects.read_many(holder, refs))
+    checked.assert_called_once_with(refs[0])
+    objects.collect()
+    assert not any(objects.usage().values())
 
 
 def test_never_overwrite_unregistered_bytes(store: Store) -> None:

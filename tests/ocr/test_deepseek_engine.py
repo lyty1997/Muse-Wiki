@@ -26,31 +26,37 @@
 
 from __future__ import annotations
 
+from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
-torch = pytest.importorskip(
-    "torch",
-    reason="torch 未安装（仅 OCR extra 需要）",
-)
-
-from docrestore.ocr.base import (  # noqa: E402
+from docrestore.ocr.base import (
     OCR_RAW_RESULT_FILENAME,
     OCR_RESULT_FILENAME,
 )
 
-from ..conftest import (  # noqa: E402
+from ..conftest import (
     TEST_IMAGE_DIR,
     TEST_STEMS,
-    _has_gpu,
     get_test_image_path,
 )
 
+if find_spec("torch") is None:
+    pytest.skip("torch 未安装（仅 OCR extra 需要）", allow_module_level=True)
 
-@pytest.mark.skipif(
-    not _has_gpu(), reason="无可用 GPU"
-)
+
+@pytest.fixture(scope="module")
+def gpu_torch() -> ModuleType:
+    """只在实际执行引擎测试的进程导入 Torch 并探测 GPU。"""
+    torch = import_module("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("无可用 GPU")
+    return torch
+
+
 @pytest.mark.skipif(
     TEST_IMAGE_DIR is None or not TEST_STEMS,
     reason="测试图片不存在",
@@ -60,7 +66,7 @@ class TestDeepSeekOCR2Engine:
 
     @pytest.mark.asyncio
     async def test_single_ocr(
-        self, tmp_path: Path
+        self, tmp_path: Path, gpu_torch: ModuleType
     ) -> None:
         """单张图片 OCR"""
         from docrestore.ocr.deepseek_ocr2 import (
@@ -84,7 +90,7 @@ class TestDeepSeekOCR2Engine:
         except Exception as exc:
             # 说明：在显存不足时，模型初始化可能直接 OOM；
             # 该场景属于测试环境资源限制，跳过以避免整套测试失败。
-            oom_err = getattr(torch, "OutOfMemoryError", None)
+            oom_err = getattr(gpu_torch, "OutOfMemoryError", None)
             if oom_err is not None and isinstance(exc, oom_err):
                 pytest.skip(
                     "GPU 显存不足，跳过 DeepSeek-OCR-2 真机测试"
@@ -115,7 +121,7 @@ class TestDeepSeekOCR2Engine:
 
     @pytest.mark.asyncio
     async def test_ocr_batch(
-        self, tmp_path: Path
+        self, tmp_path: Path, gpu_torch: ModuleType
     ) -> None:
         """批量 OCR + 进度回调"""
         from docrestore.ocr.deepseek_ocr2 import (
@@ -138,11 +144,7 @@ class TestDeepSeekOCR2Engine:
         except Exception as exc:
             # 说明：在显存不足时，模型初始化可能直接 OOM；
             # 该场景属于测试环境资源限制，跳过以避免整套测试失败。
-            oom_err = (
-                getattr(torch, "OutOfMemoryError", None)
-                if torch is not None
-                else None
-            )
+            oom_err = getattr(gpu_torch, "OutOfMemoryError", None)
             if oom_err is not None and isinstance(exc, oom_err):
                 pytest.skip(
                     "GPU 显存不足，跳过 DeepSeek-OCR-2 真机测试"
@@ -167,7 +169,7 @@ class TestDeepSeekOCR2Engine:
             await engine.shutdown()
 
     @pytest.mark.asyncio
-    async def test_engine_lifecycle(self) -> None:
+    async def test_engine_lifecycle(self, gpu_torch: ModuleType) -> None:
         """引擎生命周期：初始化 → 就绪 → 关闭
 
         说明：真实引擎在部分 GPU 环境可能因显存不足而无法初始化；
@@ -188,11 +190,7 @@ class TestDeepSeekOCR2Engine:
         except ImportError:
             pytest.skip("torch 未安装")
         except Exception as exc:
-            oom_err = (
-                getattr(torch, "OutOfMemoryError", None)
-                if torch is not None
-                else None
-            )
+            oom_err = getattr(gpu_torch, "OutOfMemoryError", None)
             if oom_err is not None and isinstance(exc, oom_err):
                 pytest.skip("GPU 显存不足，跳过 DeepSeek-OCR-2 真机测试")
             raise

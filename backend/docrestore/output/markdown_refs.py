@@ -184,9 +184,11 @@ _TABLE_CLOSE = r"</table[ \t\r\n\f]*>"
 TABLE_RE = re.compile(r"<table\b[^>]*>.*?" + _TABLE_CLOSE, re.DOTALL | re.IGNORECASE)
 _NEWLINE = re.compile(r"\r\n?|\n")
 _TABLE_BOUNDARY = re.compile(r"<table(?=[\s>/])|" + _TABLE_CLOSE, re.I)
+# 先匹配固定前缀 <!--，再向前看五个字符，拒绝其前紧挨非换行符的情况。
+# 这样正则引擎可以直接搜索固定前缀，无需对每个正文字符做行首判断。
 # 冒号后的第一格是分隔符。再往后的空格和普通大于号都可能属于真实页名。
 _PAGE_LINE = re.compile(
-    r"(?<![^\r\n])<!--[ \t]*page:[ \t]?"
+    r"<!--(?<![^\r\n]<!--)[ \t]*page:[ \t]?"
     r"((?:(?!-->)[^\r\n])+?)[ \t]*-->[ \t]*(?=[\r\n]|\Z)",
 )
 
@@ -284,6 +286,28 @@ def page_marker_candidates(text: str) -> Iterator[re.Match[str]]:
 def page_marker_names(text: str) -> set[str]:
     """独立页标行的名称候选，其中也可能含有代码示例。"""
     return {m[1] for m in page_marker_candidates(text)}
+
+
+def unique_marker_ranges(
+    text: str, page_names: Collection[str], start: int,
+) -> list[tuple[int, int]]:
+    """只登记从 start 起出现且全篇唯一的已知页标，不能把同名示例排除在保护之外。"""
+    if not page_names:
+        return []
+    if start > 0:
+        # 不能切片后匹配。start 可能在行中，前一字符仍参与行首判定。
+        added = [m for m in _PAGE_LINE.finditer(text, start) if m[1] in page_names]
+        if not added:
+            return []
+        first = added[0]
+        if len(added) == 1 and text.find(first[1], 0, first.start()) < 0:
+            return [first.span()]
+        if len(added) > 1 and all(m[1] == first[1] for m in added):
+            return []
+    return [
+        m.span() for m in iter_page_markers(text, page_names, unique_only=True)
+        if m.start() >= start
+    ]
 
 
 def registered_page_names(

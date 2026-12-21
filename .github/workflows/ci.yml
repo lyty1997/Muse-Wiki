@@ -13,16 +13,52 @@ on:
 permissions:
   contents: read
 
+env:
+  DOCRESTORE_PYTEST_WORKERS: "4"
+
 jobs:
+  routes:
+    name: Select gates
+    runs-on: ubuntu-24.04
+    outputs:
+      backend: ${{ steps.select.outputs.backend }}
+      frontend: ${{ steps.select.outputs.frontend }}
+      mobile: ${{ steps.select.outputs.mobile }}
+      diagrams: ${{ steps.select.outputs.diagrams }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/ci_routes.py >> "$GITHUB_OUTPUT"
+
   quality:
     name: Quality gates
+    needs: routes
+    if: ${{ !cancelled() }}
     # 固定 system Python 3.12，和 production rootfs 基线一致。
     runs-on: ubuntu-24.04
     env:
+      BACKEND: ${{ needs.routes.outputs.backend }}
+      FRONTEND: ${{ needs.routes.outputs.frontend }}
+      MOBILE: ${{ needs.routes.outputs.mobile }}
       TYPOS_VERSION: "1.44.0"
       TYPOS_SHA256: "1b788b7d764e2f20fe089487428a3944ed218d1fb6fcd8eac4230b5893a38779"
 
     steps:
+      - name: Validate gate selection
+        env:
+          ROUTE_STATUS: ${{ needs.routes.result }}
+          DIAGRAMS: ${{ needs.routes.outputs.diagrams }}
+        run: |
+          test "$ROUTE_STATUS" = success
+          for gate in "$BACKEND" "$FRONTEND" "$MOBILE" "$DIAGRAMS"; do
+            [[ $gate == true || $gate == false ]] || exit 1
+          done
+
       - name: Checkout
         uses: actions/checkout@v5
         with:
@@ -30,13 +66,21 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: needs.routes.outputs.backend == 'true'
         uses: actions/setup-python@v5
         with:
           # production control/staging 的 ABI 已冻结为 3.12；fixture 会从当前
           # 解释器重打 native wheel，主质量 lane 必须与该事实源一致。
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Record SQLite runtime
+        if: needs.routes.outputs.backend == 'true'
+        run: python3 -c 'import sqlite3, sys; print("Python", sys.version.split()[0], "SQLite", sqlite3.sqlite_version)'
 
       - name: Align fixed rootfs Python base
+        if: needs.routes.outputs.backend == 'true'
         run: |
           if dpkg-query -W -f='${db:Status-Status}' python-is-python3 2>/dev/null \
             | grep -q 'installed'; then
@@ -48,6 +92,7 @@ jobs:
           test -x /usr/bin/python3.12
 
       - name: Set up Node
+        if: needs.routes.outputs.backend == 'true' || needs.routes.outputs.frontend == 'true' || needs.routes.outputs.mobile == 'true'
         uses: actions/setup-node@v5
         with:
           node-version: "22"
@@ -66,19 +111,25 @@ jobs:
           sudo install -m 0755 "$workdir/typos" /usr/local/bin/typos
 
       - name: Install backend dependencies
+        if: needs.routes.outputs.backend == 'true'
         run: pip install -e ".[dev]"
 
       - name: Install frontend dependencies
+        # tests/privacy/test_patterns.py 使用前端依赖验证跨解析器的隐私边界。
+        if: needs.routes.outputs.backend == 'true' || needs.routes.outputs.frontend == 'true'
         run: npm ci --prefix frontend
 
       - name: Install Android app dependencies
+        if: needs.routes.outputs.mobile == 'true'
         run: npm ci --prefix mobile
 
       - name: Run quality gate
-        run: bash scripts/check_quality.sh
+        run: bash scripts/check_quality.sh --ci "$BACKEND" "$FRONTEND" "$MOBILE"
 
   python311:
     name: Python 3.11 compatibility
+    needs: routes
+    if: needs.routes.outputs.backend == 'true'
     # 测试解释器为 3.11，系统 Python 仍需满足固定 rootfs 契约。
     runs-on: ubuntu-24.04
 
@@ -90,6 +141,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Record SQLite runtime
+        run: python -c 'import sqlite3, sys; print("Python", sys.version.split()[0], "SQLite", sqlite3.sqlite_version)'
 
       - name: Align fixed rootfs Python base
         run: |
@@ -106,14 +162,25 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Run backend compatibility tests
-        # 五项完整 staging 用例会按 cache_tag 明确 skip：它们刻意向固定
+        # 完整 staging 用例会按 cache_tag 明确 skip：它们刻意向固定
         # /usr/bin/python3.12 安装当前解释器的 native wheel，由 3.12 Quality lane 验证。
         # 其余 backend/runtime/staging/dependencies 测试必须在 3.11 全量执行。
-        run: python -m pytest --tb=short
+        run: python -m pytest --tb=short --durations=10 -n "$DOCRESTORE_PYTEST_WORKERS" --dist loadfile --max-worker-restart=0
 
-  mobile-android:
-    name: Android debug and native test compile
+  android-build:
+    name: Android API ${{ matrix.api }}
+    needs: routes
+    if: needs.routes.outputs.mobile == 'true'
     runs-on: ubuntu-latest
+    # 两次 Expo prebuild --clean 都会重建 mobile/android，必须分开检出。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: 36
+            prebuild: prebuild:android
+          - api: 37
+            prebuild: prebuild:android:api37
 
     steps:
       - name: Checkout
@@ -150,22 +217,32 @@ jobs:
       - name: Install Android app dependencies
         run: npm ci --prefix mobile
 
-      - name: Build API 36 debug app and native tests
+      - name: Build debug app and native tests
+        env:
+          PREBUILD: ${{ matrix.prebuild }}
         run: |
-          npm --prefix mobile run prebuild:android
+          npm --prefix mobile run "$PREBUILD"
           npm --prefix mobile run test:kotlin:prepared
           npm --prefix mobile run build:debug:prepared
 
-      - name: Compile Android 17 compatibility probe
-        run: |
-          npm --prefix mobile run prebuild:android:api37
-          npm --prefix mobile run test:kotlin:prepared
-          npm --prefix mobile run build:debug:prepared
+  mobile-android:
+    name: Android debug and native test compile
+    needs: [routes, android-build]
+    if: ${{ !cancelled() && needs.routes.outputs.mobile == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both profiles
+        env:
+          RESULT: ${{ needs.android-build.result }}
+        run: test "$RESULT" = success
 
   diagrams:
     name: Diagram compile check
+    needs: routes
+    if: needs.routes.outputs.diagrams == 'true'
     runs-on: ubuntu-latest
     env:
+      DOCRESTORE_DIAGRAM_WORKERS: "2"
       PUML_VERSION: "1.2026.1"
       PUML_SHA256: "89c116168a2a0f7cf5292e11617ba22abd743f891914f1fec5bc9c7d257b3092"
 

@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from contextlib import closing
 
 from .cleanup import settle_objects
 from .contracts import LibraryError, Principal, canonical, digest
 from .journal import Change, apply_limit
-from .objects import Holder, drop_refs
 from .schema import connect
 from .sources import missing, visible
 from .staging import timestamp
@@ -55,10 +55,10 @@ def pending(
     principal.require(library, write=True)
     with store.lock, connect(store.path) as db:
         store.journal.guard(db)
-        rows = db.execute(
+        with closing(db.execute(
             _STATUS + " AND state<>'deleted' ORDER BY effective DESC,operation",
-        )
-        return {"items": [_view(row) for row in rows]}
+        )) as rows:
+            return {"items": [_view(row) for row in rows]}
 
 
 def stop(
@@ -90,22 +90,26 @@ def stop(
 
 
 def detach(db: sqlite3.Connection, source: str) -> None:
-    """先登记可能失去所有者的字节。关联记录由外键清理，随后才撤销对象引用。"""
+    """先登记可能失去所有者的字节，同一事务中按来源撤销材料、引用和版本。"""
     if not db.execute(
         "SELECT 1 FROM restrictions WHERE source=? AND state='stopped'", (source,),
     ).fetchone():
         return
-    revisions = [r[0] for r in db.execute(
-        "SELECT id FROM revisions WHERE source=?", (source,),
-    )]
     db.execute(
         """INSERT INTO pending_objects
-        SELECT DISTINCT ?,digest FROM refs f JOIN revisions r ON r.id=f.holder
-        WHERE f.scope='revision' AND r.source=?""", (source, source),
+        SELECT DISTINCT ?,f.digest FROM revisions r CROSS JOIN refs f ON r.id=f.holder
+        WHERE r.source=? AND f.scope='revision'""", (source, source),
+    )
+    # 材料指向引用，先移除外键子项。修订仍在时可一次撤回所有版本的独立引用。
+    db.execute(
+        """DELETE FROM artifacts WHERE revision IN
+        (SELECT id FROM revisions WHERE source=?)""", (source,),
+    )
+    db.execute(
+        """DELETE FROM refs WHERE scope='revision' AND holder IN
+        (SELECT id FROM revisions WHERE source=?)""", (source,),
     )
     db.execute("DELETE FROM sources WHERE id=?", (source,))
-    for revision in revisions:
-        drop_refs(db, Holder("revision", revision))
     db.execute(
         "UPDATE restrictions SET state='cleaning',error=NULL WHERE source=?",
         (source,),
@@ -126,11 +130,11 @@ def clean(store: Store, operation: str | None = None) -> None:
     """重启、定期复扫和显式重试共用。某来源的清理失败不改变其他来源的完成状态。"""
     with store.lock:
         with connect(store.path) as db:
-            targets = [r[0] for r in db.execute(
-                """SELECT source FROM restrictions
-                WHERE state<>'deleted' AND (? IS NULL OR operation=?)""",
-                (operation, operation),
-            )]
+            selection = "SELECT source FROM restrictions WHERE state<>'deleted'"
+            rows = db.execute(selection) if operation is None else db.execute(
+                selection + " AND operation=?", (operation,),
+            )
+            targets = [r[0] for r in rows]
             if not targets:
                 return
             store.journal.guard(db)
@@ -159,6 +163,13 @@ def retry(
 ) -> dict[str, object]:
     if not lookup(store, principal, operation):
         raise missing()
+    return _finish(store, principal, operation)
+
+
+def _finish(
+    store: Store, principal: Principal, operation: str,
+) -> dict[str, object]:
+    """新请求已由 stop 取得操作，外部重试则由 lookup 独立核验。"""
     clean(store, operation)
     state = lookup(store, principal, operation)
     if not state:
@@ -170,4 +181,4 @@ def delete(
     store: Store, principal: Principal, source: str, expected: str, key: str,
 ) -> dict[str, object]:
     accepted = stop(store, principal, source, expected, key)
-    return retry(store, principal, str(accepted["operation_id"]))
+    return _finish(store, principal, str(accepted["operation_id"]))

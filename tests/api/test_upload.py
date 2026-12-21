@@ -43,6 +43,7 @@ from docrestore.api.upload import (
     reserve_upload_reference,
     upload_router,
 )
+from docrestore.persistence.database import TaskDatabase
 from docrestore.pipeline.config import PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.task_manager import TaskManager
@@ -1152,6 +1153,57 @@ class TestCleanupExpiredSessions:
         assert session.session_id in upload_runtime.sessions
         assert session.upload_dir.exists()  # noqa: ASYNC240
         await manager.shutdown()
+
+    async def test_database_refs_survive_claim_race_and_shutdown(
+        self, upload_runtime: UploadRuntime, tmp_path: Path,
+    ) -> None:
+        """数据库中的别名和在会话锁前登记的新引用都保留原件，另外两份应回收。"""
+        expired = datetime.now() - timedelta(seconds=_SESSION_TTL_SECONDS + 10)
+        sessions = [
+            await _seed_session(
+                upload_runtime, key, created_at=expired, last_activity=expired,
+                content=key.encode(),
+            )
+            for key in ("history", "claimed", "unused1", "unused2")
+        ]
+        history, claimed = sessions[:2]
+        db = TaskDatabase(str(tmp_path / "tasks.db"))
+        await db.initialize()
+        assert isinstance(upload_runtime.storage, LocalFileSystemStorage)
+        manager = TaskManager(
+            Pipeline(PipelineConfig()), db=db, storage=upload_runtime.storage,
+        )
+        snapshot = asyncio.Event()
+
+        async def references() -> set[str]:
+            dirs = await manager.collect_referenced_image_dirs()
+            snapshot.set()
+            return dirs
+
+        try:
+            await db.insert_task(
+                "old", "failed", f"{history.upload_dir}/.", str(tmp_path / "old"),
+            )
+            async with asyncio.TaskGroup() as group:
+                async with reserve_upload_reference(
+                    upload_runtime, str(claimed.upload_dir),
+                ):
+                    group.create_task(
+                        cleanup_expired_sessions(upload_runtime, references),
+                    )
+                    await asyncio.wait_for(snapshot.wait(), 5)
+                    task = manager.create_task(str(claimed.upload_dir))
+            assert task.registration is not None
+            await task.registration
+            assert set(upload_runtime.sessions) == {"history", "claimed"}
+            assert all(not s.upload_dir.exists() for s in sessions[2:])
+            await cleanup_all_sessions(upload_runtime, await db.referenced_image_dirs())
+            for session in sessions[:2]:
+                original = (session.upload_dir / "a.jpg").read_bytes()
+                assert original == session.session_id.encode()
+        finally:
+            await manager.shutdown()
+            await db.close()
 
     @pytest.mark.asyncio
     async def test_provider_exception_defers_cleanup(

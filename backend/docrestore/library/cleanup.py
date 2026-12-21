@@ -75,10 +75,13 @@ def settle_objects(
     return shared, "CLEANUP_FAILED" if failed else reason
 
 
-def _settle_stages(store: Store, db: sqlite3.Connection) -> None:
-    rows = db.execute(
-        "SELECT id,outcome FROM stages WHERE state='discarding'"
-    ).fetchall()
+def _settle_stages(
+    store: Store, db: sqlite3.Connection, target: str | None,
+) -> None:
+    selection = "SELECT id,outcome FROM stages WHERE state='discarding'"
+    rows = (db.execute(selection) if target is None else db.execute(
+        selection + " AND id=?", (target,),
+    )).fetchall()
     for stage, outcome in rows:
         _, error = settle_objects(store, db, stage, stage=True)
         completed = "admitted" if outcome == "admitted" else "deleted"
@@ -88,28 +91,30 @@ def _settle_stages(store: Store, db: sqlite3.Connection) -> None:
         )
 
 
-def sweep(store: Store) -> None:
+def sweep(store: Store, *, stage: str | None = None) -> None:
     """扫描时刻只推进未完成的清理。读路径直接检查期限。"""
     with store.lock:
-        with connect(store.path, write=True) as db:
-            now = store.clock()
-            for (operation,) in db.execute(
-                "SELECT id FROM operations WHERE state='preparing' AND deadline<=?",
-                (now,),
-            ).fetchall():
-                fail_operation(db, operation, "LEASE_EXPIRED")
-            expired = db.execute(
-                "SELECT id FROM stages WHERE outcome IS NULL AND expires<=?", (now,),
-            ).fetchall()
-            for row in expired:
-                retire(db, row[0], "expired", now)
-            db.execute("DELETE FROM cursors WHERE expires<=?", (now,))
+        if stage is None:
+            with connect(store.path, write=True) as db:
+                now = store.clock()
+                for (operation,) in db.execute(
+                    "SELECT id FROM operations WHERE state='preparing' AND deadline<=?",
+                    (now,),
+                ).fetchall():
+                    fail_operation(db, operation, "LEASE_EXPIRED")
+                expired = db.execute(
+                    "SELECT id FROM stages WHERE outcome IS NULL AND expires<=?",
+                    (now,),
+                ).fetchall()
+                for row in expired:
+                    retire(db, row[0], "expired", now)
+                db.execute("DELETE FROM cursors WHERE expires<=?", (now,))
         try:
-            store.objects.collect()
+            store.objects.collect(stage=stage)
         except (OSError, LibraryError, sqlite3.Error) as exc:
             logger.warning("资料库对象回收未完成，错误类型 %s", type(exc).__name__)
         with connect(store.path, write=True) as db:
-            _settle_stages(store, db)
+            _settle_stages(store, db, stage)
 
 
 def retry(store: Store, principal: Principal, operation: str) -> dict[str, object]:

@@ -308,9 +308,9 @@ OCR_REUSABLE_TASK_FIELDS = frozenset(
 class DedupConfig(BaseModel):
     """去重合并配置"""
 
-    similarity_threshold: float = 0.8  # 行级模糊匹配阈值
+    similarity_threshold: float = 0.8  # 兼容历史配置，精确行重叠不需要相似度阈值
     overlap_context_lines: int = 3  # 保留给 LLM 的重叠上下文行数
-    search_ratio: float = 0.7  # 取 A 尾部和 B 头部的比例（文档照片重叠通常较大）
+    search_ratio: float = 0.7  # 兼容历史配置，前缀表覆盖完整页
 
     # 跨页频率过滤（文本级侧栏去除）
     repeated_line_threshold: float = 0.5  # 行出现页比例 ≥ 此值视为噪声

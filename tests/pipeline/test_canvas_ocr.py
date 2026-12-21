@@ -991,11 +991,14 @@ async def test_cancel_worker_reaps_subprocess(
         "    time.sleep(0.2)\n"
         "    sys.exit(0)\n"
         "signal.signal(signal.SIGINT, stop)\n"
-        "Path(os.environ['CANVAS_TEST_PID']).write_text(str(os.getpid()))\n"
+        # 处理器已安装且 PID 完整写出后，父进程才可见就绪标记。
+        "marker = Path(sys.argv[1])\n"
+        "pending = marker.with_suffix('.tmp')\n"
+        "pending.write_text(str(os.getpid()), encoding='ascii')\n"
+        "pending.replace(marker)\n"
         "time.sleep(120)\n",
+        str(marker),
     ]
-    old = os.environ.get("CANVAS_TEST_PID")
-    os.environ["CANVAS_TEST_PID"] = str(marker)
     progress = (
         canvas_ocr._ProgressWatch(tmp_path / "progress.json", 1, None)
         if watch_progress else None
@@ -1007,7 +1010,7 @@ async def test_cancel_worker_reaps_subprocess(
         async with asyncio.timeout(10):
             while not marker.exists():  # noqa: ASYNC110 — 等待子进程写入文件。
                 await asyncio.sleep(0.05)
-        process_id = int(marker.read_text())
+        process_id = int(marker.read_text(encoding="ascii"))
         task.cancel()
         await asyncio.sleep(0.05)
         task.cancel()
@@ -1016,10 +1019,6 @@ async def test_cancel_worker_reaps_subprocess(
         with pytest.raises(ProcessLookupError):
             os.kill(process_id, 0)
     finally:
-        if old is None:
-            os.environ.pop("CANVAS_TEST_PID", None)
-        else:
-            os.environ["CANVAS_TEST_PID"] = old
         if not task.done():
             task.cancel()
             with pytest.raises(asyncio.CancelledError):

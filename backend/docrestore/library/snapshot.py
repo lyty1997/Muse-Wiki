@@ -9,9 +9,11 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, closing
+from itertools import groupby
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from pydantic import Field
 
@@ -128,49 +130,51 @@ def copy_formal(
     target.execute("UPDATE library SET visibility=?", (visibility,))
     target.execute("PRAGMA defer_foreign_keys=ON")
     for table, predicate in _COPY.items():
-        rows = source.execute(
+        with closing(source.execute(
             f"SELECT * FROM {table} WHERE {predicate} ORDER BY rowid"  # noqa: S608
-        )
-        columns = ",".join("?" for _ in rows.description)
-        target.executemany(
-            f"INSERT INTO {table} VALUES({columns})", rows,  # noqa: S608
-        )
+        )) as rows:
+            columns = ",".join("?" for _ in rows.description)
+            target.executemany(
+                f"INSERT INTO {table} VALUES({columns})", rows,  # noqa: S608
+            )
     # 已停读的内容没有进入副本。不能把原库的清理任务带回。
     target.execute("UPDATE restrictions SET state='deleted',error=NULL")
     check_integrity(target)
 
 
 def inventory(db: sqlite3.Connection) -> list[File]:
-    return [
-        File(sha256=row[0], size=row[1]) for row in db.execute(
-            "SELECT digest,size FROM objects ORDER BY digest"
-        )
-    ]
+    with closing(db.execute("SELECT digest,size FROM objects ORDER BY digest")) as rows:
+        return [File(sha256=row[0], size=row[1]) for row in rows]
+
+
+_Groups: TypeAlias = Iterator[tuple[str, Iterator[sqlite3.Row]]]
+
+
+def _take(groups: _Groups, expected: str) -> Iterator[sqlite3.Row]:
+    """严格逐组消费。缺行或组错位时不能把下一单元的记录当成当前记录。"""
+    group = next(groups, None)
+    if group is None or group[0] != expected:
+        raise invalid()
+    return group[1]
 
 
 def _block_tree(
-    db: sqlite3.Connection, revision: str, uid: str, lines: Lines, position: int,
+    rows: Iterator[sqlite3.Row], evidence: _Groups, lines: Lines, position: int,
 ) -> list[Block]:
-    rows = db.execute(
-        """SELECT * FROM blocks
-        WHERE revision=? AND unit=? ORDER BY position""", (revision, uid),
-    ).fetchall()
     blocks: list[Block] = []
+    ids: list[str] = []
     for i, row in enumerate(rows):
         anchors = []
-        for j, anchor in enumerate(db.execute(
-            "SELECT ordinal,payload FROM anchors WHERE block=? ORDER BY ordinal",
-            (row["id"],),
-        )):
-            if j != anchor[0]:
+        for j, anchor in enumerate(_take(evidence, row["id"])):
+            if j != anchor["ordinal"]:
                 raise invalid()
-            anchors.append(Anchor.model_validate_json(anchor[1]))
+            anchors.append(Anchor.model_validate_json(anchor["payload"]))
         block = Block.model_validate({**json.loads(row["payload"]), "anchors": anchors})
         if (
             row["position"] != position + i or block.ordinal != i or not anchors
             or (block.parent is not None and not 0 <= block.parent < i)
             or row["parent"] != (
-                rows[block.parent]["id"] if block.parent is not None else None
+                ids[block.parent] if block.parent is not None else None
             )
         ):
             raise invalid()
@@ -179,26 +183,21 @@ def _block_tree(
                 raise invalid()
             lines.read(span)
         blocks.append(block)
+        ids.append(row["id"])
     if not blocks:
         raise invalid()
     return blocks
 
 
 def _unit(
-    db: sqlite3.Connection, root: Path, row: sqlite3.Row, position: int,
+    root: Path, row: sqlite3.Row, position: int, materials: _Groups,
+    blocks: _Groups, evidence: _Groups,
 ) -> Unit:
     unit = Unit.model_validate_json(row["payload"])
-    revision, uid = row["revision"], row["id"]
+    uid = row["id"]
     expected = {(r.id, r.role, r.sha256, r.size)
                 for r in (unit.body, *(a.ref for a in unit.assets))}
-    actual = {tuple(r) for r in db.execute(
-        """SELECT a.ref,a.role,a.digest,o.size FROM artifacts a
-        JOIN refs f ON a.ref=f.id AND a.role=f.role AND a.digest=f.digest
-        JOIN objects o ON o.digest=f.digest
-        WHERE a.revision=? AND a.unit=? AND f.holder=a.revision
-        AND f.scope='revision' AND f.expires IS NULL AND o.state='ready'""",
-        (revision, uid),
-    )}
+    actual = {r[1:] for r in _take(materials, uid)}
     if actual != expected or len(actual) != len(unit.assets) + 1:
         raise invalid()
     body = read_file(root / unit.body.sha256, MAX_OBJECT)
@@ -210,34 +209,75 @@ def _unit(
     reading = Reading(
         version=row["reading_version"], body_sha256=unit.body.sha256,
         line_starts=lines.starts,
-        blocks=_block_tree(db, revision, uid, lines, position),
+        blocks=_block_tree(_take(blocks, uid), evidence, lines, position),
     )
     return unit.model_copy(update={"reading": reading})
 
 
-def _check_revision(db: sqlite3.Connection, root: Path, row: sqlite3.Row) -> int:
-    units = []
+def _check_revision(
+    root: Path, row: sqlite3.Row, records: Iterator[sqlite3.Row],
+    materials: _Groups, blocks: _Groups, evidence: _Groups,
+) -> int:
     count = 0
-    position = 0
-    for i, data in enumerate(db.execute(
-        "SELECT * FROM units WHERE revision=? ORDER BY ordinal", (row["id"],),
-    )):
-        if i != data["ordinal"]:
-            raise invalid()
-        unit = _unit(db, root, data, position)
-        if not unit.reading:
-            raise invalid()
-        position += len(unit.reading.blocks)
-        units.append(unit)
-        count += len(unit.assets) + 1
+
+    def checked_units() -> Iterator[Unit]:
+        nonlocal count
+        position = 0
+        for i, data in enumerate(records):
+            if i != data["ordinal"]:
+                raise invalid()
+            unit = _unit(root, data, position, materials, blocks, evidence)
+            if not unit.reading:
+                raise invalid()
+            position += len(unit.reading.blocks)
+            count += len(unit.assets) + 1
+            yield unit
+
     metadata = Metadata.model_validate_json(row["metadata"])
-    facets = revision_facets(metadata, units)
+    facets = revision_facets(metadata, checked_units())
     if (
-        not units or metadata.decision.isolated or json.loads(row["facets"]) != facets
+        not count or metadata.decision.isolated or json.loads(row["facets"]) != facets
         or digest(canonical(facets)) != row["fingerprint"]
     ):
         raise invalid()
     return count
+
+
+def _check_revisions(db: sqlite3.Connection, root: Path) -> int:
+    """一次顺序读完各层。主键在全库唯一，复合外键已由 check_integrity 核对。"""
+    # groupby 及异常栈都可能延长底层游标寿命。提前退出时释放所有未读完的语句。
+    with ExitStack() as cursors:
+        def rows(sql: str) -> sqlite3.Cursor:
+            return cursors.enter_context(closing(db.execute(sql)))
+
+        units = groupby(rows(
+            "SELECT * FROM units ORDER BY revision,ordinal",
+        ), lambda r: r["revision"])
+        materials = groupby(rows(
+            """SELECT a.unit,a.ref,a.role,a.digest,o.size FROM artifacts a
+            JOIN units u ON u.revision=a.revision AND u.id=a.unit
+            JOIN refs f ON a.ref=f.id AND a.role=f.role AND a.digest=f.digest
+            JOIN objects o ON o.digest=f.digest
+            WHERE f.holder=a.revision AND f.scope='revision' AND f.expires IS NULL
+            AND o.state='ready' ORDER BY u.revision,u.ordinal""",
+        ), lambda r: r["unit"])
+        blocks = groupby(rows(
+            "SELECT * FROM blocks ORDER BY revision,position",
+        ), lambda r: r["unit"])
+        # 分开读取，含许多锚点的大表格也只读一次块正文。
+        evidence = groupby(rows(
+            """SELECT a.block,a.ordinal,a.payload FROM blocks b
+            JOIN anchors a ON a.block=b.id ORDER BY b.revision,b.position,a.ordinal""",
+        ), lambda r: r["block"])
+        count = 0
+        for row in rows("SELECT * FROM revisions ORDER BY id"):
+            count += _check_revision(
+                root, row, _take(units, row["id"]), materials, blocks, evidence,
+            )
+        if any(next(groups, None) is not None
+               for groups in (units, materials, blocks, evidence)):
+            raise invalid()
+        return count
 
 
 def _check_objects(db: sqlite3.Connection, root: Path) -> None:
@@ -288,8 +328,7 @@ def verify_formal(
     ).fetchone():
         raise invalid()
     _check_objects(db, root)
-    expected = sum(_check_revision(db, root, row)
-                   for row in db.execute("SELECT * FROM revisions"))
+    expected = _check_revisions(db, root)
     if expected != counts["artifacts"] or expected != counts["refs"]:
         raise invalid()
     for row in db.execute("SELECT * FROM receipts"):

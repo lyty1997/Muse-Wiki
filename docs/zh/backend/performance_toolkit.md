@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: Apache-2.0
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modified this file after 2026-07-03.
+-->
+
 # DocRestore 性能观测与吞吐优化工具链
 
 状态：Draft（2026-04-16）  
@@ -257,16 +266,19 @@ class Profiler(Protocol):
     def export_summary_table(self) -> str: ...
 
 class NullProfiler(Profiler):
-    """禁用时零开销实现。"""
+    """禁用时复用无状态上下文。"""
     def stage(self, name: str, **attrs: Any) -> AbstractContextManager:
-        return _NULL_CTX  # 全局单例，纳秒级
+        return _NULL_CTX
 
 class MemoryProfiler(Profiler):
     """启用时的实现 —— 事件收集到内存 list。"""
     ...
 ```
 
-Pipeline 构造时按 `config.profiling_enable` 实例化对应 Profiler；禁用路径的 `stage()` 返回预先构造的 no-op context manager（`@contextmanager` 装饰的空函数），单次调用 ~50ns。
+Pipeline 构造时按 `config.profiling_enable` 实例化对应 Profiler。禁用路径的 `stage()`
+共用一个无状态、可重入的上下文管理器。进入返回 `None`，退出时原样传播异常，不保留名称、
+参数或异常信息。1 万次调用及进出上下文的线程 CPU 时间预算为 50 毫秒。
+启用后的阶段时长仍按单调时钟测量，包含等待。
 
 ### 5.2 StageEvent 数据结构
 

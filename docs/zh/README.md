@@ -55,6 +55,9 @@ DocRestore 当前将连续拍摄的文档照片还原为格式化的 Markdown �
 
 ## 当前事实源
 
+[性能复核](performance-review.md)记录 CI 路由、合成负载、工作量和前后对照，
+另附[逐次样本](performance-samples.md)。
+
 为避免历史方案影响代码开发，按下面优先级读取文档：
 
 1. 目标产品与路线：`personal-library-product.md`；移动连接专项：`mobile-connectivity.md`；托管本地 LLM

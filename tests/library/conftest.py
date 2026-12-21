@@ -34,12 +34,16 @@ def clock() -> Clock:
     return Clock()
 
 
-@pytest.fixture
-def settings(tmp_path: Path) -> LibrarySettings:
+def settings_at(tmp_path: Path) -> LibrarySettings:
     return LibrarySettings(
         db_root=tmp_path / "db", config_root=tmp_path / "config",
         library_root=tmp_path / "library",
     )
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> LibrarySettings:
+    return settings_at(tmp_path)
 
 
 @pytest.fixture
@@ -57,8 +61,7 @@ def owner(store: Store) -> Principal:
     return Principal(store.id, "owner")
 
 
-@pytest.fixture
-def library_app(store: Store, owner: Principal) -> FastAPI:
+def make_app(store: Store, owner: Principal) -> FastAPI:
     app = FastAPI()
     app.state.library = store
     app.include_router(router, prefix="/api/v1")
@@ -67,9 +70,16 @@ def library_app(store: Store, owner: Principal) -> FastAPI:
     return app
 
 
+def make_desk(app: FastAPI) -> AsyncClient:
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test/api/v1/")
+
+
+@pytest.fixture
+def library_app(store: Store, owner: Principal) -> FastAPI:
+    return make_app(store, owner)
+
+
 @pytest.fixture
 async def desk(library_app: FastAPI) -> AsyncIterator[AsyncClient]:
-    async with AsyncClient(
-        transport=ASGITransport(app=library_app), base_url="http://test/api/v1/",
-    ) as client:
+    async with make_desk(library_app) as client:
         yield client

@@ -341,6 +341,185 @@ async def test_list_tasks_with_result_count(db: TaskDatabase) -> None:
     assert result.tasks[0].result_count == 2
 
 
+@pytest.mark.parametrize("status", [None, "completed"])
+async def test_page_ignores_unrelated_results(
+    db: TaskDatabase, status: str | None,
+) -> None:
+    """同秒跨页顺序稳定。只扩大页外分册，当前页的 SQL 工作量不应跟着增长。"""
+    for key in ("a", "d", "e", "b", "c"):
+        await db.insert_task(
+            key, "completed", "/img", "/out", created_at="2026-01-01T00:00:00",
+        )
+    await db.insert_results("d", [("/a", "", "a"), ("", "", "b", "失败")])
+    conn = db._get_db()
+
+    async def count_work() -> int:
+        ticks = 0
+
+        def progress() -> int:
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        await conn.set_progress_handler(progress, 50)
+        try:
+            page = await db.list_tasks(status, 1, 2)
+        finally:
+            await conn.set_progress_handler(lambda: 0, 0)
+        assert page.total == 5
+        assert [(t.task_id, t.result_count) for t in page.tasks] == [("e", 0), ("d", 2)]
+        return ticks
+
+    before = await count_work()
+    await db.insert_results("a", [("/other", "", "")] * 2000)
+    assert await count_work() <= before + 2
+    second = await db.list_tasks(status, 2, 2)
+    assert [t.task_id for t in second.tasks] == ["c", "b"]
+    last = await db.list_tasks(status, 3, 2)
+    assert [(t.task_id, t.result_count) for t in last.tasks] == [("a", 2000)]
+    assert not (await db.list_tasks(status, 4, 2)).tasks
+
+
+async def test_single_column_reads_and_history_batches(
+    db: TaskDatabase, tmp_path: Path,
+) -> None:
+    """目录、终态、历史加载不因同秒任务或多个分册产生逐条回查。"""
+    conn = db._get_db()
+    keys = [f"t{i:04}" for i in range(501)]
+    await conn.executemany(
+        "INSERT INTO tasks(task_id,status,image_dir,output_dir,created_at,updated_at)"
+        " VALUES (?,?,?,?,?,?)",
+        [(key, "failed", f"/in/{key}", "/out", "2026-01-01", "2026-01-01")
+         for key in keys],
+    )
+    await conn.execute("UPDATE tasks SET status='unknown' WHERE task_id='t0000'")
+    await conn.execute(
+        "INSERT INTO task_output_exclusions VALUES ('t0500','outputs/old')",
+    )
+    await conn.commit()
+    await db.insert_results("t0500", [
+        (str(tmp_path / "z/document.md"), "Z", "z"),
+        (str(tmp_path / "a/document.md"), "A", "a"),
+    ])
+    reads: list[str] = []
+    await conn.set_trace_callback(reads.append)
+    try:
+        assert await db.referenced_image_dirs() == {f"/in/{k}" for k in keys}
+        assert await db.cleanup_task_ids(["failed", "completed"]) == set(keys[1:])
+        assert len(reads) == 2
+        assert all("task_results" not in statement for statement in reads)
+        reads.clear()
+        batch, before, damaged = await db.history_batch(None, 5000)
+        assert not damaged
+        assert before is not None
+        last, end, damaged = await db.history_batch(before, 5000)
+        assert not damaged
+        assert end is None
+        assert len(reads) <= 6
+    finally:
+        await conn.set_trace_callback(lambda _: None)
+    assert [i.task_id for i in batch + last] == keys[::-1]
+    task, results = batch[0].decode()
+    assert [r.doc_dir for r in results] == ["z", "a"]
+    assert task.excluded_outputs == {"outputs/old"}
+    assert task.legacy_roots == frozenset({str(tmp_path)})
+    batch[0].exclusions.clear()
+    with pytest.raises(ValueError, match="失效前缀"):
+        batch[0].decode()
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+async def test_exclusions_are_checked_per_registration(
+    tmp_path: Path, encoding: str,
+) -> None:
+    """同批混入错型和坏编码时，单查、批读与重启都只能接受前缀完整的任务。"""
+    path = tmp_path / "history.db"
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute(f"PRAGMA encoding='{encoding}'")
+        await conn.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+    db = TaskDatabase(str(path))
+    await db.initialize()
+    try:
+        keys = ["正常📚", "错型", "坏编码", "无前缀"]
+        for key in keys:
+            await db.insert_task(key, "failed", "/in", "/out", output_root="/out")
+        conn = db._get_db()
+        prefixes = {"outputs/子目录", "outputs/另一册📚"}
+        await conn.executemany(
+            "INSERT INTO task_output_exclusions VALUES (?,?)",
+            [(key, prefix) for key in keys[:3] for prefix in prefixes],
+        )
+        # 与有效文本同字节的 BLOB 也应计入总数，不能被文本过滤或集合去重掩盖。
+        await conn.execute(
+            "INSERT INTO task_output_exclusions VALUES (?,CAST(? AS BLOB))",
+            (keys[1], "outputs/子目录"),
+        )
+        await conn.execute(
+            """INSERT INTO task_output_exclusions VALUES (?, CASE ?
+               WHEN 'UTF-8' THEN CAST(X'80' AS TEXT)
+               WHEN 'UTF-16le' THEN CAST(X'00D8' AS TEXT)
+               WHEN 'UTF-16be' THEN CAST(X'D800' AS TEXT) END)""",
+            (keys[2], encoding),
+        )
+        await conn.commit()
+
+        reads: list[str] = []
+        await conn.set_trace_callback(reads.append)
+        try:
+            registrations = await db.cleanup_rows(keys)
+        finally:
+            await conn.set_trace_callback(lambda _: None)
+        assert len(reads) <= 2
+        history, _, _ = await db.history_batch(None, 200)
+        by_id = {item.task_id: item for item in history}
+        for key, reason in ((keys[1], "失效前缀"), (keys[2], "decode")):
+            assert registrations[key] is None
+            with pytest.raises(ValueError, match=reason):
+                await db.get_task(key)
+            with pytest.raises(ValueError, match=reason):
+                by_id[key].decode()
+        for key in (keys[0], keys[3]):
+            row = registrations[key]
+            assert row is not None
+            assert row.excluded_outputs == (prefixes if key == keys[0] else set())
+            assert row == await db.get_task(key) == by_id[key].decode()[0]
+    finally:
+        await db.close()
+
+
+async def test_history_cursor_seeks_past_tied_timestamps(db: TaskDatabase) -> None:
+    """只增加游标之前的同秒记录，下一页读取指令不应随之增长。"""
+    conn = db._get_db()
+    sql = """INSERT INTO tasks
+             (task_id,status,image_dir,output_dir,created_at,updated_at)
+             VALUES (?,'failed','/in','/out','2026-01-01','2026-01-01')"""
+    await conn.executemany(sql, [("a",), ("b",), ("c",)])
+    _, cursor, _ = await db.history_batch(None, 1)
+    assert cursor is not None
+
+    async def count_work() -> int:
+        ticks = 0
+
+        def progress() -> int:
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        await conn.set_progress_handler(progress, 100)
+        try:
+            batch, end, _ = await db.history_batch(cursor, 2)
+        finally:
+            await conn.set_progress_handler(lambda: 0, 0)
+        assert end is None
+        assert [i.task_id for i in batch] == ["b", "a"]
+        return ticks
+
+    original = await count_work()
+    await conn.executemany(sql, [(f"x{i:05}",) for i in range(2000)])
+    await conn.commit()
+    assert await count_work() <= original + 2
+
+
 async def test_recover_interrupted(tmp_path: Path) -> None:
     """初始化时应将中断任务标记为 failed。"""
     db_path = str(tmp_path / "recover.db")
@@ -493,6 +672,54 @@ async def test_scrub_persisted_api_keys(tmp_path: Path) -> None:
     assert "api_key" not in fetched[0]
 
 
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+async def test_scrub_and_history_preserve_database_encoding(
+    tmp_path: Path, encoding: str,
+) -> None:
+    """跨两次边界，检查首尾批、中文路径、旧分册及重启幂等性。"""
+    path = str(tmp_path / "legacy.db")
+    async with aiosqlite.connect(path) as conn:
+        await conn.execute(f"PRAGMA encoding='{encoding}'")
+        await conn.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+        await conn.commit()
+    database = TaskDatabase(path)
+    await database.initialize()
+    try:
+        conn = database._get_db()
+        sample = LLMConfig(model="示例", api_key="fixture").model_dump_json()
+        await conn.executemany(
+            """INSERT INTO tasks
+               (rowid,task_id,status,image_dir,output_dir,created_at,updated_at,llm)
+               VALUES (?,?,'failed','/入','/出','2026-01-01','2026-01-01',?)""",
+            [(i - 1, f"t{i:04}", sample) for i in range(1001)],
+        )
+        await conn.execute("INSERT INTO task_output_exclusions VALUES ('t1000','目录')")
+        await conn.commit()
+        await database.insert_results("t1000", [("/出/册/document.md", "文档", "册")])
+        for _ in range(2):
+            await database.close()
+            await database.initialize()
+            conn = database._get_db()
+            row, = await conn.execute_fetchall(
+                "SELECT COUNT(*) FROM tasks WHERE instr(llm, 'api_key') > 0",
+            )
+            assert row[0] == 0
+            batch, cursor, _ = await database.history_batch(None, 200)
+            assert cursor is not None
+            following, _, _ = await database.history_batch(cursor, 200)
+            assert len(following) == 200
+            assert following[0].task_id == "t0800"
+            task, results = batch[0].decode()
+            assert task.llm is not None
+            assert task.llm.model == "示例"
+            assert task.image_dir == "/入"
+            assert task.excluded_outputs == {"目录"}
+            assert task.legacy_roots == frozenset({"/出"})
+            assert results[0].doc_title == "文档"
+    finally:
+        await database.close()
+
+
 async def test_scrub_skips_clean_and_corrupt_rows(tmp_path: Path) -> None:
     """#37：scrub 幂等且鲁棒——已无 key 行与损坏 JSON 行都不致启动失败。"""
     db_path = str(tmp_path / "mixed.db")
@@ -604,7 +831,7 @@ async def test_concurrent_writes_remain_consistent(db: TaskDatabase) -> None:
             assert results == []
 
 
-@pytest.mark.parametrize("read", ["task", "results", "list", "owners"])
+@pytest.mark.parametrize("read", ["task", "results", "list", "owners", "batch", "ids"])
 async def test_pending_writes_never_publish_uncommitted_rows(
     db: TaskDatabase, monkeypatch: pytest.MonkeyPatch, read: str,
 ) -> None:
@@ -628,6 +855,13 @@ async def test_pending_writes_never_publish_uncommitted_rows(
             listing = await db.list_tasks(status="completed")
             assert listing.total == 0
             assert not listing.tasks
+        elif read == "batch":
+            batch, _, _ = await db.history_batch(None, 200)
+            task, results = batch[0].decode()
+            assert task.status == "pending"
+            assert not results
+        elif read == "ids":
+            assert not await db.cleanup_task_ids(["completed"])
         else:
             assert not await db.output_owners()
 

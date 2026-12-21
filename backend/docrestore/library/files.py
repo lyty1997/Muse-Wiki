@@ -30,14 +30,14 @@ def private_dir(path: Path) -> None:
         raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
 
 
-def regular(path: Path) -> os.stat_result:
-    info = path.lstat()
+def regular(path: Path | str) -> os.stat_result:
+    info = os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
     return info
 
 
-def read_file(path: Path, limit: int) -> bytes:
+def read_file(path: Path | str, limit: int) -> bytes:
     """只接受有界、单链接、读取期间未替换的普通文件。"""
     before = regular(path)
     if before.st_size > limit:

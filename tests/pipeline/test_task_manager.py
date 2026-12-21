@@ -35,22 +35,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiosqlite
 import pytest
 
 from docrestore.llm.credentials import ENV_LLM_API_KEY
 from docrestore.models import PipelineResult, TaskProgress
 from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME
-from docrestore.persistence.database import (
-    ResultRow,
-    TaskDatabase,
-    TaskListItem,
-    TaskListResult,
-    TaskRow,
-)
+from docrestore.persistence.database import TaskDatabase, TaskRow
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
@@ -893,6 +889,29 @@ class TestTaskOutputStorage:
         )
 
 
+_RegisteredTask = tuple[TaskManager, TaskDatabase, _RecordingStorage, Task]
+
+
+@pytest.fixture
+async def registered_task(tmp_path: Path) -> AsyncIterator[_RegisteredTask]:
+    """通过真实登记和加载建立删除目标，仅在被测的删除步骤注入故障。"""
+    storage = _RecordingStorage(tmp_path)
+    out = tmp_path / "outputs" / "task"
+    out.mkdir(parents=True)
+    (out / "document.md").write_text("x", encoding="utf-8")
+    db = TaskDatabase(":memory:")
+    await db.initialize()
+    try:
+        await db.insert_task(
+            "task", "completed", "/in", str(out), output_root=str(out),
+        )
+        mgr = _make_manager(db=db, storage=storage)
+        assert await mgr.load_persisted_tasks() == 1
+        yield mgr, db, storage, mgr._tasks["task"]
+    finally:
+        await db.close()
+
+
 class TestDeleteTask:
     """delete_task 三分支"""
 
@@ -930,67 +949,44 @@ class TestDeleteTask:
 
     @pytest.mark.asyncio
     async def test_deletes_via_db_when_configured(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
         """配置了 DB 时应调用 db.delete_task。"""
-        db = AsyncMock(spec=TaskDatabase)
-        db.delete_task = AsyncMock(return_value=True)
-        mgr = _make_manager(db=db)
-        task = _make_completed_task("dd", tmp_path, [])
-        mgr._tasks[task.task_id] = task
-
-        await mgr.delete_task(task.task_id)
-
-        db.delete_task.assert_awaited_once_with(task.task_id)
+        mgr, db, _, task = registered_task
+        with patch.object(db, "delete_task", wraps=db.delete_task) as delete:
+            assert await mgr.delete_task(task.task_id) == ""
+        delete.assert_awaited_once_with(task.task_id)
+        assert await db.get_task(task.task_id) is None
 
     @pytest.mark.asyncio
     async def test_db_delete_failure_returns_error_not_success(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
         """DB 删除失败不能再报成功（否则重启后幽灵任务回来）：返回错误消息。"""
-        db = AsyncMock(spec=TaskDatabase)
-        db.delete_task = AsyncMock(side_effect=RuntimeError("db boom"))
-        mgr = _make_manager(db=db)
-        task = _make_completed_task("dd", tmp_path, [])
-        mgr._tasks[task.task_id] = task
-
-        err = await mgr.delete_task(task.task_id)
+        mgr, db, _, task = registered_task
+        with patch.object(db, "delete_task", side_effect=RuntimeError("db boom")):
+            err = await mgr.delete_task(task.task_id)
 
         assert err  # 非空错误字符串，而非 "" 成功
         assert "db boom" in err
+        assert await db.get_task(task.task_id) is not None
 
     @pytest.mark.asyncio
     async def test_storage_delete_failure_keeps_all_metadata(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
-        storage = _RecordingStorage(tmp_path)
+        mgr, db, storage, task = registered_task
         storage.fail_delete = True
-        db = AsyncMock(spec=TaskDatabase)
-        mgr = _make_manager(db=db, storage=storage)
-        out_dir = tmp_path / "outputs" / "task"
-        out_dir.mkdir(parents=True)
-        task = _make_completed_task("storage-fail", out_dir, [])
-        mgr._tasks[task.task_id] = task
-        db.list_tasks = AsyncMock(return_value=TaskListResult(
-            tasks=[TaskListItem(
-                task_id=task.task_id,
-                status=task.status.value,
-                image_dir=task.image_dir,
-                output_dir=task.output_dir,
-                error=task.error,
-                created_at=task.created_at.isoformat(),
-                result_count=0,
-            )],
-            total=1,
-            page=1,
-            page_size=200,
-        ))
-
-        with pytest.raises(OSError, match="delete boom"):
+        with (
+            patch.object(db, "delete_task", wraps=db.delete_task) as delete,
+            pytest.raises(OSError, match="delete boom"),
+        ):
             await mgr.delete_task(task.task_id)
 
         assert mgr.get_task(task.task_id) is task
-        db.delete_task.assert_not_awaited()
+        delete.assert_not_awaited()
+        assert await db.get_task(task.task_id) is not None
+        assert (Path(task.output_dir) / "document.md").is_file()
         assert (
             storage.key_for_path(StorageArea.OUTPUTS, Path(task.output_dir))
             not in mgr._deleting_output_prefixes
@@ -998,45 +994,23 @@ class TestDeleteTask:
 
     @pytest.mark.asyncio
     async def test_db_failure_after_storage_delete_is_retryable(
-        self, tmp_path: Path,
+        self, registered_task: _RegisteredTask,
     ) -> None:
-        storage = _RecordingStorage(tmp_path)
-        db = AsyncMock(spec=TaskDatabase)
-        db.delete_task = AsyncMock(
-            side_effect=[RuntimeError("db boom"), True],
-        )
-        mgr = _make_manager(db=db, storage=storage)
-        out_dir = tmp_path / "outputs" / "task"
-        out_dir.mkdir(parents=True)
-        (out_dir / "document.md").write_text("x", encoding="utf-8")
-        task = _make_completed_task("db-retry", out_dir, [])
-        mgr._tasks[task.task_id] = task
-        db.list_tasks = AsyncMock(return_value=TaskListResult(
-            tasks=[TaskListItem(
-                task_id=task.task_id,
-                status=task.status.value,
-                image_dir=task.image_dir,
-                output_dir=task.output_dir,
-                error=task.error,
-                created_at=task.created_at.isoformat(),
-                result_count=0,
-            )],
-            total=1,
-            page=1,
-            page_size=200,
-        ))
-
-        first = await mgr.delete_task(task.task_id)
+        mgr, db, storage, task = registered_task
+        with patch.object(db, "delete_task", side_effect=RuntimeError("db boom")):
+            first = await mgr.delete_task(task.task_id)
 
         assert first is not None
         assert "db boom" in first
-        assert not out_dir.exists()
+        assert not Path(task.output_dir).exists()
         assert mgr.get_task(task.task_id) is task
+        assert await db.get_task(task.task_id) is not None
 
         second = await mgr.delete_task(task.task_id)
 
         assert second == ""
         assert mgr.get_task(task.task_id) is None
+        assert await db.get_task(task.task_id) is None
         assert len(storage.deleted_prefixes) == 2
 
     @pytest.mark.asyncio
@@ -1124,11 +1098,14 @@ class TestDeleteTask:
 
         async def blocked(
             other: Task, prefix: str, *, include_older: bool = False,
+            deleting: bool = False,
         ) -> object:
             if other is task:
                 entered.set()
                 await asyncio.wait_for(release.wait(), 5)
-            return await lookup(other, prefix, include_older=include_older)
+            return await lookup(
+                other, prefix, include_older=include_older, deleting=deleting,
+            )
 
         process = AsyncMock(return_value=[])
         with (
@@ -1613,6 +1590,16 @@ class TestResumeTask:
 class TestListTasksInMemory:
     """无 DB 时从内存分页"""
 
+    async def test_ties_sort_by_task_id(self) -> None:
+        mgr = _make_manager()
+        for key in ("b", "c", "a"):
+            mgr._tasks[key] = Task(
+                task_id=key, status=TaskStatus.COMPLETED, image_dir="/",
+                output_dir="/", created_at=datetime(2026, 1, 1),
+            )
+        page = await mgr.list_tasks(page=1, page_size=2)
+        assert [t.task_id for t in page.tasks] == ["c", "b"]
+
     @pytest.mark.asyncio
     async def test_list_paginates_by_created_desc(self) -> None:
         mgr = _make_manager()
@@ -1689,43 +1676,10 @@ class TestCollectReferencedImageDirs:
 
     @pytest.mark.asyncio
     async def test_merges_memory_and_db(self, tmp_path: Path) -> None:
-        from docrestore.persistence.database import (
-            TaskListItem as DBTaskListItem,
-        )
-        from docrestore.persistence.database import TaskListResult
-
         db = MagicMock(spec=TaskDatabase)
         dir_mem = str(tmp_path / "mem-only")
         dir_db = str(tmp_path / "from-db")
-
-        def _fake_list(
-            status: str,
-            page: int,
-            page_size: int,
-        ) -> TaskListResult:
-            # db 里再多一个 dir_db 的已完成任务
-            if status == "completed" and page == 1:
-                return TaskListResult(
-                    tasks=[
-                        DBTaskListItem(
-                            task_id="db1",
-                            status="completed",
-                            image_dir=dir_db,
-                            output_dir="/",
-                            error=None,
-                            created_at="2026-04-23T00:00:00",
-                            result_count=1,
-                        ),
-                    ],
-                    total=1,
-                    page=1,
-                    page_size=page_size,
-                )
-            return TaskListResult(
-                tasks=[], total=0, page=page, page_size=page_size,
-            )
-
-        db.list_tasks = AsyncMock(side_effect=_fake_list)
+        db.referenced_image_dirs = AsyncMock(return_value={dir_mem, dir_db})
 
         mgr = _make_manager(db=db)
         mgr._tasks["mem1"] = Task(
@@ -1747,7 +1701,7 @@ class TestCollectReferencedImageDirs:
         （cleanup_expired_sessions / shutdown）跳过本轮清理，不删任何目录。
         """
         db = MagicMock(spec=TaskDatabase)
-        db.list_tasks = AsyncMock(side_effect=RuntimeError("db down"))
+        db.referenced_image_dirs = AsyncMock(side_effect=RuntimeError("db down"))
 
         mgr = _make_manager(db=db)
         mgr._tasks["m"] = Task(
@@ -1933,46 +1887,20 @@ class TestLoadPersistedStorage:
             "<!-- page: p1.jpg -->\n# 预览版", encoding="utf-8",
         )
 
-        item = TaskListItem(
-            task_id="hydrate-storage",
-            status="completed",
-            image_dir="/images",
-            output_dir=str(task_dir),
-            error=None,
-            created_at="2026-07-31T00:00:00",
-            result_count=1,
-        )
-        db = AsyncMock(spec=TaskDatabase)
-        db.list_tasks = AsyncMock(return_value=TaskListResult(
-            tasks=[item], total=1, page=1, page_size=200,
-        ))
-        db.get_task = AsyncMock(return_value=TaskRow(
-            task_id=item.task_id,
-            status=item.status,
-            image_dir=item.image_dir,
-            output_dir=item.output_dir,
-            llm=None,
-            ocr=None,
-            pii=None,
-            code=None,
-            error=None,
-            created_at=item.created_at,
-            updated_at=item.created_at,
-        ))
-        db.get_results = AsyncMock(return_value=[
-            ResultRow(
-                task_id=item.task_id,
-                output_path=str(document),
-                doc_title="文档",
-                doc_dir="",
-                error="",
-            ),
-        ])
-        mgr = _make_manager(db=db, storage=storage)
+        # 使用真实批量查询，确保新旧列解码后仍从同一 Storage 读取锚点。
+        db = TaskDatabase(str(tmp_path / "history.db"))
+        await db.initialize()
+        try:
+            await db.insert_task(
+                "hydrate-storage", "completed", "/images", str(task_dir),
+            )
+            await db.insert_results("hydrate-storage", [(str(document), "文档", "")])
+            mgr = _make_manager(db=db, storage=storage)
+            assert await mgr.load_persisted_tasks() == 1
+            task = mgr.get_task("hydrate-storage")
+        finally:
+            await db.close()
 
-        assert await mgr.load_persisted_tasks() == 1
-
-        task = mgr.get_task(item.task_id)
         assert task is not None
         assert "<!-- page: p1.jpg -->" in task.results[0].markdown
         assert storage.get_keys == [
@@ -1983,6 +1911,187 @@ class TestLoadPersistedStorage:
 
 class TestLoadPersistedResilience:
     """#14：单条损坏行不应中断整个历史任务装回。"""
+
+    @pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+    async def test_utf16_history_continues_past_damaged_cursor(
+        self, tmp_path: Path, encoding: str,
+    ) -> None:
+        """损坏的第一条 ID 仍可翻页，随后同秒的多字节 ID 和失效前缀须逐个还原。"""
+        path = tmp_path / "legacy.db"
+        async with aiosqlite.connect(path) as conn:
+            await conn.execute(f"PRAGMA encoding='{encoding}'")
+            await conn.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+            await conn.commit()
+        db = TaskDatabase(str(path))
+        await db.initialize()
+        try:
+            keys = ("卷一", "卷二📚", "卷三")
+            for key in (*keys, "bad"):
+                await db.insert_task(
+                    key, "failed", "/in", "/out",
+                    created_at="2026-01-02" if key == "bad" else "2026-01-01",
+                )
+            conn = db._get_db()
+            # 用字面量写入孤立的高代理项，避开被测的参数转换。
+            await conn.execute(
+                "UPDATE tasks SET task_id=CAST(X'00D8' AS TEXT) WHERE task_id='bad'"
+                if encoding == "UTF-16le" else
+                "UPDATE tasks SET task_id=CAST(X'D800' AS TEXT) WHERE task_id='bad'",
+            )
+            await conn.executemany(
+                "INSERT INTO task_output_exclusions VALUES (?,?)",
+                [(key, f"历史/{key}") for key in keys],
+            )
+            await conn.commit()
+            await db.close()
+            await db.initialize()
+            manager = _make_manager(db=db)
+            assert await manager.load_persisted_tasks(page_size=1) == len(keys)
+            assert set(manager._tasks) == set(keys)
+            for key in keys:
+                assert manager._tasks[key].excluded_outputs == {f"历史/{key}"}
+            assert not manager._hydrated_from_db
+        finally:
+            await db.close()
+
+    @pytest.mark.parametrize("size", [1, 20])
+    @pytest.mark.parametrize("broken", ["id_blob", "id_null", "time_blob"])
+    async def test_key_storage_class_cannot_hide_a_text_task(
+        self, tmp_path: Path, broken: str, size: int,
+    ) -> None:
+        """非严格旧表允许 BLOB 和 NULL。错误键即使字节相同也不能冒充另一个任务。"""
+        db = TaskDatabase(str(tmp_path / "history.db"))
+        await db.initialize()
+        try:
+            for key in ("z", "x", "a", "bad", "old"):
+                await db.insert_task(
+                    key, "failed", str(tmp_path / key), "/out",
+                    created_at="2025-12-30" if key == "old" else "2026-01-01",
+                )
+            conn = db._get_db()
+            await conn.execute({
+                "id_blob": """UPDATE tasks SET task_id=CAST('x' AS BLOB)
+                              WHERE task_id='bad'""",
+                "id_null": "UPDATE tasks SET task_id=NULL WHERE task_id='bad'",
+                "time_blob": """UPDATE tasks SET created_at=CAST('2025-01-01' AS BLOB)
+                                WHERE task_id='bad'""",
+            }[broken])
+            await conn.commit()
+            manager = _make_manager(db=db)
+            assert await manager.load_persisted_tasks(page_size=size) == 4
+            assert list(manager._tasks) == ["z", "x", "a", "old"]
+            assert manager._tasks["x"].image_dir == str(tmp_path / "x")
+            assert not manager._hydrated_from_db
+        finally:
+            await db.close()
+
+    @pytest.mark.parametrize(
+        "broken", [
+            "llm", "ocr", "result", "exclusion", "task_id", "created_at",
+            "claimed", "superseded", "status_blob", "result_blob", "prefix_blob",
+            "bad_flag",
+        ],
+    )
+    async def test_corrupt_fields_isolated_across_restart(
+        self, tmp_path: Path, broken: str,
+    ) -> None:
+        """非严格表允许异常编码或存储类型。坏配置和分册只能影响本任务。"""
+        db = TaskDatabase(str(tmp_path / "t.db"))
+        await db.initialize()
+        try:
+            for key in ("z", "y", "x", "w"):
+                await db.insert_task(
+                    key, "failed", "/in", str(tmp_path / key),
+                    created_at="2026-06-04T12:00:00",
+                )
+            conn = db._get_db()
+            await conn.execute({
+                "llm": "UPDATE tasks SET llm=CAST(x'80' AS TEXT) WHERE task_id='y'",
+                "ocr": "UPDATE tasks SET ocr=CAST(x'80' AS TEXT) WHERE task_id='y'",
+                "task_id": """UPDATE tasks SET task_id=CAST(x'7980' AS TEXT)
+                              WHERE task_id='y'""",
+                "created_at": """UPDATE tasks SET created_at=CAST(x'80' AS TEXT)
+                                 WHERE task_id='y'""",
+                "result": """INSERT INTO task_results(task_id,output_path)
+                             VALUES('y',CAST(x'80' AS TEXT))""",
+                "exclusion": """INSERT INTO task_output_exclusions
+                                VALUES('y',CAST(x'80' AS TEXT))""",
+                "claimed": """UPDATE tasks SET output_claimed=CAST(x'80' AS TEXT)
+                              WHERE task_id='y'""",
+                "superseded": """UPDATE tasks SET output_superseded=CAST(x'80' AS TEXT)
+                                 WHERE task_id='y'""",
+                "bad_flag": "UPDATE tasks SET output_claimed=2 WHERE task_id='y'",
+                "status_blob": """UPDATE tasks SET status=CAST(status AS BLOB)
+                                  WHERE task_id='y'""",
+                "result_blob": """INSERT INTO task_results(task_id,output_path)
+                                  VALUES('y',CAST('/out/document.md' AS BLOB))""",
+                "prefix_blob": """INSERT INTO task_output_exclusions
+                                  VALUES('y',CAST('files' AS BLOB))""",
+            }[broken])
+            await conn.commit()
+            await db.close()
+            await db.initialize()
+            mgr = _make_manager(db=db)
+            size = 1 if broken == "created_at" else 2
+            assert await mgr.load_persisted_tasks(page_size=size) == 3
+            assert list(mgr._tasks) == ["z", "x", "w"]
+            assert not mgr._hydrated_from_db
+            if broken in {"claimed", "superseded", "status_blob", "bad_flag"}:
+                rows = await db.cleanup_rows(["x", "y"])
+                assert rows["x"] is not None
+                assert rows["y"] is None
+            if broken in {
+                "claimed", "superseded", "status_blob", "prefix_blob", "bad_flag",
+            }:
+                assert await mgr.get_task_async("y") is None
+        finally:
+            await db.close()
+
+    async def test_binary_warnings_block_only_affected_volume(
+        self, tmp_path: Path,
+    ) -> None:
+        """同样的 [] 字节以 BLOB 写入时，批量读取不能取消单册的交付限制。"""
+        storage = _RecordingStorage(tmp_path)
+        root = tmp_path / "outputs" / "task"
+        items = []
+        for name in ("bad", "good"):
+            directory = root / name
+            directory.mkdir(parents=True)
+            doc = directory / "document.md"
+            doc.write_text(name, encoding="utf-8")
+            items.append((str(doc), name, name))
+        db = TaskDatabase(str(tmp_path / "history.db"))
+        await db.initialize()
+        try:
+            await db.insert_task("task", "completed", "/images", str(root))
+            await db.insert_results("task", items)
+            conn = db._get_db()
+            await conn.execute(
+                "UPDATE task_results SET warnings=CAST(warnings AS BLOB) "
+                "WHERE doc_dir='bad'",
+            )
+            await conn.execute(
+                """UPDATE task_results SET preview_pages=CAST('{"page":"x"}' AS BLOB),
+                   page_keys=CAST(? AS BLOB) WHERE doc_dir='good'""",
+                ('["' + "1" * 64 + '"]',),
+            )
+            await conn.commit()
+            registered = await db.get_results("task")
+            assert registered[0].warnings is None
+            assert registered[1].preview_pages == {}
+            assert registered[1].page_keys == set()
+            manager = _make_manager(db=db, storage=storage)
+            assert await manager.load_persisted_tasks() == 1
+            bad, good = manager._tasks["task"].results
+            assert bad.error
+            assert not bad.markdown
+            assert not good.error
+            assert good.markdown == "good"
+            assert good.preview_pages == {}
+            assert good.page_keys == set()
+            assert all("/bad/" not in key for key in storage.get_keys)
+        finally:
+            await db.close()
 
     @pytest.mark.asyncio
     async def test_corrupt_row_skipped_not_abort(

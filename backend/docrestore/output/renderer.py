@@ -43,7 +43,7 @@ import aiofiles
 from docrestore.models import MergedDocument, PageOCR, Region
 from docrestore.output.markdown_refs import (
     iter_page_markers, literal_ranges, page_marker_names, registered_page_names,
-    rendered_image_matches,
+    rendered_image_matches, unique_marker_ranges,
 )
 from docrestore.pipeline.config import OutputConfig
 from docrestore.privacy.aliases import display_aliases, source_aliases
@@ -194,9 +194,7 @@ class PageReferences:
         if not self.private:
             return ()
         # 这里也会检查尚未核实的模型输出。重名行全部按正文检查，不豁免任何一个。
-        markers = iter_page_markers(text, self.source_names, unique_only=True)
-        ranges = [m.span() for m in markers
-                  if m.start() >= start and m[1] in self.source_names]
+        ranges = unique_marker_ranges(text, self.source_names, start)
         for pattern in (_OCR_LINK_TARGET, _HTML_IMAGE_RE, _REFERENCE_IMAGE_RE):
             ranges.extend(m.span() for m in pattern.finditer(text, start)
                           if m["stem"] and m["raw"] in self._crop_sources.get(

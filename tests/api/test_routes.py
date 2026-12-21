@@ -34,7 +34,6 @@ import pytest
 from httpx import AsyncClient
 
 
-@pytest.mark.usefixtures("require_ocr_data", "stub_canvas_stages")
 class TestRoutes:
     """API 路由功能测试"""
 

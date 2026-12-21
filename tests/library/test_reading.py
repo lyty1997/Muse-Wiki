@@ -164,6 +164,9 @@ def test_markdown_escapes_empty_and_crlf() -> None:
     '<table><tr><th scope="colgroup">A</th><th>B</th></tr></table>',
     "|甲|乙|\n|---|---|\n|1|2|3|",
     "|甲|乙|\n|---|---|\n|1|",
+], ids=[
+    "empty-row", "nested", "rowspan-range", "overlap", "missing-header",
+    "duplicate-id", "row-group", "column-group", "extra-cell", "missing-cell",
 ])
 def test_misaligned_grid(body: str) -> None:
     block = parse(body).blocks[0]

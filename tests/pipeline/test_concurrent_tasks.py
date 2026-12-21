@@ -136,7 +136,7 @@ class TestMultiTaskLLMSemaphore:
             await pipeline.process_many(img_dir, out_dir)
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             await asyncio.gather(run_task("a"), run_task("b"))
@@ -183,7 +183,7 @@ class TestMultiTaskLLMSemaphore:
             await pipeline.process_many(img_dir, out_dir)
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             side_effect=fake_acompletion,
         ):
             # 3 个任务 + semaphore=2 → peak 应为 2
@@ -288,7 +288,7 @@ class TestGapFillLockSequence:
         out_dir = tmp_path / "out" / "t"
 
         with patch(
-            "docrestore.llm.base.litellm.acompletion",
+            "litellm.acompletion",
             new_callable=AsyncMock,
             side_effect=fake_acompletion,
         ):

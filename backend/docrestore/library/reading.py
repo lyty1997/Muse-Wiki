@@ -398,8 +398,10 @@ def freeze_readings(store: Store, item: Candidate) -> Candidate:
         return item
     units = []
     budget = ReadingBudget()
-    for unit in item.units:
-        data = store.objects.read(item.attempt.holder, unit.body)
+    bodies = store.objects.read_many(
+        item.attempt.holder, [unit.body for unit in item.units],
+    )
+    for unit, data in zip(item.units, bodies, strict=True):
         reading = parse_reading(unit, data, item.format, budget=budget)
         units.append(unit.model_copy(update={"reading": reading}))
     return item.model_copy(update={"units": units})

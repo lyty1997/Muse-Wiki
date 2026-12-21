@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -532,6 +534,21 @@ def test_serve_requires_exact_config_before_creating_roots(
     assert all(not root.exists() for root in roots)
 
 
+@contextmanager
+def _serve_environment() -> Iterator[None]:
+    """进程内调用 host 后还原调用者工作目录、环境和临时根，包含异常返回。"""
+    directory = Path.cwd()
+    previous_environment = dict(os.environ)
+    previous_tempdir = tempfile.tempdir
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(previous_environment)
+        tempfile.tempdir = previous_tempdir
+        os.chdir(directory)
+
+
 def test_prepared_serve_moves_cwd_and_bounds_uvicorn_shutdown(
     runtime_prefix: tuple[Path, dict[str, Any]],
     tmp_path: Path,
@@ -563,9 +580,7 @@ def test_prepared_serve_moves_cwd_and_bounds_uvicorn_shutdown(
         "install_runtime_log_redaction",
         lambda **_kwargs: None,
     )
-    previous_environment = dict(os.environ)
-    previous_tempdir = tempfile.tempdir
-    try:
+    with _serve_environment():
         settings, verified, paddle_profile = _prepare_serve(
             _parser().parse_args(arguments),
         )
@@ -601,10 +616,6 @@ def test_prepared_serve_moves_cwd_and_bounds_uvicorn_shutdown(
         assert captured["timeout_graceful_shutdown"] == 47
         assert captured["lifespan"] == "on"
         assert captured["ran"] is True
-    finally:
-        os.environ.clear()
-        os.environ.update(previous_environment)
-        tempfile.tempdir = previous_tempdir
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux signal/lease contract")
@@ -715,15 +726,9 @@ def test_serve_reports_start_failed_when_uvicorn_never_started(
 
     monkeypatch.setattr(uvicorn, "Config", FakeConfig)
     monkeypatch.setattr(uvicorn, "Server", FakeServer)
-    previous_environment = dict(os.environ)
-    previous_tempdir = tempfile.tempdir
-    try:
+    with _serve_environment():
         exit_code = main(arguments)
         captured = capsys.readouterr()
-    finally:
-        os.environ.clear()
-        os.environ.update(previous_environment)
-        tempfile.tempdir = previous_tempdir
 
     assert exit_code != 0
     assert json.loads(captured.out)["code"] == "RUNTIME_START_FAILED"
@@ -802,15 +807,9 @@ def test_serve_reports_shutdown_failed_from_uvicorn_lifespan_state(
 
     monkeypatch.setattr(uvicorn, "Config", FakeConfig)
     monkeypatch.setattr(uvicorn, "Server", FakeServer)
-    previous_environment = dict(os.environ)
-    previous_tempdir = tempfile.tempdir
-    try:
+    with _serve_environment():
         exit_code = main(arguments)
         captured = capsys.readouterr()
-    finally:
-        os.environ.clear()
-        os.environ.update(previous_environment)
-        tempfile.tempdir = previous_tempdir
 
     assert exit_code != 0
     assert json.loads(captured.out)["code"] == "RUNTIME_SHUTDOWN_FAILED"
