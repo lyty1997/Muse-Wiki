@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """Profiler 单元测试"""
 
 from __future__ import annotations
@@ -30,13 +37,25 @@ from docrestore.pipeline.profiler import (
 
 
 class TestNullProfiler:
-    """禁用路径：所有方法 no-op，零开销。"""
+    """禁用路径的行为与开销。"""
 
     def test_stage_is_noop(self) -> None:
         """stage() 不抛异常，上下文正常进出。"""
         p = NullProfiler()
         with p.stage("foo", bar=1):
             pass
+
+    def test_stage_reuses_context_across_nested_calls_and_errors(self) -> None:
+        """同一实例支持嵌套，异常原样传出，下一次进入仍然干净。"""
+        stage = NullProfiler().stage("outer", size=3)
+        other = NullProfiler().stage("inner")
+        assert stage is other
+        error = RuntimeError("stage failed")
+        with pytest.raises(RuntimeError) as caught, stage, other:
+            raise error
+        assert caught.value is error
+        with stage as result:
+            assert result is None
 
     def test_record_external_is_noop(self) -> None:
         p = NullProfiler()
@@ -54,17 +73,16 @@ class TestNullProfiler:
         assert not out.exists()
 
     def test_stage_overhead_is_low(self) -> None:
-        """NullProfiler.stage() 单次调用应为纳秒级。
-
-        预算：10000 次调用总耗时 < 50ms（单次 < 5μs，NullCtx 实际远更快）。
-        """
+        """计入调用和上下文进出的 CPU 开销，排除并行门禁抢占的等待。"""
         p = NullProfiler()
-        t0 = time.monotonic()
-        for _ in range(10000):
+        t0 = time.thread_time_ns()
+        for _ in range(10_000):
             with p.stage("hot"):
                 pass
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.05, f"NullProfiler 过慢: {elapsed:.3f}s / 10k 次"
+        elapsed = time.thread_time_ns() - t0
+        assert elapsed < 50_000_000, (
+            f"NullProfiler 线程 CPU 用时 {elapsed / 1e6:.3f} ms / 1 万次"
+        )
 
 
 class TestMemoryProfiler:

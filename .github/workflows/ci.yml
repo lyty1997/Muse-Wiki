@@ -165,7 +165,7 @@ jobs:
         # 完整 staging 用例会按 cache_tag 明确 skip：它们刻意向固定
         # /usr/bin/python3.12 安装当前解释器的 native wheel，由 3.12 Quality lane 验证。
         # 其余 backend/runtime/staging/dependencies 测试必须在 3.11 全量执行。
-        run: python -m pytest --tb=short -n "$DOCRESTORE_PYTEST_WORKERS" --dist loadfile --max-worker-restart=0
+        run: python -m pytest --tb=short --durations=10 -n "$DOCRESTORE_PYTEST_WORKERS" --dist loadfile --max-worker-restart=0
 
   android-build:
     name: Android API ${{ matrix.api }}

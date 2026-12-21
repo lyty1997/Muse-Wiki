@@ -9,6 +9,14 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-21 · 区分并行等待与埋点开销
+
+禁用的 [Profiler](backend/performance_toolkit.md#51-模块边界) 现复用无状态上下文。
+并行争用下，1 万次调用的本地线程 CPU 时间中位数从 10.49 降至 2.57 毫秒。
+保留 50 毫秒的线程预算，直接检验嵌套与异常传播。信号量测试也改为直接验证三个并发许可。
+Python 3.11 和 3.12 各通过 51 项针对性测试，见[计时反例](known-issues.md#并行门禁中的计时误判2026-12-21已修复)。
+本地和 CI 的 pytest 日志现在列出最慢的 10 个阶段。
+
 ## 2026-12-21 · 修复 SQLite 跨版本的历史任务续读
 
 [远端 CI #191](https://github.com/lyty1997/Muse-Wiki/actions/runs/50715903654) 的两版
