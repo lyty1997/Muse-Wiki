@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { libraryId, reason } from "../../api/library";
 import type { AuthStatus } from "../../hooks/useAuthStatus";
+import { isLibrary } from "./readingRoute";
 
 interface Access {
   readonly id: string | undefined;
@@ -15,11 +16,11 @@ interface Access {
   readonly navigate: (open: boolean) => void;
 }
 
-/** 仅在已认证实例探测模块。地址栏只记录工作台视图，重新打开不依赖旧清单。 */
+/** 仅在已认证实例探测模块。固定版本和工作台共用同一认证入口。 */
 export function useLibrary(auth: AuthStatus): Access {
   const [id, setId] = useState<string>();
   const [error, setError] = useState<string>();
-  const [selected, setSelected] = useState(() => location.hash === "#library");
+  const [selected, setSelected] = useState(isLibrary);
   const available = !auth.loading && auth.authRequired === true && auth.hasToken;
   useEffect(() => {
     if (!available) return;
@@ -42,16 +43,18 @@ export function useLibrary(auth: AuthStatus): Access {
     };
   }, [available]);
   useEffect(() => {
-    function change(): void { setSelected(location.hash === "#library"); }
+    function change(): void { setSelected(isLibrary()); }
     globalThis.addEventListener("hashchange", change);
-    return () => { globalThis.removeEventListener("hashchange", change); };
+    globalThis.addEventListener("popstate", change);
+    return () => {
+      globalThis.removeEventListener("hashchange", change);
+      globalThis.removeEventListener("popstate", change);
+    };
   }, []);
   const navigate = useCallback((open: boolean) => {
     setSelected(open);
-    if (open) location.hash = "library";
-    else if (location.hash === "#library") {
-      history.replaceState(history.state, "", location.pathname + location.search);
-    }
+    if (open && !isLibrary()) location.hash = "library";
+    else if (!open && isLibrary()) history.pushState({}, "", "/");
   }, []);
   return {
     id: available ? id : undefined, error: available ? error : undefined,

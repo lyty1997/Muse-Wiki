@@ -17,6 +17,18 @@
 import type { TranslationKey } from "./zh-CN";
 
 export const en: Record<TranslationKey, string> = {
+  "library.renderFailed": "Formatting failed. Showing the original text.",
+  "library.noImage": "External or unavailable image",
+  "library.selection": "Check selection",
+  "library.wholeBlock": "Layout, grapheme or merged cell cannot be split reliably. Confirm the entire block.",
+  "library.raw": "View original",
+  "library.prev": "Previous page",
+  "library.next": "Next page",
+  "library.outline": "Page outline",
+  "library.copyBlock": "Copy block link",
+  "library.copiedBlock": "Link copied",
+  "library.back": "Back to previous location",
+  "library.goBlock": "Open this block",
   "library.backup": "Back up library",
   "library.backupScope": "Run on the server machine. Only admitted revisions and retained files are saved. Staged items, uploads, grants and queued jobs cannot be recovered.",
   "library.confirmBackup": "Confirm backup",

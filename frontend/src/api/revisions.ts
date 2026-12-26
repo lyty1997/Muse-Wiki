@@ -66,6 +66,8 @@ const blockSchema = z.object({
 const pageSchema = z.object({
   source_id: id, revision_id: id, current: z.boolean(), metadata,
   units: z.array(unitSchema), blocks: z.array(blockSchema), next_cursor: id.nullable(),
+  previous_block_id: id.nullish(), next_block_id: id.nullish(),
+  chapters: z.array(z.object({ block_id: id, title: z.string(), level: z.number().int() })).optional(),
 });
 export type ReadingPage = z.infer<typeof pageSchema>;
 
@@ -137,8 +139,9 @@ export async function entries(library: string, cursor?: string): Promise<Entries
   return handleResponse(await request(path), entriesSchema);
 }
 
-export async function sourceInfo(source: string): Promise<SourceDetails> {
-  const result = await handleResponse(await request("/sources/" + id.parse(source)), sourceDetails);
+export async function sourceInfo(source: string, signal?: AbortSignal): Promise<SourceDetails> {
+  const result = await handleResponse(await request("/sources/" + id.parse(source),
+    "GET", undefined, undefined, signal), sourceDetails);
   if (result.source_id !== source) throw new Error("INVALID_SOURCE");
   return result;
 }
@@ -147,14 +150,40 @@ function base(target: Target): string {
   return "/sources/" + id.parse(target.source_id) + "/revisions/" + id.parse(target.revision_id);
 }
 
-export async function readPage(target: Target, cursor?: string): Promise<ReadingPage> {
-  const path = base(target) + "/blocks" + (cursor ? "?cursor=" + id.parse(cursor) : "");
-  const result = await handleResponse(await request(path), pageSchema);
+export async function readPage(
+  target: Target, cursor?: string, around?: string, signal?: AbortSignal,
+): Promise<ReadingPage> {
+  const query = new URLSearchParams();
+  if (cursor) query.set("cursor", id.parse(cursor));
+  if (around) query.set("around", around === "first" ? around : id.parse(around));
+  const path = base(target) + "/blocks" + (query.size > 0 ? "?" + query.toString() : "");
+  const result = await handleResponse(await request(path, "GET", undefined, undefined, signal), pageSchema);
   if (result.source_id !== target.source_id || result.revision_id !== target.revision_id ||
+    (around && (!result.chapters || result.previous_block_id === undefined || result.next_block_id === undefined ||
+      result.blocks.length === 0 || result.next_cursor !== null)) ||
+    new Set(result.blocks.map((b) => b.block_id)).size !== result.blocks.length ||
+    new Set(result.units.map((unit) => unit.unit_id)).size !== result.units.length ||
+    (around && around !== "first" && !result.blocks.some((b) => b.block_id === around)) ||
     result.blocks.some((b) => !result.units.some((unit) => unit.unit_id === b.unit_id))) {
     throw new Error("INVALID_REVISION");
   }
   return result;
+}
+
+export async function readIllustration(
+  context: Target | Pick<Preview, "stage_id">, asset: Material, signal: AbortSignal,
+): Promise<Blob> {
+  if (asset.ref.role !== "attachment" || !/^image\/(?:png|jpeg|webp|bmp|gif|tiff)$/u.test(asset.media_type)) {
+    throw new Error("INVALID_ATTACHMENT");
+  }
+  const path = "stage_id" in context
+    ? "/staged-documents/" + id.parse(context.stage_id) + "/assets/" + id.parse(asset.ref.id)
+    : base(context) + "/assets/" + id.parse(asset.ref.id) + "?role=attachment";
+  const response = await request(path, "GET", undefined, undefined, signal);
+  if (!response.ok) await handleResponse(response, z.never());
+  const blob = await response.blob();
+  if (blob.size !== asset.ref.size) throw new Error("INVALID_ATTACHMENT");
+  return blob.slice(0, blob.size, asset.media_type);
 }
 
 export async function downloadMaterial(target: Target, asset: Material): Promise<void> {

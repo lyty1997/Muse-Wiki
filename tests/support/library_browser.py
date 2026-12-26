@@ -105,12 +105,18 @@ def restore_copy(base: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
-    out = parser.parse_args().output.resolve()
+    parser.add_argument("--reader-only", action="store_true")
+    args = parser.parse_args()
+    out = args.output.resolve()
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as parent:
         base = Path(parent)
         sample = asyncio.run(seed(base))
         hold = base / "hold"
+        if args.reader_only:
+            with live_server(base, None, enabled=True) as client:
+                browser(client, "reader", sample, hold, out)
+            return
         with live_server(base, None, enabled=True, hold=hold) as client:
             browser(client, "before", sample, hold, out)
             hold.touch()

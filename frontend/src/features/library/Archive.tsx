@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { canKeepPage } from "../../api/library";
 import {
@@ -15,14 +15,16 @@ import { LibraryBackup, type BackupState } from "./LibraryBackup";
 import { PendingRemovals, SourceActions } from "./SourceActions";
 import { useEntries } from "./useEntries";
 import { useReadingError } from "./useReadingError";
+import { Reader, SelectionPanel } from "./Reader";
+import { readingPath, restoreBlock, type ReadingTarget } from "./readingRoute";
 
-export type ArchiveSelection = Target | "first" | "list";
+export type ArchiveSelection = ReadingTarget | "first" | "list";
 
 interface BrowseProps {
   readonly libraryId: string;
   readonly target: ArchiveSelection;
   readonly removing: readonly string[];
-  readonly navigate: (next: Target) => void;
+  readonly navigate: (next: ReadingTarget) => void;
   readonly changed: (result: Removal) => void;
 }
 
@@ -63,26 +65,70 @@ function Locations({ block }: {
   );
 }
 
-function UnitReading({ page, unit }: {
+function BlockLink({ library, page, block, navigate }: {
+  readonly library: string;
+  readonly page: ReadingPage;
+  readonly block: string;
+  readonly navigate: Props["navigate"];
+}): React.JSX.Element {
+  const { t } = useTranslation();
+  const [status, setStatus] = useState<"copied" | "manual">();
+  const target = { source_id: page.source_id, revision_id: page.revision_id, block };
+  const path = readingPath(library, target);
+  if (!path) return <span>{t("library.error", { reason: "INVALID_REVISION" })}</span>;
+  const address = new URL(path, location.origin).href;
+  async function copy(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(address);
+      setStatus("copied");
+    } catch {
+      setStatus("manual");
+    }
+  }
+  return <>
+    <a href={path} onClick={(event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      navigate(target);
+    }}>{t("library.goBlock")}</a>
+    <button type="button" onClick={() => { void copy(); }}>
+      {t(status === "copied" ? "library.copiedBlock" : "library.copyBlock")}
+    </button>
+    {status === "manual" && <input aria-label={t("library.copyBlock")} readOnly value={address}
+      onFocus={(event) => { event.target.select(); }} />}
+  </>;
+}
+
+function UnitReading({ page, unit, library, navigate }: {
   readonly page: ReadingPage;
   readonly unit: ReadingPage["units"][number];
+  readonly library: string;
+  readonly navigate: Props["navigate"];
 }): React.JSX.Element {
   const { t } = useTranslation();
   const report = useReadingError();
   const [error, setError] = useState<string>();
   const blocks = page.blocks.filter((b) => b.unit_id === unit.unit_id);
   return (
-    <section className="lib-stack lib-list">
+    <section className="lib-stack lib-unit">
       <div className="lib-row">
         <strong>{unit.name}</strong>
         <small>{t("library." + (unit.evidence.precision ?? "text"))}</small>
       </div>
       <div className="lib-blocks">
         {blocks.map((block) => (
-          <section className="lib-block" key={block.block_id} id={"block-" + block.block_id}>
-            <pre>{block.text}</pre>
+          <section className="lib-block" tabIndex={-1} key={block.block_id} id={"block-" + block.block_id}>
+            <Reader context={page} text={block.text} evidence={block.block_id}
+              assets={unit.assets.filter((a) => block.anchors.some((anchor) =>
+                anchor.kind === "attachment" && anchor.detail.name === a.name))}
+              plain={["txt", "code"].includes(page.metadata.format) || ["footnote", "text"].includes(block.kind)} />
             {block.reason && <p className="lib-warning">{t("library." + block.reason)}</p>}
-            <Locations block={block} />
+            <div className="lib-tools">
+              <Locations block={block} />
+              <BlockLink library={library} page={page} block={block.block_id} navigate={navigate} />
+            </div>
+            {!["txt", "code"].includes(page.metadata.format) && !["footnote", "text"].includes(block.kind) &&
+              <details><summary>{t("library.raw")}</summary><pre className="lib-original">{block.text}</pre></details>}
           </section>
         ))}
       </div>
@@ -101,8 +147,9 @@ function UnitReading({ page, unit }: {
   );
 }
 
-function Revision({ target, navigate, actions }: {
-  readonly target: Target;
+function Revision({ target, navigate, actions, library }: {
+  readonly target: ReadingTarget;
+  readonly library: string;
   readonly actions: Actions;
   readonly navigate: Props["navigate"];
 }): React.JSX.Element {
@@ -115,15 +162,18 @@ function Revision({ target, navigate, actions }: {
   const [attempt, setAttempt] = useState(0);
   const source = target.source_id;
   const revision = target.revision_id;
+  const article = useRef<HTMLElement>(null);
   useEffect(() => {
     let closed = false;
+    const controller = new AbortController();
     // 两个请求都可能先得知停读，另一个请求先断网也不能吞掉拒读结果。
     function failed(error_: unknown): undefined {
       if (!closed) setError(report(error_));
     }
     void Promise.all([
-      sourceInfo(source).catch(failed),
-      readPage({ source_id: source, revision_id: revision }).catch(failed),
+      sourceInfo(source, controller.signal).catch(failed),
+      readPage({ source_id: source, revision_id: revision }, undefined,
+        target.block ?? "first", controller.signal).catch(failed),
     ]).then(([details, page]) => {
       if (closed || !details || !page) return;
       if (page.current !== (details.current_revision_id === revision)) {
@@ -133,8 +183,13 @@ function Revision({ target, navigate, actions }: {
       setInfo(details);
       setReading(page);
     });
-    return () => { closed = true; };
-  }, [source, revision, attempt, report]);
+    return () => { closed = true; controller.abort(); };
+  }, [source, revision, attempt, report, target.block]);
+  useEffect(() => {
+    if (!reading) return;
+    const frame = requestAnimationFrame(() => { restoreBlock(target.block); });
+    return () => { cancelAnimationFrame(frame); };
+  }, [reading, target.block]);
   async function more(): Promise<void> {
     if (!reading?.next_cursor || working) return;
     setWorking(true);
@@ -169,8 +224,11 @@ function Revision({ target, navigate, actions }: {
   if (!info || !reading) return <p role="status">{t("common.loading")}</p>;
   const notes = issues({ units: reading.units, quality: reading.metadata.quality }, t);
   const { decision } = reading.metadata;
+  const move = (block: string): void => { navigate({ source_id: source, revision_id: revision, block }); };
+  const previous = reading.previous_block_id;
+  const next = reading.next_block_id;
   return (
-    <article className="lib-card lib-detail lib-stack lib-revision">
+    <article className="lib-card lib-detail lib-stack lib-revision" ref={article}>
       <header>
         <small>{reading.metadata.format.toUpperCase()} · {t(reading.current ?
           "library.current" : "library.historical")}</small>
@@ -202,7 +260,26 @@ function Revision({ target, navigate, actions }: {
         <summary>{t("library.warnings")} · {notes.length}</summary>
         <ul>{notes.map((note) => <li key={note}>{note}</li>)}</ul>
       </details>}
-      {reading.units.map((unit) => <UnitReading key={unit.unit_id} unit={unit} page={reading} />)}
+      <div className="lib-controls">
+        {previous && <button className="lib-prev" type="button"
+          onClick={() => { move(previous); }}>{t("library.prev")}</button>}
+        {reading.chapters && reading.chapters.length > 0 && <details>
+          <summary>{t("library.outline")}</summary>
+          <nav aria-label={t("library.outline")}>
+            {reading.chapters.map((entry) => <button key={entry.block_id} type="button"
+              style={{ paddingInlineStart: String(entry.level) + "em" }}
+              onClick={() => { move(entry.block_id); }}>{entry.title}</button>)}
+          </nav>
+        </details>}
+        {target.block && <button type="button" onClick={() => { history.back(); }}>{t("library.back")}</button>}
+        {next && <button className="lib-next" type="button"
+          onClick={() => { move(next); }}>{t("library.next")}</button>}
+      </div>
+      <SelectionPanel root={article} blocks={reading.blocks.map((block) => ({
+        id: block.block_id, unit: block.unit_id, text: block.text, start: block.span.start, end: block.span.end,
+      }))} />
+      {reading.units.map((unit) => <UnitReading key={unit.unit_id} unit={unit} page={reading}
+        library={library} navigate={navigate} />)}
       {error && <p role="alert">{t("library.error", { reason: error })}</p>}
       {reading.next_cursor && <button type="button" disabled={working}
         onClick={() => { void more(); }}>{t("library.more")}</button>}
@@ -245,7 +322,8 @@ function Catalogue({ libraryId, target, navigate, changed, actions, removing, ba
         {page && backup}
       </div>
       {page && active && !removing.includes(active.source_id) &&
-        <Revision key={active.revision_id} target={active} navigate={navigate} actions={actions} />}
+        <Revision key={active.revision_id + ("block" in active ? active.block ?? "" : "")}
+          target={active} navigate={navigate} actions={actions} library={libraryId} />}
       {target === "list" && rows && rows.length > 0 && <p className="lib-note">{t("library.noSelection")}</p>}
     </div>
     </>
@@ -256,7 +334,7 @@ function Catalogue({ libraryId, target, navigate, changed, actions, removing, ba
 export function Archive({ version, backup, updateBackup, remove, onAction, ...view }: Props): React.JSX.Element {
   const [deleting, setDeleting] = useState<Target>();
   const [confirm, setConfirm] = useState(false);
-  function select(target: Target): void {
+  function select(target: ReadingTarget): void {
     setDeleting(undefined);
     view.navigate(target);
   }

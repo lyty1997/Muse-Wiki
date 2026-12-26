@@ -12,6 +12,18 @@
  */
 
 export const zhCN = {
+  "library.renderFailed": "无法加载排版，已显示原文。",
+  "library.noImage": "外链或附件不可用",
+  "library.selection": "选区核对",
+  "library.wholeBlock": "排版、字素或合并单元格无法精确拆分。请核对整块原文。",
+  "library.raw": "查看原文",
+  "library.prev": "上一页",
+  "library.next": "下一页",
+  "library.outline": "本页目录",
+  "library.copyBlock": "复制块链接",
+  "library.copiedBlock": "链接已复制",
+  "library.back": "返回上一位置",
+  "library.goBlock": "定位此块",
   "library.backup": "备份正式库",
   "library.backupScope": "请在服务所在机器上操作。仅保存已录入的版本和保留文件。恢复后不会找回暂存、上传、授权或待办。",
   "library.confirmBackup": "确认备份",

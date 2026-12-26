@@ -243,12 +243,13 @@ def _anchors(
 
 def _page_units(
     db: sqlite3.Connection, store: Store, principal: Principal, revision: str,
-    rows: list[sqlite3.Row],
+    rows: list[sqlite3.Row], *, context: int = 0,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """按单元处理本页，避免按块复制清单或同时缓存多份完整正文。"""
     if not rows:
         return [], []
     anchors = _anchors(db, revision, rows)
+    headings = {row["id"] for row in rows[:context]}
     grouped: dict[str, list[sqlite3.Row]] = {}
     for row in rows:
         grouped.setdefault(row["unit"], []).append(row)
@@ -283,7 +284,8 @@ def _page_units(
             spans = []
             for row in grouped[key]:
                 parts[row["id"]], span = _block(row, data, anchors[row["id"]])
-                spans.append(span)
+                if row["id"] not in headings:
+                    spans.append(span)
             del data
             units[key] = {
                 "unit_id": key, "ordinal": manifest["ordinal"],
@@ -297,22 +299,123 @@ def _page_units(
     return [units[key] for key in grouped], [parts[row["id"]] for row in rows]
 
 
+def _chapter_path(
+    db: sqlite3.Connection, first: sqlite3.Row,
+) -> list[sqlite3.Row]:
+    """以单元内的标题序号批取祖先，逐层验证已落库的父链。"""
+    payload = json.loads(first["payload"])
+    parents: list[int] = payload["headings"]
+    if not parents:
+        if first["parent"] is not None:
+            raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+        return []
+    if len(parents) > 6 or parents != sorted(set(parents)):
+        raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+    base = first["position"] - payload["ordinal"]
+    marks = ",".join("?" for _ in parents)
+    rows = db.execute(
+        f"""SELECT * FROM blocks WHERE revision=? AND unit=? AND position<?
+        AND position IN ({marks}) ORDER BY position""",  # noqa: S608
+        (first["revision"], first["unit"], first["position"],
+         *(base + n for n in parents)),
+    ).fetchall()
+    parent = None
+    if len(rows) != len(parents):
+        raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+    for i, row in enumerate(rows):
+        data = json.loads(row["payload"])
+        if (data["kind"] != "heading" or data["ordinal"] != parents[i]
+                or data["headings"] != parents[:i] or row["parent"] != parent):
+            raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+        parent = row["id"]
+    if first["parent"] != parent:
+        raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+    return rows
+
+
+def _chapter(
+    db: sqlite3.Connection, revision: str, around: str, limit: int,
+) -> tuple[list[sqlite3.Row], str | None, str | None]:
+    """窗口按版本位置对齐，在文件和标题处截断。只额外探测左右各一个块。"""
+    position = 0
+    if around != "first":
+        target = db.execute(
+            "SELECT position FROM blocks WHERE revision=? AND id=? AND position>=0",
+            (revision, around),
+        ).fetchone()
+        if target is None:
+            raise missing()
+        position = target["position"]
+    start = position - position % limit
+    lower = max(0, start - 1)
+    rows = db.execute(
+        """SELECT * FROM blocks WHERE revision=? AND position BETWEEN ? AND ?
+        ORDER BY position""", (revision, lower, start + limit),
+    ).fetchall()
+    if (len(rows) <= position - lower
+            or any(r["position"] != lower + i for i, r in enumerate(rows))):
+        raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+    left = start - lower
+    right = min(len(rows), left + limit)
+    for i in range(left + 1, right):
+        if (rows[i]["unit"] != rows[i - 1]["unit"]
+                or json.loads(rows[i]["payload"])["kind"] == "heading"):
+            if i > position - lower:
+                right = i
+                break
+            left = i
+    return (rows[left:right], rows[left - 1]["id"] if left else None,
+            rows[right]["id"] if right < len(rows) else None)
+
+
+def _outline(parts: list[dict[str, object]], context: int) -> list[dict[str, object]]:
+    """核对页内每一条父链，不能只核对当前页的第一块。"""
+    titles: dict[int, str] = {}
+    outline = []
+    for index, part in enumerate(parts):
+        ordinal = part["ordinal"]
+        ancestors = part["headings"]
+        if not isinstance(ordinal, int) or not isinstance(ancestors, list):
+            raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+        expected = ancestors[-1] if ancestors else None
+        if (ancestors != list(titles)[:len(ancestors)]
+                or part["parent"] != expected
+                or part["parent_id"] != (
+                    titles[expected] if expected is not None else None
+                )
+                or (index >= context and len(ancestors) < context)):
+            raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+        if part["kind"] == "heading":
+            titles[ordinal] = str(part["block_id"])
+            outline.append({"block_id": part["block_id"], "title": part["text"],
+                            "level": len(ancestors) + 1})
+    return outline
+
+
 def blocks(
     store: Store, principal: Principal, source: str, revision: str,
     block_id: str | None, cursor: str | None, limit: int,
+    around: str | None = None,
 ) -> dict[str, object]:
     principal.require(store.id)
-    if block_id is not None and cursor is not None:
+    if sum(v is not None for v in (block_id, cursor, around)) > 1:
         raise LibraryError("INVALID_CURSOR")
     # 点查不产生游标，无需抢占 SQLite 写锁。
-    with store.lock, connect(store.path, write=block_id is None) as db:
+    writable = block_id is None and around is None
+    with store.lock, connect(store.path, write=writable) as db:
         store.journal.guard(db)
         now = store.clock()
         require_scope(db, principal, source, now)
         row, meta = _version(db, principal, source, revision)
         scope = f"blocks:{principal.grant_id}:{source}:{revision}"
         position, _ = page_position(db, principal, scope, cursor, now)
-        if block_id is not None:
+        extra: dict[str, object] = {}
+        ancestors: list[sqlite3.Row] = []
+        if around is not None:
+            rows, prev, following = _chapter(db, revision, around, limit)
+            ancestors = _chapter_path(db, rows[0])
+            extra.update(previous_block_id=prev, next_block_id=following)
+        elif block_id is not None:
             rows = db.execute(
                 "SELECT * FROM blocks WHERE id=? AND revision=? AND position>=0",
                 (block_id, revision),
@@ -329,13 +432,19 @@ def blocks(
         if len(rows) > limit:
             last = rows[limit - 1]
             token = next_page(db, principal, scope, last["position"], last["id"], now)
-        units, parts = _page_units(db, store, principal, revision, rows[:limit])
+        units, parts = _page_units(
+            db, store, principal, revision, ancestors + rows[:limit],
+            context=len(ancestors),
+        )
+        if around is not None:
+            extra["chapters"] = _outline(parts, len(ancestors))
+            parts = parts[len(ancestors):]
         require_scope(db, principal, source, store.clock())
         return {
             "source_id": source, "revision_id": revision,
             "current": revision == row["current_revision_id"],
             "metadata": meta.model_dump(), "units": units,
-            "blocks": parts, "next_cursor": token,
+            "blocks": parts, "next_cursor": token, **extra,
         }
 
 

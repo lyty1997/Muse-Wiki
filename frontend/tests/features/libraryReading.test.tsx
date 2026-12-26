@@ -193,7 +193,7 @@ it("阅读游标失效会撤下旧内容，按原固定版本重新核对", asyn
   fireEvent.click(screen.getByRole("button", { name: retry }));
   await screen.findByText("retried");
   expect(sourceInfo).toHaveBeenCalledTimes(2);
-  expect(readPage).toHaveBeenLastCalledWith(target);
+  expect(readPage).toHaveBeenLastCalledWith(target, undefined, "first", expect.any(AbortSignal));
 });
 
 it("来源清单的失效游标不能反复重送，已停读的来源不得继续显示", async () => {

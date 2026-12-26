@@ -90,14 +90,14 @@ export function newKey(): string {
 }
 
 export function request(
-  path: string, method = "GET", data?: unknown, key?: string,
+  path: string, method = "GET", data?: unknown, key?: string, signal?: AbortSignal,
 ): Promise<Response> {
   const headers = getAuthHeaders();
   if (key !== undefined) headers["Idempotency-Key"] = key;
   const form = data instanceof FormData;
   if (data !== undefined && !form) headers["Content-Type"] = "application/json";
   return fetch(base + path, {
-    headers, method, cache: "no-store",
+    headers, method, cache: "no-store", ...(signal && { signal }),
     ...(data === undefined ? {} : { body: form ? data : JSON.stringify(data) }),
   });
 }

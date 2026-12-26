@@ -36,6 +36,7 @@ function App(): React.JSX.Element {
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
   const [departedTaskId, setDepartedTaskId] = useState<string>();
   const [sidebarWidth, setSidebarWidth] = useState(220);
+  const [drawer, setDrawer] = useState(false);
   const [showTokenSettings, setShowTokenSettings] = useState(false);
   const [cancelError, setCancelError] = useState<string | undefined>();
   const { theme, toggleTheme } = useTheme();
@@ -131,15 +132,19 @@ function App(): React.JSX.Element {
 
   return (
     <div
-      className="app"
+      className={libraryOpen ? "app app-library" : "app"}
       style={{ "--sidebar-width": `${String(sidebarWidth)}px` } as React.CSSProperties}
     >
+      {libraryOpen && <button type="button" className="lib-drawer" aria-expanded={drawer}
+        onClick={() => { setDrawer(!drawer); }}>
+        {t(drawer ? "sidebar.collapseSidebar" : "sidebar.expandSidebar")}
+      </button>}
       <Sidebar
         selectedTaskId={libraryOpen ? undefined : selectedTaskId}
         libraryOpen={libraryOpen}
-        onLibrary={library === undefined ? undefined : () => { navigate(true); }}
-        onSelectTask={handleSelectTask}
-        onNewTask={handleNewTask}
+        onLibrary={library === undefined ? undefined : () => { setDrawer(false); navigate(true); }}
+        onSelectTask={(id) => { setDrawer(false); handleSelectTask(id); }}
+        onNewTask={() => { setDrawer(false); handleNewTask(); }}
         onTaskDeleted={handleTaskDeleted}
         onWidthChange={handleWidthChange}
         onTokenSettings={() => { setShowTokenSettings(true); }}

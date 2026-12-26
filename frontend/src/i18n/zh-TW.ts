@@ -16,6 +16,18 @@
 import type { TranslationKey } from "./zh-CN";
 
 export const zhTW: Record<TranslationKey, string> = {
+  "library.renderFailed": "無法載入排版，已顯示原文。",
+  "library.noImage": "外部連結或附件無法使用",
+  "library.selection": "選取範圍核對",
+  "library.wholeBlock": "排版、字素或合併儲存格無法精確拆分。請核對整塊原文。",
+  "library.raw": "查看原文",
+  "library.prev": "上一頁",
+  "library.next": "下一頁",
+  "library.outline": "本頁目錄",
+  "library.copyBlock": "複製區塊連結",
+  "library.copiedBlock": "連結已複製",
+  "library.back": "返回上一位置",
+  "library.goBlock": "定位此區塊",
   "library.backup": "備份正式庫",
   "library.backupScope": "請在服務所在機器上操作。僅儲存已錄入的版本和保留檔案。復原後不會找回暫存、上傳、授權或待辦。",
   "library.confirmBackup": "確認備份",

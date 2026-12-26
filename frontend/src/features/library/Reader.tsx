@@ -1,0 +1,132 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { Component, createContext, useContext, useEffect, useState, type ReactNode, type RefObject } from "react";
+import Markdown from "react-markdown";
+
+import type { Material, Preview } from "../../api/library";
+import { readIllustration, type Target } from "../../api/revisions";
+import { useTranslation } from "../../i18n";
+import { PREVIEW_REHYPE_PLUGINS, PREVIEW_REMARK_PLUGINS } from "../task/markdownSanitize";
+import { registerOffsets, selectionRanges, type EvidenceBlock, type Hit } from "./evidence";
+import { useReadingError } from "./useReadingError";
+
+type Context = Target | Pick<Preview, "stage_id">;
+interface Illustrations {
+  readonly assets: readonly Material[];
+  readonly context: Context;
+}
+const Materials = createContext<Illustrations | undefined>(undefined);
+const plugins = [...PREVIEW_REHYPE_PLUGINS, registerOffsets];
+const forbidden = ["source", "video", "audio", "picture", "iframe", "object", "embed", "link", "style", "script"];
+
+function Illustration({ asset, context, alt }: {
+  readonly asset: Material;
+  readonly context: Context;
+  readonly alt: string;
+}): React.JSX.Element {
+  const { t } = useTranslation();
+  const report = useReadingError();
+  const [url, setUrl] = useState<string>();
+  const [failure, setFailure] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let current: string | undefined;
+    void readIllustration(context, asset, controller.signal).then((blob) => {
+      if (controller.signal.aborted) return;
+      current = URL.createObjectURL(blob);
+      setUrl(current);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setFailure(report(error));
+    });
+    return () => {
+      controller.abort();
+      if (current) URL.revokeObjectURL(current);
+    };
+  }, [asset, context, report]);
+  if (failure) return <span className="lib-placeholder">{alt} · {t("library.error", { reason: failure })}</span>;
+  return url ? <img src={url} alt={alt} onError={() => { setFailure("IMAGE_DECODE"); }} />
+    : <span className="lib-placeholder">{alt} · {t("common.loading")}</span>;
+}
+
+/** 与成稿端的相对路径规则一致。转义只解一次，不按文件名从其他单元补图。 */
+function attachment(src: unknown, assets: readonly Material[]): Material | undefined {
+  if (typeof src !== "string" || !src.startsWith("images/")) return;
+  let name: string;
+  try {
+    name = decodeURIComponent(src);
+  } catch (error) {
+    if (error instanceof URIError) return;
+    throw error;
+  }
+  if (name.includes("\\") || name.split("/").includes("..")) return;
+  return assets.find((a) => a.name === name && a.ref.role === "attachment");
+}
+
+function Figure({ src, alt }: React.ImgHTMLAttributes<HTMLImageElement>): React.JSX.Element {
+  const materials = useContext(Materials);
+  const { t } = useTranslation();
+  const asset = materials && attachment(src, materials.assets);
+  if (!materials || !asset) return <span className="lib-placeholder">{alt} · {t("library.noImage")}</span>;
+  return <Illustration key={asset.ref.id} asset={asset} context={materials.context} alt={alt ?? ""} />;
+}
+
+/** 坏格式只影响对应块，原文仍能核对。 */
+class Guard extends Component<{ readonly children: ReactNode; readonly fallback: ReactNode }> {
+  override state = { failed: false };
+  static getDerivedStateFromError(): { failed: true } { return { failed: true }; }
+  override render(): ReactNode { return this.state.failed ? this.props.fallback : this.props.children; }
+}
+
+export function Reader({ text, context, assets, plain, evidence }: {
+  readonly text: string;
+  readonly context: Context;
+  readonly assets: readonly Material[];
+  readonly plain: boolean;
+  readonly evidence: string;
+}): React.JSX.Element {
+  const { t } = useTranslation();
+  const original = <pre className={"stage_id" in context && plain ? "lib-text" : "lib-original"}>
+    <span data-from={0} data-to={text.length}>{text}</span>
+  </pre>;
+  return (
+    <div className="lib-render" data-evidence={evidence}>
+      {plain ? original : <Guard fallback={<><p className="lib-warning">{t("library.renderFailed")}</p>{original}</>}>
+        <Materials.Provider value={{ context, assets }}>
+          <Markdown remarkPlugins={PREVIEW_REMARK_PLUGINS} rehypePlugins={plugins}
+            disallowedElements={forbidden} components={{ img: Figure }}>{text}</Markdown>
+        </Materials.Provider>
+      </Guard>}
+    </div>
+  );
+}
+
+export function SelectionPanel({ root, blocks }: {
+  readonly root: RefObject<HTMLElement | null>;
+  readonly blocks: EvidenceBlock[];
+}): React.JSX.Element | undefined {
+  const { t } = useTranslation();
+  const [hits, setHits] = useState<Hit[]>([]);
+  useEffect(() => {
+    const update = (): void => {
+      const selection = document.getSelection();
+      if (root.current && selection?.rangeCount === 1 && !selection.isCollapsed) {
+        setHits(selectionRanges(root.current, selection.getRangeAt(0), blocks));
+      }
+    };
+    document.addEventListener("selectionchange", update);
+    return () => { document.removeEventListener("selectionchange", update); };
+  }, [blocks, root]);
+  if (hits.length === 0) return;
+  return <aside className="lib-selection" role="status">
+    <div className="lib-row"><strong>{t("library.selection")}</strong>
+      <button type="button" onClick={() => { setHits([]); }}>{t("common.close")}</button></div>
+    {hits.map((hit) => <div key={hit.id}>
+      <small>{hit.unit} · {hit.id} · UTF-8 [{hit.start}, {hit.end})</small>
+      {hit.approximate && <p className="lib-warning">{t("library.wholeBlock")}</p>}
+      <pre>{hit.quote}</pre>
+    </div>)}
+  </aside>;
+}

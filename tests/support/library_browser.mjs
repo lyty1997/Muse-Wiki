@@ -72,7 +72,7 @@ async function before() {
   await page.locator(".lib-detail .lib-soon").waitFor();
   const observer = await context.newPage();
   await observer.goto(url);
-  await observer.locator(".lib-text").waitFor();
+  await observer.locator(".lib-text").waitFor({ state: "attached" });
   assert.equal(await observer.locator(".lib-text").textContent(), input.query);
   const file = page.waitForEvent("download");
   await page.locator(".lib-actions").getByText("仅导出").click();
@@ -81,7 +81,7 @@ async function before() {
   await tab("仅导出").and(page.locator('[aria-pressed="true"]')).waitFor();
   await observer.evaluate(() => globalThis.dispatchEvent(new Event("focus")));
   await observer.locator('.lib-tabs button[aria-pressed="true"]').filter({ hasText: "仅导出" }).waitFor();
-  await observer.locator(".lib-text").waitFor();
+  await observer.locator(".lib-text").waitFor({ state: "attached" });
   assert.equal(await observer.locator(".lib-text").textContent(), input.query);
   await observer.close();
   await paste("受限项", input.notice + "\n\n" + input.query);
@@ -113,7 +113,7 @@ async function before() {
 
 async function after() {
   await item("待核对记录").waitFor();
-  await page.locator(".lib-text").waitFor();
+  await page.locator(".lib-text").waitFor({ state: "attached" });
   assert.equal(await page.locator(".lib-text").textContent(), input.body);
   await capture("pending");
   await tab("准备中").click();
@@ -162,7 +162,7 @@ async function after() {
   await capture("task");
   await button("生成暂存预览").click();
   await item("document").waitFor();
-  await page.locator(".lib-text").waitFor();
+  await page.locator(".lib-text").waitFor({ state: "attached" });
   assert.equal(await page.locator(".lib-text").textContent(), input.body);
   await capture("delivered");
   await add();
@@ -170,7 +170,7 @@ async function after() {
   await page.locator(".lib-add input[type=file]").setInputFiles(input.manual);
   await button("生成暂存预览").click();
   await item("manual.md").waitFor();
-  await page.locator(".lib-text").waitFor();
+  await page.locator(".lib-text").waitFor({ state: "attached" });
   assert.equal(await page.locator(".lib-text").textContent(), await readFile(input.manual, "utf8"));
   await capture("manual");
   await page.setViewportSize({ width: 980, height: 800 });
@@ -180,9 +180,25 @@ async function after() {
 }
 
 async function revision(expected) {
-  const blocks = page.locator(".lib-revision .lib-block pre");
-  await blocks.first().waitFor();
-  const content = (await blocks.allTextContents()).map((part) => part.trim()).join("\n\n");
+  const blocks = page.locator(".lib-revision .lib-block .lib-original");
+  const parts = [];
+  await blocks.first().waitFor({ state: "attached" });
+  while (await page.locator(".lib-prev").count()) {
+    const old = await page.locator(".lib-revision .lib-block").first().getAttribute("id");
+    await page.locator(".lib-prev").click();
+    await page.locator("#" + old).waitFor({ state: "detached" });
+    await blocks.first().waitFor({ state: "attached" });
+  }
+  for (;;) {
+    await blocks.first().waitFor({ state: "attached" });
+    parts.push(...await blocks.allTextContents());
+    const next = page.locator(".lib-next");
+    if (!await next.count() || await next.isDisabled()) break;
+    const old = await page.locator(".lib-revision .lib-block").first().getAttribute("id");
+    await next.click();
+    await page.locator("#" + old).waitFor({ state: "detached" });
+  }
+  const content = parts.map((part) => part.trim()).join("\n\n");
   assert.equal(content, expected.trim());
   const id = await page.locator(".lib-revision select").inputValue();
   assert.match(id, /^[a-f0-9]{32}$/u);
@@ -344,15 +360,118 @@ async function removeSource() {
   console.log("取消后 A 仍在，随后删除两版 A，B 仍可回读");
 }
 
+async function reader() {
+  const outside = [];
+  const pages = [];
+  await context.route("**/*", async (route) => {
+    const address = new URL(route.request().url());
+    if (["https:", "http:"].includes(address.protocol) && address.origin !== new URL(url).origin) {
+      outside.push(route.request().resourceType());
+      return route.abort();
+    }
+    if (address.pathname.endsWith("/blocks")) pages.push(address.searchParams.has("around"));
+    return route.continue();
+  });
+  const marked = "e\u0301 与 👩🏽‍💻";
+  const label = "读数与误差";
+  const before = Array.from({ length: 104 }, (_, n) => "第 " + String(n + 1) + " 组记录");
+  const targetText = "区间核对 **" + marked + "**，保留原始字节。";
+  const parts = ["# " + label, ...before, "# " + label, targetText,
+    "| 仪器 | 读数 |\n|---|---|\n| 甲 | 12 |",
+    "<table><tr><td>复测</td><td>13</td></tr></table>",
+    "误差为 $x^2$。", "    a = 1\n      b = 2",
+    "![曲线图](https://example.invalid/figure.png)", "记录说明[^1]", "[^1]: 仅供复核。",
+    "# 附录", ...before];
+  const body = parts.join("\n\n");
+  await paste(label, body);
+  await page.locator(".lib-detail .lib-render table").first().waitFor();
+  assert.equal(new URL(page.url()).pathname, "/");
+  const saved = page.waitForResponse("**/library-import");
+  await button("选择录入方式").click();
+  await button("确认录入").click();
+  const receipt = await (await saved).json();
+  await page.locator(".lib-revision .lib-block").first().waitFor();
+  const path = new URL(page.url()).pathname;
+  assert.ok(path.endsWith("/sources/" + receipt.source_id + "/revisions/" + receipt.revision_id));
+  const response = await page.request.get(input.target + "/api/v1/sources/" + receipt.source_id +
+    "/revisions/" + receipt.revision_id + "/blocks?limit=100", {
+    headers: { Authorization: "Bearer " + input.testIdentity },
+  });
+  const cursor = (await response.json()).next_cursor;
+  const middle = await page.request.get(input.target + "/api/v1/sources/" + receipt.source_id +
+    "/revisions/" + receipt.revision_id + "/blocks?limit=100&cursor=" + cursor, {
+    headers: { Authorization: "Bearer " + input.testIdentity },
+  });
+  const target = (await middle.json()).blocks.find((b) => b.text.trim() === targetText);
+  assert.ok(target);
+  const selector = "#block-" + target.block_id;
+  const deep = new URL(path + selector, url).href;
+  pages.length = 0;
+  await page.goto(deep);
+  const block = page.locator(selector);
+  await block.waitFor();
+  await page.reload();
+  await block.waitFor();
+  await page.waitForFunction((key) => document.activeElement?.id === key, selector.slice(1));
+  assert.ok(pages.length >= 2 && pages.every(Boolean));
+  const doc = page.locator(".lib-revision");
+  await doc.locator(".katex").first().waitFor();
+  assert.equal(await doc.locator(".lib-render table").count(), 2);
+  assert.ok((await doc.locator(".lib-render").allTextContents()).join("").includes("  b = 2"));
+  await doc.locator(".lib-placeholder").first().waitFor();
+  assert.ok((await doc.locator(".lib-render").allTextContents()).join("").includes("仅供复核"));
+  await block.locator("strong").first().evaluate((node) => {
+    const range = document.createRange();
+    const text = document.createTreeWalker(node, NodeFilter.SHOW_TEXT).nextNode();
+    range.setStart(text, 0);
+    range.setEnd(text, text.length);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  const panel = page.locator(".lib-selection");
+  await panel.waitFor();
+  assert.equal(await panel.locator("pre").textContent(), marked);
+  const lo = Buffer.byteLength(body.slice(0, body.indexOf(marked)));
+  const hi = lo + Buffer.byteLength(marked);
+  assert.ok((await panel.textContent()).includes("[" + lo + ", " + hi + ")"));
+  assert.equal(Buffer.from(body).subarray(lo, hi).toString(), marked);
+  await capture("reader-wide");
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.ok(await block.locator(".lib-render").evaluate((el) => el.clientWidth >= 260));
+  await capture("reader-narrow");
+  // 刻意把端点放入一个组合字素内部，不能给出虚假的精确定位。
+  await block.locator("strong").first().evaluate((node) => {
+    const text = document.createTreeWalker(node, NodeFilter.SHOW_TEXT).nextNode();
+    getSelection().setBaseAndExtent(text, 1, text, text.length);
+  });
+  await panel.locator(".lib-warning").waitFor();
+  assert.equal((await panel.locator("pre").textContent()).trim(), targetText);
+  await panel.locator("button").click();
+  await page.setViewportSize({ width: 1440, height: 980 });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await block.getByRole("button", { name: "复制块链接" }).press("Enter");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), deep);
+  await page.locator(".lib-next").press("Enter");
+  await block.waitFor({ state: "detached" });
+  await page.locator(".lib-prev").waitFor();
+  await page.goBack();
+  await block.waitFor();
+  assert.equal(page.url(), deep);
+  assert.deepEqual(outside, []);
+  console.log("长文回读", { lo, hi, pages: pages.length, external: outside.length });
+}
+
 try {
-  if (input.phase === "after") {
+  if (input.phase === "after" || input.phase === "reader") {
     // 原生截图命令使用全新未登录实例，另保存上述真实登录界面。
     await promisify(execFile)(process.execPath, [
       "scripts/screenshot.js", url, join(input.output, "screenshots/current.png"),
     ], { timeout: 38_000 });
   }
   await login();
-  if (input.phase === "before") await before();
+  if (input.phase === "reader") await reader();
+  else if (input.phase === "before") await before();
   else if (input.phase === "after") await after();
   else if (input.phase === "admission") await admission();
   else if (input.phase === "append") await append();

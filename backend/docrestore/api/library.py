@@ -266,11 +266,11 @@ async def source_info(source: str, session: Session) -> dict[str, object]:
 @router.get("/sources/{source}/revisions/{revision}/blocks")
 async def read_blocks(
     source: str, revision: str, session: Session, block_id: str | None = None,
-    cursor: str | None = None, limit: PageSize = 25,
+    cursor: str | None = None, limit: PageSize = 25, around: str | None = None,
 ) -> dict[str, object]:
     return await session.store.run(
         sources.blocks, session.store, session.principal, source, revision,
-        block_id, cursor, limit,
+        block_id, cursor, limit, around,
     )
 
 

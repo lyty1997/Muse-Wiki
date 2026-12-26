@@ -14,6 +14,7 @@ import { issues } from "./issues";
 import { AdmissionForm } from "./AdmissionForm";
 import { DAY_MS, nextCheck, now, onResume, remainingMs, until, type Instant } from "./stageTime";
 import { useReadingError } from "./useReadingError";
+import { Reader, SelectionPanel } from "./Reader";
 
 export type StageDecision = Admission | (Pick<Admission, "item" | "key"> & { readonly discard: true });
 
@@ -34,7 +35,9 @@ function Draft({ item }: { readonly item: Preview }): React.JSX.Element {
   const notes = issues(item, t);
   const [failure, setFailure] = useState<string>();
   const [ordinal, setOrdinal] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
   const unit = item.units[ordinal];
+  const plain = item.state === "isolated" || item.format === "txt" || item.format === "code";
   return (
     <div className="lib-stack">
       {item.state === "isolated" ? (
@@ -62,7 +65,19 @@ function Draft({ item }: { readonly item: Preview }): React.JSX.Element {
           ))}
         </select>
       )}
-      <pre className="lib-text" tabIndex={0}>{unit?.text}</pre>
+      {unit && <div ref={root} key={item.snapshot + "-" + String(ordinal)}>
+        <SelectionPanel root={root} blocks={[{
+          id: String(unit.ordinal), text: unit.text, unit: unit.name ?? "", start: 0,
+          end: new TextEncoder().encode(unit.text).length,
+        }]} />
+        <div className="lib-stage-body">
+          <Reader context={item} assets={item.state === "isolated" ? [] : unit.assets.filter((a) => a.retainable)}
+            plain={plain}
+            text={unit.text} evidence={String(unit.ordinal)} />
+        </div>
+        {!plain && <details><summary>{t("library.raw")}</summary>
+          <pre className="lib-text" tabIndex={0}>{unit.text}</pre></details>}
+      </div>}
       {unit?.assets.map((asset) => (
         <div className="lib-row lib-asset" key={asset.ref.id}>
           <span>{t("library." + asset.ref.role)} · {asset.name}</span>

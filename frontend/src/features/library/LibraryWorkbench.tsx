@@ -15,6 +15,7 @@ import { admit, deleteSource, type Removal, type Target } from "../../api/revisi
 import { useTranslation, type TranslationFn } from "../../i18n";
 import { AddMaterial, type RegistrationFailure } from "./AddMaterial";
 import { Archive, type ArchiveSelection } from "./Archive";
+import { navigateReader, parseRoute, type ReadingTarget } from "./readingRoute";
 import type { BackupState } from "./LibraryBackup";
 import { StageDetail, type StageDecision } from "./StageDetail";
 import { currentPage, stagePage, watchPage, type TimedPage } from "./stageTime";
@@ -376,10 +377,11 @@ function Inbox({ view, change, libraryId, submit, decisions, onNavigate, removin
 export function LibraryWorkbench({ libraryId, taskId, open = true }: Props): React.JSX.Element | undefined {
   const { t } = useTranslation();
   const [adding, setAdding] = useState(false);
-  const [target, setTarget] = useState<ArchiveSelection>();
+  const initial = parseRoute(libraryId);
+  const [target, setTarget] = useState<ArchiveSelection | undefined>(initial === "invalid" ? "list" : initial);
   const archive = target !== undefined;
   const [message, setMessage] = useState("");
-  const [blocked, setBlocked] = useState<string>();
+  const [blocked, setBlocked] = useState<string | undefined>(initial === "invalid" ? "LIBRARY_ID_MISMATCH" : undefined);
   const [failures, setFailures] = useState<PendingRegistration[]>([]);
   const [decisions, setDecisions] = useState<PendingDecision[]>([]);
   const [removals, setRemovals] = useState<PendingRemoval[]>([]);
@@ -391,15 +393,33 @@ export function LibraryWorkbench({ libraryId, taskId, open = true }: Props): Rea
   const interaction = useRef(0);
   const interacted = (): void => { interaction.current++; };
   useEffect(() => { interaction.current++; }, [open]);
+  useEffect(() => {
+    const restore = (): void => {
+      const route = parseRoute(libraryId);
+      interaction.current++;
+      setAdding(false);
+      setBlocked(route === "invalid" ? "LIBRARY_ID_MISMATCH" : undefined);
+      setTarget(route === "invalid" ? "list" : route);
+      setMessage("");
+    };
+    globalThis.addEventListener("popstate", restore);
+    return () => { globalThis.removeEventListener("popstate", restore); };
+  }, [libraryId]);
+  function openRevision(next: ReadingTarget): void {
+    navigateReader(libraryId, next);
+    setTarget(next);
+  }
   const change = useCallback((group: Group, note: string, stage?: string) => {
+    if (location.pathname.startsWith("/library/")) navigateReader(libraryId);
     setBlocked(undefined);
     setMessage(note);
     setTarget(undefined);
     setView((old) => ({ group, stage, revision: old.revision + 1 }));
-  }, []);
+  }, [libraryId]);
 
   function track(ids: string[]): void {
     interacted();
+    if (location.pathname.startsWith("/library/")) navigateReader(libraryId);
     setBlocked(undefined);
     setTarget(undefined);
     setView((old) => ({
@@ -443,6 +463,10 @@ export function LibraryWorkbench({ libraryId, taskId, open = true }: Props): Rea
   }
 
   function removed(result: Removal): void {
+    const route = parseRoute(libraryId);
+    if (route && route !== "invalid" && route.source_id === result.source_id) {
+      history.replaceState({}, "", "/#library");
+    }
     setTarget((current) => typeof current === "object" && current.source_id === result.source_id ?
       "first" : current);
     setArchiveVersion((version) => version + 1);
@@ -499,7 +523,7 @@ export function LibraryWorkbench({ libraryId, taskId, open = true }: Props): Rea
         const note = t(receipt.reused ? "library.reused" : "library.saved");
         if (started === interaction.current) {
           setBlocked(undefined);
-          setTarget(receipt);
+          openRevision(receipt);
           setArchiveVersion((version) => version + 1);
           setMessage(note);
         } else late(note);
@@ -584,14 +608,17 @@ export function LibraryWorkbench({ libraryId, taskId, open = true }: Props): Rea
         <button type="button" onClick={() => {
           interacted();
           // 已消失的固定版不能反复请求，也不能默认为用户打开别的资料。
-          if (archive && blocked === "LIBRARY_NOT_FOUND") setTarget("list");
+          if (archive && (blocked === "LIBRARY_NOT_FOUND" || blocked === "LIBRARY_ID_MISMATCH")) {
+            setTarget("list");
+            history.replaceState({}, "", "/#library");
+          }
           setBlocked(undefined);
         }}>{t("library.refresh")}</button>
       </div> : <StopReading.Provider value={setBlocked}>
         {archive ? <Archive version={archiveVersion} target={target} libraryId={libraryId}
           backup={backup} updateBackup={setBackup} onAction={interacted}
           changed={removed} remove={remove} removing={removing}
-          navigate={(next) => { interacted(); setTarget(next); setMessage(""); }} /> :
+          navigate={(next) => { interacted(); openRevision(next); setMessage(""); }} /> :
         <Inbox key={view.revision} view={view} change={change} libraryId={libraryId} removing={removing}
           decisions={decisions} submit={submit} onNavigate={interacted} />}
       </StopReading.Provider>)}
