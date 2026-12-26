@@ -42,8 +42,8 @@ import aiofiles
 
 from docrestore.models import MergedDocument, PageOCR, Region
 from docrestore.output.markdown_refs import (
-    iter_page_markers, literal_ranges, page_marker_names, registered_page_names,
-    rendered_image_matches, unique_marker_ranges,
+    definition_delimiters, iter_page_markers, literal_ranges, page_marker_names,
+    registered_page_names, rendered_image_matches, unique_marker_ranges,
 )
 from docrestore.pipeline.config import OutputConfig
 from docrestore.privacy.aliases import display_aliases, source_aliases
@@ -85,13 +85,25 @@ _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff",
                    ".webp", ".avif", ".svg"}
 
 
+def _reference_crops(text: str, start: int) -> Iterator[re.Match[str]]:
+    """目录名可含空格和方括号，只在真正的定义起点匹配，避免吞掉后续目标。"""
+    if _REFERENCE_IMAGE_RE.search(text, start) is None:
+        return
+    for pos in definition_delimiters(text):
+        if pos >= start and (match := _REFERENCE_IMAGE_RE.match(text, pos)):
+            yield match
+
+
+def _crop_candidates(text: str, start: int = 0) -> Iterator[re.Match[str]]:
+    return merge(
+        _OCR_LINK_TARGET.finditer(text, start), _HTML_IMAGE_RE.finditer(text, start),
+        _reference_crops(text, start), key=lambda m: m.start(),
+    )
+
+
 def _image_matches(markdown: str) -> Iterator[re.Match[str]]:
     """候选只含图片结构与目标，标题、图注照常参加正文检查。"""
-    matches = merge(
-        _OCR_LINK_TARGET.finditer(markdown), _HTML_IMAGE_RE.finditer(markdown),
-        _REFERENCE_IMAGE_RE.finditer(markdown), key=lambda m: m.start(),
-    )
-    return rendered_image_matches(markdown, matches)
+    return rendered_image_matches(markdown, _crop_candidates(markdown))
 
 
 class PageReferences:
@@ -195,11 +207,10 @@ class PageReferences:
             return ()
         # 这里也会检查尚未核实的模型输出。重名行全部按正文检查，不豁免任何一个。
         ranges = unique_marker_ranges(text, self.source_names, start)
-        for pattern in (_OCR_LINK_TARGET, _HTML_IMAGE_RE, _REFERENCE_IMAGE_RE):
-            ranges.extend(m.span() for m in pattern.finditer(text, start)
-                          if m["stem"] and m["raw"] in self._crop_sources.get(
-                              m["stem"] + "_OCR", {},
-                          ))
+        ranges.extend(m.span() for m in _crop_candidates(text, start)
+                      if m["stem"] and m["raw"] in self._crop_sources.get(
+                          m["stem"] + "_OCR", {},
+                      ))
         return tuple(sorted(ranges))
 
     def original_markers(self, text: str) -> str:

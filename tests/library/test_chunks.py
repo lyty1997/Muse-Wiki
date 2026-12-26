@@ -17,9 +17,14 @@ from docrestore.library.chunks import (
     LIMIT, TARGET, Manifest, Provenance, Root, build_manifest, totals,
 )
 from docrestore.library import removals
-from docrestore.library.contracts import LibraryError, Principal, new_id
+from docrestore.library.contracts import LibraryError, Principal, digest, new_id
 from docrestore.library.schema import connect
 from docrestore.library.store import Store
+from docrestore.models import PageOCR
+from docrestore.output.markdown_refs import placed_images
+from docrestore.output.renderer import Renderer
+from docrestore.pipeline.config import DedupConfig
+from docrestore.processing.dedup import IncrementalMerger, PageDeduplicator
 from scripts.wiki_c0 import figure, source
 
 from .admit_support import Json, admit, read
@@ -214,6 +219,570 @@ async def test_figures(
     for image, row in zip(result.figures, [*rows, extra], strict=True):
         assert body.encode()[image.start:image.end].decode() == row[row.index("!"):]
     assert extra not in result.chunks[0].text
+
+
+@pytest.mark.parametrize(("prefix", "literal"), [
+    ("试验A<B且C>D。", True), (r"\<span hidden>", True),
+    ("<https://example.invalid>", True),
+    ('<picture><source hidden srcset="x"></picture>', False),
+    ("<col hidden>", False),
+])
+async def test_visible_markdown(
+    desk: AsyncClient, store: Store, owner: Principal, prefix: str, literal: bool,
+) -> None:
+    tail = new_id()
+    text = f"{prefix}\n\n{tail}"
+    saved = await admit(desk, store, await prepare(desk, pasted(text)))
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    visible = "\n".join(c.text for c in result.chunks)
+    assert tail in visible
+    assert (prefix in visible) == literal
+
+
+async def test_hidden_void_images(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name = "images/a.png"
+    (fx.sample.result.parent / name).write_bytes(figure(4, 1))
+    hidden = new_id()
+    tail = new_id()
+    rows = [f'<img {attr} alt="{hidden}" src="{name}">' for attr in (
+        "hidden", 'aria-hidden="true"', 'style="display:none"',
+    )]
+    rows += [
+        f"<div hidden>{rows[0]}{hidden}</div>",
+        f'> <img\n> hidden alt="{hidden}" src="{name}">',
+        f'<img alt="{tail}" src="{name}">', tail,
+    ]
+    text = "\n\n".join(rows)
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    saved = await admit(desk, store, await prepare(desk, fx.request().model_dump()))
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    image, = result.figures
+    assert image.caption == tail
+    assert image.attachment
+    assert text.encode()[image.start:image.end].decode() == rows[-2]
+    assert any(tail in c.text for c in result.chunks)
+    assert all(hidden not in c.text for c in result.chunks)
+
+
+@pytest.mark.parametrize(("prefix", "tag"), [("> 可见", "span"), ("> > ", "div")])
+async def test_quoted_multiline_html(
+    desk: AsyncClient, store: Store, owner: Principal, prefix: str, tag: str,
+) -> None:
+    hidden, tail = new_id(), new_id()
+    quote = "> " * prefix.count(">")
+    text = f"{prefix}<{tag}\r\n{quote}hidden>{hidden}</{tag}>{tail}"
+    saved = await admit(desk, store, await prepare(desk, pasted(text)))
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    visible = "\n".join(c.text for c in result.chunks)
+    assert hidden not in visible
+    assert tail in visible
+
+
+@pytest.mark.parametrize("keep", [True, False])
+async def test_cross_chapter_image_reference(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, keep: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name = "images/a&amp;.png"
+    (fx.sample.result.parent / name).write_bytes(figure(4, 1))
+    other = "images/a&.png"
+    (fx.sample.result.parent / other).write_bytes(figure(4, 2))
+    refs = [
+        "![示例][图　例]", "![缺][另]", "![外][站]",
+        "![同][图\u00a0例]", "![异][图 例]", "![空][无]",
+        f"![y]({other})",
+    ]
+    first = f"    😀 {' '.join(refs)} 后文"
+    text = (
+        f"1. 首段\n\n{first}\n\n# 第二章\n\n[图　例]: images/a&amp;amp;.png\n"
+        f"[图 例]: {other}\n[图\u00a0例]: images/a&amp;amp;.png\n"
+        "[另]: images/b.png\n[站]: https://example.invalid/x.png\n[无]: <>"
+    )
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    item = await prepare(desk, fx.request().model_dump())
+    saved = await admit(desk, store, item, keep=keep)
+    page = await read(desk, saved, around="first")
+    head, block = page["blocks"]
+    assert "image_nodes" not in head
+    assert block["text"] == first
+    assert block["kind"] == "paragraph"
+    anchors = {a["anchor_id"]: a["detail"]["name"] for a in block["anchors"]
+               if a["kind"] == "attachment"}
+    assert set(anchors.values()) == ({name, other} if keep else set())
+    nodes = block["image_nodes"]
+    if keep:
+        # 同名同一行也要保持原文顺序，不能重复指向最后一个锚点。
+        assert list(anchors.values()) == [name, name, other, other]
+        assert [n["anchor_id"] for n in nodes if "anchor_id" in n] == list(anchors)
+    for node, ref in zip(nodes, refs, strict=True):
+        raw = text.encode()[node["start"]:node["end"]]
+        assert raw.decode() == ref
+        assert node["alt"] == ref[2:ref.index("]")]
+        if keep and ref in (refs[0], refs[3], refs[4], refs[6]):
+            expected = other if ref in (refs[4], refs[6]) else name
+            assert anchors[node["anchor_id"]] == expected
+        else:
+            assert set(node) == {"start", "end", "alt"}
+    single = await read(desk, saved, block_id=block["block_id"])
+    assert single["blocks"] == [block]
+    result = build(store, owner, saved)
+    assets = {a["name"]: a["ref"]["id"] for a in page["units"][0]["assets"]}
+    for node in nodes:
+        if "anchor_id" in node:
+            image, = [f for f in result.figures if f.start == node["start"]]
+            assert image.end == node["end"]
+            assert image.attachment == assets[anchors[node["anchor_id"]]]
+    if not keep:
+        assert all(f.attachment is None for f in result.figures)
+
+
+@pytest.mark.parametrize("syntax", [
+    "(images/a.png)", "[图 例]", "[图　例]",
+])
+async def test_only_visible_alt_becomes_caption(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, syntax: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name = "images/a.png"
+    (fx.sample.result.parent / name).write_bytes(figure(4, 1))
+    secret = new_id()
+    alt = f"图<!--{secret}--><span hidden>{secret}</span>**注**"
+    text = f"![{alt}]{syntax} 后文\n\n[图 例]: {name}"
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    saved = await admit(desk, store, await prepare(desk, fx.request().model_dump()))
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    visible = "".join(c.text for c in result.chunks)
+    assert "后文" in visible
+    assert secret not in visible
+    page = await read(desk, saved)
+    nodes = page["blocks"][0].get("image_nodes", [])
+    if syntax == "[图　例]":
+        assert not result.figures
+        assert not nodes
+    else:
+        image, = result.figures
+        assert image.caption == "图注"
+        assert image.attachment
+        assert [n["alt"] for n in nodes] == [image.caption]
+
+
+async def test_unavailable_image_still_owns_its_alt_and_hidden_text(
+    desk: AsyncClient, store: Store, owner: Principal,
+) -> None:
+    secret = new_id()
+    alt = f"示例 `<span>` &amp; \\<字面量><!--{secret}--><span hidden>{secret}</span>"
+    refs = [f"![{alt}]{suffix}" for suffix in ("()", "(<>)", "[空]")]
+    text = " ".join(refs) + " 尾\n\n[空]: <>"
+    preview = await prepare(desk, pasted(text))
+    saved = await admit(desk, store, preview)
+    page = await read(desk, saved)
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    assert all(secret not in c.text for c in result.chunks)
+    assert [f.reason for f in result.figures] == ["UNAVAILABLE"] * len(refs)
+    nodes = page["blocks"][0]["image_nodes"]
+    assert len(nodes) == len(refs)
+    assert preview["units"][0]["image_alts"] == nodes
+    for node, image in zip(nodes, result.figures, strict=True):
+        assert node["alt"] == image.caption == "示例 <span> & <字面量>"
+        assert "anchor_id" not in node
+
+
+@pytest.mark.parametrize("attribute", [
+    "hidden", 'aria-hidden="true"', 'style="display:none"',
+])
+async def test_hidden_and_visible_occurrences_share_one_asset(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, attribute: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name = "images/a.png"
+    (fx.sample.result.parent / name).write_bytes(figure(4, 1))
+    hidden = f"<span\n> {attribute}>![x][图] ![内]({name})</span>"
+    text = f"> 😀可见{hidden}尾 ![y][图]\n\n[图]: {name}"
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    preview = await prepare(desk, fx.request().model_dump())
+    saved = await admit(desk, store, preview)
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    image, = result.figures
+    assert image.caption == "y"
+    assert image.attachment
+    page = await read(desk, saved)
+    block = page["blocks"][0]
+    anchors = [a["anchor_id"] for a in block["anchors"] if a["kind"] == "attachment"]
+    assert block["image_nodes"] == [{
+        "alt": "y", "start": image.start, "end": image.end, "anchor_id": anchors[-1],
+    }]
+    span, = block["hidden_ranges"]
+    assert text.encode()[span["start"]:span["end"]].decode() == hidden
+    first, definition = preview["units"][0]["hidden_ranges"]
+    assert first == span
+    assert text.encode()[definition["start"]:definition["end"]].decode() == (
+        text.splitlines()[-1]
+    )
+
+
+async def test_whitespace_labels_and_indented_html_in_one_unit(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    for i, name in enumerate(("images/a.png", "images/b.png")):
+        (fx.sample.result.parent / name).write_bytes(figure(4, i + 1))
+    text = (
+        '1. 首段\n\n    <img alt="y" src="images/b.png">\n\n'
+        '![甲][　] ![乙][\u00a0] 尾\n\n[　]: images/a.png\n[\u00a0]: images/b.png'
+    )
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    saved = await admit(desk, store, await prepare(desk, fx.request().model_dump()))
+    page = await read(desk, saved)
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    assert page["blocks"][1]["kind"] == "html_block"
+    assert [f.caption for f in result.figures] == ["y", "甲", "乙"]
+    ids = {a["name"]: a["ref"]["id"] for a in page["units"][0]["assets"]}
+    assert [f.attachment for f in result.figures] == [
+        ids[f"images/{key}.png"] for key in "bab"
+    ]
+    assert [n["alt"] for n in page["blocks"][2]["image_nodes"]] == ["甲", "乙"]
+    assert all("images/" not in c.text for c in result.chunks)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("form", ["normal", "bom", "note"])
+async def test_merged_page_bytes_match_reader_and_manifest_in_both_orders(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, reverse: bool, form: str,
+) -> None:
+    """逐页复用同一文件名，按输入图像的摘要验证最终附件，不能靠数量或路径判断。"""
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    root = fx.sample.result.parent
+    names = ["alpha", "beta"]
+    if reverse:
+        names.reverse()
+    pages = []
+    expected = []
+    for name in names:
+        crop = root / f"{name}_OCR/images/0.png"
+        crop.parent.mkdir(parents=True)
+        crop.write_bytes(figure(4, 1 if name == "alpha" else 2))
+        expected.append(digest(crop.read_bytes()))
+        body = f"{name}\n\n![图　例][]\n\n[图　例]: images/0.png"
+        if form == "bom":
+            body = "\ufeff[图　例]: images/0.png\r\n\r\n![图　例][]"
+        elif form == "note":
+            body = (f"[^{name}]: {name}\n\n    ![图<!--备注-->][图　例]"
+                    "\n\n[图　例]: images/0.png")
+        pages.append(PageOCR(Path(name + ".png"), (1, 1), body))
+    stream = IncrementalMerger(DedupConfig())
+    for page in pages:
+        stream.add_page(page)
+    batch = PageDeduplicator(DedupConfig()).merge_all_pages(pages)
+    assert stream.get_markdown() == batch.markdown
+    text, _ = Renderer.resolve_images(batch.markdown, root)
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    saved = await admit(desk, store, await prepare(desk, fx.request().model_dump()))
+    page_data = await read(desk, saved)
+    assets = {a["name"]: a["ref"] for a in page_data["units"][0]["assets"]}
+    targets = {
+        a["anchor_id"]: assets[a["detail"]["name"]]
+        for b in page_data["blocks"] for a in b["anchors"] if a["kind"] == "attachment"
+    }
+    refs = [targets[n["anchor_id"]]
+            for b in page_data["blocks"] for n in b.get("image_nodes", [])]
+    assert [ref["sha256"] for ref in refs] == expected
+    manifest = build(store, owner, saved)
+    await verify(desk, saved, manifest)
+    assert [f.attachment for f in manifest.figures] == [ref["id"] for ref in refs]
+
+
+async def test_cross_block_hidden_image_on_single_block_read(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name = "images/a.png"
+    (fx.sample.result.parent / name).write_bytes(figure(4, 1))
+    inside = f"![内][图] ![直]({name})"
+    text = f"<div hidden>\n\n{inside}\n\n</div>\n\n![外][图]\n\n[图]: {name}"
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    saved = await admit(desk, store, await prepare(desk, fx.request().model_dump()))
+    page = await read(desk, saved)
+    block, = [b for b in page["blocks"] if b["text"] == inside]
+    single = await read(desk, saved, block_id=block["block_id"])
+    assert single["blocks"] == [block]
+    assert "image_nodes" not in block
+    assert block["hidden_ranges"] == [
+        {"start": block["span"]["start"], "end": block["span"]["end"]},
+    ]
+    image, = build(store, owner, saved).figures
+    assert image.caption == "外"
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("\ufeff首😀", ""), ("> 首😀", ""), ("1. 首😀", ""),
+    ("| 表头 |\r\n|---|\r\n| 首😀", " |"), ("[^n]: ", ""),
+    ("[^n]: 首\r\n\r\n    次段😀", ""),
+    ("[^n]: 首\r\n\r\n\t次段😀", ""),
+    ("> - [^n]: 首\r\n>\r\n>       次段😀", ""),
+    ("- > [^n]: 首\r\n  >\r\n  >     次段😀", ""),
+])
+@pytest.mark.parametrize("syntax", ["direct", "reference", "html"])
+async def test_reader_and_chunks_agree_on_occurrence(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, syntax: str, before: str, after: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name, caption, secret, tail = "images/a.png", "图😀", new_id(), "尾😀"
+    content = figure(4, 1)
+    (fx.sample.result.parent / name).write_bytes(content)
+    if syntax == "html":
+        visible = f'<img alt="{caption}" src="{name}">'
+        hidden = f'<img hidden alt="{secret}" src="{name}">'
+    else:
+        target = "[图　例]" if syntax == "reference" else f"({name})"
+        visible = f"![{caption}<!--{secret}-->]{target}"
+        hidden = f"<span hidden>{visible}</span>"
+    text = (f"{before}{hidden}{tail}{visible}{after}\r\n\r\n"
+            f"[图　例]: {name}\r\n\r\n引用[^n]")
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    preview = await prepare(desk, fx.request().model_dump())
+    unit = preview["units"][0]
+    data = unit["text"].encode()
+    staged, = unit["image_alts"]
+    span, definition = unit["hidden_ranges"]
+    assert data[definition["start"]:definition["end"]].decode() == text.splitlines()[-3]
+    assert data[span["start"]:span["end"]].decode() == hidden
+    assert data[span["end"]:staged["start"]].decode() == tail
+    assert data[staged["start"]:staged["end"]].decode() == visible
+    stage_asset, = [a for a in unit["assets"] if a["name"] == name]
+    assert staged["asset_id"] == stage_asset["ref"]["id"]
+    assert stage_asset["ref"]["sha256"] == digest(content)
+    saved = await admit(desk, store, preview)
+    page = await read(desk, saved)
+    block, = [b for b in page["blocks"] if b.get("image_nodes")]
+    fixed, = block["image_nodes"]
+    assert block["hidden_ranges"] == [span]
+    assert block["text"].encode() == data[block["span"]["start"]:block["span"]["end"]]
+    anchors = [a for a in block["anchors"] if a["kind"] == "attachment"]
+    assert len(anchors) == 2
+    assert fixed["anchor_id"] == anchors[-1]["anchor_id"]
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    image, = result.figures
+    assert image.attachment
+    assert image.block == block["block_id"]
+    assert image.caption == staged["alt"] == fixed["alt"] == caption
+    assert image.start == staged["start"] == fixed["start"]
+    assert image.end == staged["end"] == fixed["end"]
+    asset, = [a for a in page["units"][0]["assets"] if a["name"] == name]
+    assert asset["ref"]["id"] == image.attachment
+    assert asset["ref"]["sha256"] == digest(content)
+    chunks = "".join(c.text for c in result.chunks)
+    assert tail in chunks
+    assert not any(x in chunks for x in (secret, caption, name))
+
+
+@pytest.mark.parametrize("space", [" ", "　", "\u00a0"])
+async def test_footnote_body_cannot_become_reference_destination(
+    desk: AsyncClient, store: Store, owner: Principal, space: str,
+) -> None:
+    secret = new_id()
+    caption, tail = "图", "正文尾"
+    label = f"[图{space}例]"
+    src = f"![{caption}<!--{secret}-->]{label}"
+    note = f"[^n]: {src}"
+    other = f"[^a]: 注<!--{secret}-->{tail}"
+    text = f"{note}\n\n{label}: images/a.png\n\n{other}\n\n引用[^n]"
+    preview = await prepare(desk, pasted(text))
+    saved = await admit(desk, store, preview)
+    page = await read(desk, saved)
+    notes = [b for b in page["blocks"] if b["kind"] == "footnote"]
+    assert [b["text"] for b in notes] == [note, other]
+    assert notes[0]["image_nodes"] == preview["units"][0]["image_alts"]
+    definition, comment = preview["units"][0]["hidden_ranges"]
+    assert text.encode()[definition["start"]:definition["end"]].decode() == (
+        text.splitlines()[2]
+    )
+    assert notes[1]["hidden_ranges"] == [comment]
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    image, = result.figures
+    assert image.caption == caption
+    assert image.reason == "UNAVAILABLE"
+    assert text.encode()[image.start:image.end].decode() == src
+    chunks = "".join(c.text for c in result.chunks)
+    assert tail in chunks
+    assert secret not in chunks
+
+
+@pytest.mark.parametrize("syntax", [
+    '<img alt="图注" src="">', '<img src=" " alt="图注">', '<img alt="图注">',
+    "![图注]()", "![图注](<>)",
+])
+async def test_empty_target_occurrence_is_not_a_delivery_image(
+    desk: AsyncClient, store: Store, owner: Principal, syntax: str,
+) -> None:
+    tail = new_id()
+    text = f"<span hidden>{syntax}</span>{tail}{syntax}"
+    assert not list(placed_images(text))
+    placed = list(placed_images(text, for_reading=True))
+    assert len(placed) == 2
+    assert all(not path for _, _, _, path, _ in placed)
+    preview = await prepare(desk, pasted(text))
+    saved = await admit(desk, store, preview)
+    page = await read(desk, saved)
+    result = build(store, owner, saved)
+    image, = result.figures
+    assert image.caption == placed[-1][-1]
+    assert image.reason == "UNAVAILABLE"
+    assert image.end == len(text.encode())
+    nodes = [{"start": image.start, "end": image.end, "alt": image.caption}]
+    assert preview["units"][0]["image_alts"] == nodes
+    assert page["blocks"][0]["image_nodes"] == nodes
+    assert "".join(c.text for c in result.chunks) == tail
+
+
+async def test_visibility_intersects_footnotes_definitions_and_tail(
+    desk: AsyncClient, store: Store, owner: Principal,
+) -> None:
+    secret, tail = new_id(), new_id()
+    inside = [f"[^n]: {secret}", f"[ref]: {secret}"]
+    text = "\n\n".join(["<div hidden>", *inside, f"{secret}</div>{tail}"])
+    preview = await prepare(desk, pasted(text))
+    saved = await admit(desk, store, preview)
+    page = await read(desk, saved)
+    assert [b["kind"] for b in page["blocks"][1:3]] == ["footnote", "text"]
+    for block in page["blocks"]:
+        span, = block["hidden_ranges"]
+        assert span["start"] == block["span"]["start"]
+        assert span["end"] == min(block["span"]["end"], len(text[:-len(tail)].encode()))
+    result = build(store, owner, saved)
+    assert "".join(c.text for c in result.chunks) == tail
+
+
+@pytest.mark.parametrize("definition", [
+    '[a]: images/a.png "备注"',
+    '> [a]: images/a.png\r\n>   "备注"',
+    '- [a]: images/a.png\r\n  "备注"',
+    '[a]: images/a.png\r\n[a]: images/b.png "备注"',
+])
+async def test_every_definition_has_source_exclusions(
+    store: Store, desk: AsyncClient, owner: Principal, definition: str,
+) -> None:
+    before, tail = "前😀", "尾😀"
+    original = f"\ufeff{before}\r\n\r\n{definition}\r\n\r\n{tail}"
+    preview = await prepare(desk, pasted(original))
+    unit = preview["units"][0]
+    # 粘贴入口保留原件，阅读坐标按已去 BOM、统一换行的阅读稿计算。
+    assert unit["assets"][0]["ref"]["sha256"] == digest(original.encode())
+    text = original.removeprefix("\ufeff").replace("\r\n", "\n")
+    assert unit["text"].encode() == text.encode()
+    saved = await admit(desk, store, preview)
+    blocks = (await read(desk, saved))["blocks"]
+    masked = [text.encode()[r["start"]:r["end"]].decode()
+              for r in unit["hidden_ranges"]]
+    assert "\n".join(masked) == definition.replace("\r\n", "\n")
+    assert masked == [b["text"] for b in blocks if b["kind"] == "text"]
+    assert unit["hidden_ranges"] == [
+        r for b in blocks for r in b.get("hidden_ranges", [])
+    ]
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    assert [p.text for c in result.chunks for p in c.parts] == [before, tail]
+
+
+@pytest.mark.parametrize("prefix", ["", "> "])
+@pytest.mark.parametrize("first", ["fence", "definition"])
+async def test_first_footnote_child_owns_its_syntax(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, first: str, prefix: str,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    example, real = "images/a.png", "images/b.png"
+    contents = [figure(4, i) for i in (1, 2)]
+    for name, data in zip([example, real], contents, strict=True):
+        (fx.sample.result.parent / name).write_bytes(data)
+    secret, tail, caption = new_id(), "尾😀", "真图"
+    sample = f"![示例]({example})"
+    if first == "fence":
+        child = f"\x60\x60\x60md\n    {sample}\n    \x60\x60\x60"
+        image = f"![{caption}]({real})"
+    else:
+        child = f'[r]: {real} "{secret}"'
+        image = f"![{caption}][r]"
+    note = f"[^n]: {child}\n\n    <span hidden>{secret}</span>{tail} {image}"
+    text = "\r\n".join(prefix + line for line in note.splitlines()) + "\r\n\r\n引用[^n]"
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    preview = await prepare(desk, fx.request().model_dump())
+    saved = await admit(desk, store, preview)
+    blocks = (await read(desk, saved))["blocks"]
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    fig, = result.figures
+    staged, = preview["units"][0]["image_alts"]
+    fixed, = [n for b in blocks for n in b.get("image_nodes", [])]
+    assert staged["alt"] == fixed["alt"] == fig.caption == caption
+    assert fig.start == staged["start"] == fixed["start"]
+    assert fig.end == staged["end"] == fixed["end"]
+    assert text.encode()[fig.start:fig.end].decode() == image
+    assert blocks[0]["kind"] == ("fence" if first == "fence" else "text")
+    actual = [a["ref"]["sha256"] for a in preview["units"][0]["assets"]
+              if a["ref"]["id"] == staged["asset_id"]]
+    assert actual == [digest(contents[1])]
+    visible = "".join(c.text for c in result.chunks)
+    assert secret not in visible
+    assert tail in visible
+    if first == "fence":
+        assert sample in visible
+    else:
+        assert real not in visible
+
+
+async def test_inline_styles_apply_to_body_and_each_occurrence(
+    store: Store, desk: AsyncClient, owner: Principal,
+) -> None:
+    secret, visible, caption = new_id(), new_id(), "图"
+    image = f'![{caption}<i style="opacity:0">{secret}</i>](images/a.png)'
+    hidden = f'<span style="opacity:0">{secret}{image}</span>'
+    normal = f'<span style="--display:none">{visible}{image}</span>'
+    table = (f'<table><tr style="visibility:collapse"><td>{secret}</td></tr>'
+             f'<tr><td>{visible}</td></tr></table>')
+    text = f"{hidden}{normal}\n\n{table}"
+    preview = await prepare(desk, pasted(text))
+    saved = await admit(desk, store, preview)
+    blocks = (await read(desk, saved))["blocks"]
+    staged, = preview["units"][0]["image_alts"]
+    fixed, = [n for b in blocks for n in b.get("image_nodes", [])]
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    fig, = result.figures
+    assert staged == fixed == {"start": fig.start, "end": fig.end, "alt": caption}
+    assert fig.caption == caption
+    assert fig.start == len(text[:text.rindex(image)].encode())
+    body = "".join(c.text for c in result.chunks)
+    assert body.count(visible) == 2
+    assert secret not in body
 
 
 async def test_hidden_and_indentation(

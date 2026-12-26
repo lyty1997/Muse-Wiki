@@ -144,7 +144,7 @@ def export_content_hash(doc_md: Path, fmt: str = "") -> str:
     if fmt in ("pdf", "docx") and b"$$" in data:
         digest.update(b"\0display-math-v2\0")
     if fmt == "pptx":
-        digest.update(b"\0markdown-slides-v2\0")
+        digest.update(b"\0markdown-slides-v5\0")
     if fmt == "xlsx" and any(c.encode() in data for c in "\x85\u2028\u2029"):
         digest.update(b"\0markdown-lines-v1\0")
     if fmt in ("pdf", "docx", "xlsx") and b"<table" in data.lower():

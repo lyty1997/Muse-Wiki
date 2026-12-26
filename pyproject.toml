@@ -42,6 +42,7 @@ dependencies = [
     "PyYAML>=6.0",
     # Wiki 长文分块使用 Unicode 扩展字素；实际版本进入分块指纹。
     "regex>=2024.11.6",
+    "tinycss2>=1.4,<2",
     "uvicorn>=0.30",
     "websockets>=12.0",
 ]
@@ -135,6 +136,7 @@ module = [
     "weasyprint", "weasyprint.*",
     "openpyxl", "openpyxl.*",
     "regex",
+    "tinycss2", "tinycss2.*",
 ]
 ignore_missing_imports = true
 

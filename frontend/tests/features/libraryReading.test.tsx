@@ -71,9 +71,34 @@ async function openArchive(listCursor = false): Promise<ReturnType<typeof render
   vi.mocked(readPage).mockResolvedValue(page("first page", listCursor ? none : "cursor"));
   const view = render(workbench(), { wrapper: LanguageProvider });
   fireEvent.click(screen.getByRole("button", { name: archive }));
-  await screen.findByText("first page");
+  await screen.findByText("first page", { selector: ".lib-render span" });
   return view;
 }
+
+it.each(["footnote", "text"])("固定版隐藏的 %s 仅在显式展开原文时可核对", async (kind) => {
+  const raw = kind === "footnote" ? "[^n]: 秘密😀" : "    [ref]: 秘密😀";
+  const current = page("first page", none);
+  current.metadata = { ...metadata, format: "markdown" };
+  const first = current.blocks[0];
+  if (!first) throw new Error("missing block");
+  const start = 12;
+  const end = start + new TextEncoder().encode(raw).length;
+  current.blocks.push({
+    ...first, text: raw, block_id: "hidden", position: 1, kind,
+    span: { start, end, first_line: 2, last_line: 2 }, hidden_ranges: [{ start, end }],
+  });
+  vi.mocked(readPage).mockResolvedValueOnce(current);
+  const { container } = await openArchive();
+  const section = container.querySelector("#block-hidden");
+  expect(section?.querySelector(".lib-render")?.textContent).toBe("");
+  const details = section?.querySelector<HTMLDetailsElement>(":scope > details");
+  const summary = details?.querySelector("summary");
+  if (!details || !summary) throw new Error("missing original");
+  expect(details.open).toBe(false);
+  fireEvent.click(summary);
+  expect(details.open).toBe(true);
+  expect(details.querySelector("pre")?.textContent).toBe(raw);
+});
 
 it.each(["removed", "uncertain", "offline"])(
   "先前发起的翻页在原件停读后返回，不得重现旧内容 %s", async (mode) => {

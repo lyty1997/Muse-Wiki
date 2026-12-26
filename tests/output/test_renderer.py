@@ -133,6 +133,9 @@ def test_only_rendered_image_references_are_bound_and_copied(
 @pytest.mark.parametrize("markup", [
     '![图](<images/7.jpg> "图题")', "![图](images/7.jpg '图题')",
     "![图][figure]\n\n[figure]: images/7.jpg", "<img src=images/7.jpg>",
+    '[^n]: ![图](images/7.jpg "标题")',
+    "[^n]:[图]:images/7.jpg\n\n    ![图][图]",
+    "> [^n]: [图]: images/7.jpg\r\n>\r\n>     ![图][图]",
     '![图](images/7.jpg)', '<img src="images/7.jpg">',
     '![图[7]](images/7.jpg)', r'![图\]7](images/7.jpg)',
     '![`]` 图](images/7.jpg)',
@@ -155,6 +158,10 @@ def test_bind_rendered_crops_across_markdown_forms(
     refs = PageReferences(private=private)
     _, key = refs.register(page)
     merged = rewrite_image_refs_to_ocr_dir(page, key)
+    if private and "[^n]" in markup:
+        (start, stop), = refs.request_ranges(merged)
+        assert merged[start:stop] in (f"]:{key}/images/0.jpg", f"]: {key}/images/0.jpg",
+                                       f"]({key}/images/0.jpg")
     final, protected = Renderer.resolve_images(merged, tmp_path, references=refs)
     published, = (tmp_path / "images").iterdir()
     assert published.read_bytes() == b"crop"

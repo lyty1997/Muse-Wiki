@@ -5,6 +5,7 @@
 
 import pytest
 
+from docrestore.output.markdown_refs import reading_markup
 from docrestore.processing.record_preservation import (
     preserves_distinct_record_fields,
     preserves_page_positions,
@@ -173,6 +174,28 @@ def test_tables_and_images_keep_mixed_reading_order_and_same_title_occurrence() 
 def test_preserves_visible_html_image(image: str) -> None:
     assert preserves_tables_and_images(image, "![图](images/a.png)")
     assert not preserves_tables_and_images(image, "![图](images/other.png)")
+
+
+@pytest.mark.parametrize(("style", "visible"), [
+    ("opacity:0", False), ("opacity:0.0%", False), ("visibility:collapse", False),
+    ("diSplay:/**/none", False), ("display:none;display:bad", False),
+    ("display:none!important;display:block", False),
+    ("display:none;display:block", True),
+    ("display:none!important;display:block !important", True),
+    ("display:block !important;display:none", True), ("opacity:0; opacity:0.1", True),
+    ("--display:none", True), ("--x:visibility:hidden", True),
+    ("--x:'a;display:none;'", True), ("/* display:none */", True),
+    ("visibility:hidden;visibility:visible;opacity:0", False),
+])
+def test_style_declarations_apply_to_preservation_and_reading(
+    style: str, visible: bool,
+) -> None:
+    source = '<img src="images/1.png">'
+    proposed = f'<span style="{style}">{source}</span>'
+    assert preserves_tables_and_images(source, proposed) is visible
+    images, ranges = reading_markup(proposed)
+    assert images[1][0].visible is visible
+    assert ranges == ([] if visible else [(0, len(proposed.encode()))])
 
 
 def test_images_and_tables_require_visible_contents_and_keep_nearby_text() -> None:

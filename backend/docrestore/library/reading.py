@@ -17,8 +17,8 @@ from markdown_it.token import Token
 from pydantic import JsonValue
 
 from docrestore.output.markdown_refs import (
-    MATH_PATTERN, configure_markdown, html_example_ranges, image_locations,
-    inline_text_ranges, rendered_tables,
+    FOOTNOTE_LABEL, MATH_PATTERN, configure_markdown, html_example_ranges,
+    image_locations, inline_text_ranges, rendered_tables,
 )
 
 from .candidate import Candidate, Format, Unit
@@ -43,10 +43,8 @@ _MARKDOWN = configure_markdown(
     MarkdownIt("commonmark", {"inline_definitions": True}).enable("table"),
 )
 _MARKDOWN.block.ruler.at("table", _table_with_rows, {"alt": ["paragraph", "reference"]})
-_NOTE_LABEL = rb"\[\^(?:[^\[\]\\\r\n]++|\\[^\r\n])++\]"
-_FOOTNOTE = re.compile(rb"^[ \t]{0,3}" + _NOTE_LABEL + rb":")
 _INLINE = re.compile(
-    MATH_PATTERN + rb"|(?P<note>" + _NOTE_LABEL + rb")|\\[\s\S]|\$\$"
+    MATH_PATTERN + rb"|(?P<note>" + FOOTNOTE_LABEL + rb")|\\[\s\S]|\$\$"
 )
 _TAG = re.compile(r"^\s*<table(?:\s|>)", re.I)
 
@@ -60,8 +58,6 @@ class Part:
 
 
 def _special(raw: bytes) -> str:
-    if _FOOTNOTE.match(raw):
-        return "footnote"
     mark = _INLINE.match(raw)
     if mark and mark.lastgroup == "display" and mark.end() == len(raw.rstrip()):
         return "formula"
@@ -74,7 +70,7 @@ def _unmapped(lines: Lines, first: int, stop: int) -> Iterator[Part]:
         span = lines.rows(row, row + 1)
         raw = lines.data[span.start:span.end]
         if raw.strip():
-            yield Part(span, "footnote" if _FOOTNOTE.match(raw) else "text")
+            yield Part(span, "text")
 
 
 def _source_spans(
@@ -114,13 +110,9 @@ def _part(lines: Lines, span: Span, tokens: list[Token], index: int) -> Part:
                     if tokens[k].type == "table_close"), len(tokens))
         return Part(span, "markdown_table", tokens=tokens[index:end])
     if kind == "definition":
-        label = token.meta.get("label", "")
-        return Part(span, "footnote" if label.startswith("^") and len(label) > 1
-                    else "text")
+        return Part(span, "text")
     if kind == "paragraph":
-        # 含空格的脚注内容常被解析为段落。inline 已去除列表或引用前缀。
-        inline = tokens[index + 1]
-        if inline.type == "inline" and _FOOTNOTE.match(inline.content.encode()):
+        if token.meta.get("footnote"):
             return Part(span, "footnote")
         return Part(span, _special(raw))
     return Part(span, kind)

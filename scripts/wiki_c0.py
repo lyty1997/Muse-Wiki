@@ -254,7 +254,7 @@ def check_anchor(anchor: Anchor, family: int, scope: str) -> None:
     if scope == "限域" and anchor.doc > 50:
         raise ValueError("锚点越界")
     data = source(family, anchor.doc).encode()
-    if (anchor.end > len(data) or not anchor.quote.strip() or
+    if (not 0 <= anchor.start < anchor.end <= len(data) or not anchor.quote.strip() or
             data[anchor.start:anchor.end] != anchor.quote.encode()):
         raise ValueError("原文无法回读")
     if anchor.attachment is not None and (

@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from itertools import permutations
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
+from docrestore.models import PageOCR
 from docrestore.output.exporters.base import ExportToolUnavailable, export_to_cache
 from docrestore.output.exporters.pptx import (
     _EMU_PER_PT,
@@ -43,6 +46,7 @@ from docrestore.output.exporters.pptx import (
     _TableBlock,
     _TextBlock,
 )
+from docrestore.output.markdown_refs import _PARSER, image_spans, reading_markup
 from docrestore.output.ppt_layout import (
     PptLayout,
     PptLayoutPage,
@@ -50,7 +54,11 @@ from docrestore.output.ppt_layout import (
     region_box_emu,
     write_ppt_layout,
 )
-from docrestore.output.renderer import PUBLIC_IMAGES_FILENAME, write_image_manifest
+from docrestore.output.renderer import (
+    PUBLIC_IMAGES_FILENAME, Renderer, write_image_manifest,
+)
+from docrestore.pipeline.config import DedupConfig
+from docrestore.processing.dedup import IncrementalMerger, PageDeduplicator
 
 
 def _pptx_ready() -> bool:
@@ -215,6 +223,32 @@ class TestResolveImage:
         assert _resolve_image(tmp_path, "images/pic.png") == target
 
 
+def test_read_and_split_documents_with_independent_definitions() -> None:
+    """交错处理不同稿件，阅读、切页和普通链接都只应使用本篇定义。"""
+    labels = ["图 例", "图　例", "图\u00a0例", "　", "\u00a0"]
+    order = list(permutations(range(len(labels))))
+    uses = "\n\n".join(f"![{name}][] [原文][{name}]" for name in labels)
+
+    def verify(indices: tuple[int, ...]) -> None:
+        key = "".join(map(str, indices))
+        paths = [f"images/{key}-{i}.png" for i in range(len(labels))]
+        defs = "\n".join(f"[{labels[i]}]: {paths[i]}" for i in indices)
+        doc = f"{uses}\n\n---\n\n# 附录\n\n{defs}"
+        images, _ = reading_markup(doc)
+        assert [im.path for row in images.values() for im in row] == paths
+        env: dict[str, object] = {}
+        first, _appendix = _split_pages(doc, env)
+        assert [src for _, _, src in image_spans(first, env)] == paths
+        html = _PARSER.render(doc)
+        for path in paths:
+            assert f'<a href="{path}">原文</a>' in html
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(verify, order))
+    for indices in reversed(order):
+        verify(indices)
+
+
 class TestPptxFailClosed:
     """缺 python-pptx → ensure_available fail-closed。"""
 
@@ -229,6 +263,88 @@ class TestPptxFailClosed:
 @pptx_required
 class TestPptxExport:
     """真导出（需 python-pptx）：slide 数=页数 + 派生标题 + 图片 + 公式文本。"""
+
+    @pytest.mark.parametrize("form", [
+        "normal", "footnote", "continuation", "bom", "definition", "fence",
+    ])
+    @pytest.mark.parametrize("label", ["图 例", "图　例", "图\u00a0例"])
+    def test_export_published_crops_without_ocr_directories(
+        self, tmp_path: Path, label: str, form: str,
+    ) -> None:
+        """导出只能使用实际交付的图片，避免误从同目录残留的 OCR 裁图补读。"""
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        source, delivery = tmp_path / "source", tmp_path / "delivery"
+        pages = []
+        expected = []
+        stream = IncrementalMerger(DedupConfig())
+        for i, name in enumerate(("a", "b")):
+            path = source / f"{name}_OCR/images/0.png"
+            path.parent.mkdir(parents=True)
+            Image.new("RGB", (16, 16), (i * 80, 10, 20)).save(path)
+            expected.append(path.read_bytes())
+            text = f"![{label}][]\n\n[{label}]: images/0.png"
+            if form == "footnote":
+                text = f"[^{name}]: {text}"
+            elif form == "continuation":
+                text = (f"[^{name}]: {name}\r\n\r\n    ![图<!--备注-->][{label}]"
+                        f"\r\n\r\n[{label}]: images/0.png")
+            elif form == "bom":
+                text = f"\ufeff[{label}]: images/0.png\r\n\r\n![{label}][]"
+            elif form == "definition":
+                text = (f"\ufeff[^{name}]: [{label}]: images/0.png\r\n\r\n"
+                        f"    ![图][{label}]")
+            elif form == "fence":
+                example = "![示例](images/1.png)"
+                Image.new("RGB", (16, 16), (30, 40, 50)).save(path.with_name("1.png"))
+                text = (f"[^{name}]: ~~~md\n    {example}\n    ~~~\n\n"
+                        f"    ![图][{label}]\n\n[{label}]: images/0.png")
+            page = PageOCR(Path(f"{name}.png"), (1, 1), text)
+            pages.append(page)
+            stream.add_page(page)
+        merged = PageDeduplicator(DedupConfig()).merge_all_pages(pages).markdown
+        assert stream.get_markdown() == merged
+        body, _ = Renderer.resolve_images(merged, delivery, ocr_root_dir=source)
+        doc = delivery / "document.md"
+        doc.write_text(body)
+        assets = delivery / "images"
+        out = delivery / "slides.pptx"
+        export_to_cache(PptxExporter(), doc, assets, out)
+        copies = [p.read_bytes() for p in sorted(assets.iterdir())]
+        embedded = [s.image.blob for slide in Presentation(str(out)).slides
+                    for s in slide.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        assert copies == expected
+        assert embedded == expected
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_distinct_labels_across_slides(self, tmp_path: Path, reverse: bool) -> None:
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        doc = tmp_path / "document.md"
+        assets = tmp_path / "images"
+        assets.mkdir()
+        labels = ["图 例", "图　例", "图\u00a0例", "　", "\u00a0"]
+        definitions = []
+        blobs = {}
+        for index, label in enumerate(labels):
+            path = assets / f"{index}.png"
+            Image.new("RGB", (8, 8), (index, 2, 3)).save(path)
+            definitions.append(f"[{label}]: images/{path.name}")
+            blobs[label] = path.read_bytes()
+        if reverse:
+            definitions.reverse()
+        order = labels[1:3] + labels[:1] + labels[3:]
+        source = "\n\n".join(f"![图][{label}]" for label in order)
+        doc.write_text(source + "\n\n---\n\n# 定义页\n\n" + "\n".join(definitions))
+        out = tmp_path / "slides.pptx"
+        export_to_cache(PptxExporter(), doc, assets, out)
+        first, second = list(Presentation(str(out)).slides)
+        pictures = [s.image.blob for s in first.shapes
+                    if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        assert pictures == [blobs[label] for label in order]
+        assert [s.text for s in second.shapes if s.has_text_frame] == ["定义页"]
 
     @pytest.mark.parametrize(("opening", "closing"), [
         ("<code>", "</code>"), ("<pre>", "</pre>"),

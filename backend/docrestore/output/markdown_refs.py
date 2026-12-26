@@ -11,22 +11,57 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator
 from copy import copy
+from dataclasses import dataclass
 from heapq import merge
+from html import escape
 from html.parser import HTMLParser
 from io import StringIO
+from types import FunctionType
+from typing import ParamSpec, cast
 from urllib.parse import unquote
 from uuid import uuid4
 
 from markdown_it import MarkdownIt
 from markdown_it.renderer import RendererHTML
-from markdown_it.rules_block import StateBlock, html_block
+from markdown_it.rules_block import StateBlock, html_block, reference
 from markdown_it.rules_block.fence import make_fence_rule
+from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import (
-    StateInline, autolink, backtick, html_inline, image, link,
+    StateInline, autolink, backtick, html_inline,
+    image as parse_image, link as parse_link,
 )
 from markdown_it.token import Token
 
+from docrestore.output.html_visibility import HiddenHTML, byte_ranges, overlaps
 from docrestore.source_formats import preview_key
+
+
+def _reference_label(label: str) -> str:
+    """与 micromark 的 normalizeIdentifier 一致，只折叠 Markdown 空白。"""
+    return re.sub(r"[ \t\r\n]+", " ", label).strip(" ").lower().upper()
+
+
+_Params = ParamSpec("_Params")
+
+
+def _reference_rule(rule: Callable[_Params, bool]) -> Callable[_Params, bool]:
+    """markdown-it-py 4.x 的三条规则直接导入规范化函数，没有实例级配置。
+
+    用原规则和独立命名空间注册，连静默探测也使用同一个键。不能修改依赖的
+    模块全局，也不能等到令牌生成后再消歧，那时重复定义和未匹配的正文已经丢失。
+    """
+    if (not isinstance(rule, FunctionType)
+            or "normalizeReference" not in rule.__code__.co_names):
+        raise RuntimeError("markdown-it-py 引用规则不兼容")
+    namespace = {**rule.__globals__, "normalizeReference": _reference_label}
+    return cast(Callable[_Params, bool], FunctionType(
+        rule.__code__, namespace, rule.__name__, rule.__defaults__, rule.__closure__,
+    ))
+
+
+_parse_definition = _reference_rule(reference)
+image = _reference_rule(parse_image)
+link = _reference_rule(parse_link)
 
 
 def _with_position(
@@ -154,8 +189,63 @@ def configure_html_tables(parser: MarkdownIt) -> MarkdownIt:
     return parser
 
 
+def _document_start(state: StateCore) -> None:
+    """与 micromark 一致，仅解析视图略过开头的 BOM。行映射仍用原文。"""
+    state.src = state.src.removeprefix("\ufeff")
+
+
+FOOTNOTE_LABEL = rb"\[\^(?:[^\[\]\\ \t\r\n]++|\\[^\r\n \t])++\]"
+_NOTE = re.compile(FOOTNOTE_LABEL.decode("ascii") + ":")
+
+
+def _definition(state: StateBlock, start: int, stop: int, silent: bool) -> bool:
+    """在容器前缀被还原前记录定义列。脚注首行的第一个方括号属于脚注标号。"""
+    if not _parse_definition(state, start, stop, silent):
+        return False
+    if not silent and state.md.options.get("inline_definitions"):
+        pos = state.bMarks[start] + state.tShift[start]
+        state.tokens[-1].meta["column"] = pos - state.src.rfind("\n", 0, pos) - 1
+    return True
+
+
+def _footnote(state: StateBlock, start: int, stop: int, silent: bool) -> bool:
+    """脚注是容器。首行从标号之后开始，所有子块相对父容器再缩进四列。"""
+    pos = state.bMarks[start] + state.tShift[start]
+    marker = _NOTE.match(state.src, pos, state.eMarks[start])
+    if state.is_code_block(start) or marker is None:
+        return False
+    if silent:
+        return True
+    first = len(state.tokens)
+    line = state.bMarks[start], state.tShift[start], state.sCount[start]
+    indent, level, tight = state.blkIndent, state.level, state.tight
+    state.blkIndent += 4
+    state.level += 1
+    state.bMarks[start] = state.skipSpaces(marker.end())
+    state.tShift[start] = 0
+    state.sCount[start] = state.blkIndent
+    try:
+        # 不预设首块为段落。围栏、引用定义和嵌套列表都须在容器内完成识别。
+        state.md.block.tokenize(state, start, stop)
+        if first < len(state.tokens):
+            token = state.tokens[first]
+            if token.map and token.map[0] == start:
+                token.meta["footnote"] = True
+    finally:
+        state.bMarks[start], state.tShift[start], state.sCount[start] = line
+        state.blkIndent, state.level, state.tight = indent, level, tight
+    return True
+
+
 def configure_markdown(parser: MarkdownIt) -> MarkdownIt:
     """精修、资料库和导出共用表格与公式范围，不把公式正文解析为 HTML。"""
+    parser.core.ruler.before("normalize", "document_start", _document_start)
+    parser.block.ruler.before(
+        "reference", "footnote", _footnote, {"alt": ["paragraph", "reference"]},
+    )
+    parser.block.ruler.at("reference", _definition)
+    parser.inline.ruler.at("image", image)
+    parser.inline.ruler.at("link", link)
     parser.inline.ruler.before("escape", "math_inline", _inline_formula)
     parser.add_render_rule("math_inline", RendererHTML.text)
     parser.block.ruler.before(
@@ -165,14 +255,40 @@ def configure_markdown(parser: MarkdownIt) -> MarkdownIt:
     return configure_html_tables(parser)
 
 
-_PARSER = configure_markdown(
-    MarkdownIt("commonmark", {"store_labels": True}).enable("table"),
-)
-_PARSER.inline.ruler.at("image", _with_position(image))
-_PARSER.inline.ruler.at("link", _with_position(link))
-_PARSER.inline.ruler.at("html_inline", _with_position(html_inline))
-_PARSER.inline.ruler.at("backticks", _with_position(backtick))
-_PARSER.inline.ruler.at("math_inline", _with_position(_inline_formula))
+_TASK = re.compile(r"\[[ xX\t]\](?=[ \t\n])")
+
+
+def _task_markers(state: StateCore) -> None:
+    """与 micromark 一样仅在列表项的首段开头识别任务框，不重分 HTML 等块。"""
+    for i, block in enumerate(state.tokens):
+        if (block.type == "inline" and i >= 2
+                and state.tokens[i - 1].type == "paragraph_open"
+                and state.tokens[i - 2].type == "list_item_open"
+                and _TASK.match(block.content)):
+            # 等长遮蔽。行内令牌仍按原位定位，也不会误绑定同名的 [x] 引用。
+            block.meta["source_content"] = block.content
+            block.content = "   " + block.content[3:]
+
+
+def _source_parser(*, reading: bool) -> MarkdownIt:
+    """阅读投影需要定义和删除线令牌，不能改变普通渲染器的规则或选项。"""
+    parser = configure_markdown(MarkdownIt(
+        "commonmark", {"store_labels": True, "inline_definitions": reading,
+                       "strikethrough_single_tilde": reading},
+    ).enable("table"))
+    if reading:
+        parser.enable("strikethrough")
+        parser.core.ruler.before("inline", "task_markers", _task_markers)
+    for name, rule in (
+        ("image", image), ("link", link), ("html_inline", html_inline),
+        ("backticks", backtick), ("math_inline", _inline_formula),
+    ):
+        parser.inline.ruler.at(name, _with_position(rule))
+    return parser
+
+
+_PARSER = _source_parser(reading=False)
+_READING = _source_parser(reading=True)
 _EVIDENCE = configure_markdown(MarkdownIt("commonmark"))
 for _name, _rule in (
     ("backticks", backtick), ("autolink", autolink), ("html_inline", html_inline),
@@ -437,8 +553,8 @@ class _HTMLImages(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = html_image_attributes(attrs)
-        src = values.get("src")
-        if tag == "img" and src:
+        if tag == "img":
+            src = values.get("src") or ""
             row, column = self.getpos()
             width = len(self.get_starttag_text() or "")
             self.images.append((row - 1, column, width, src, values.get("alt") or ""))
@@ -447,7 +563,7 @@ class _HTMLImages(HTMLParser):
 def _image_tokens(token: Token) -> Iterator[tuple[int, int, int, str, str]]:
     if token.type == "image":
         src = token.attrGet("src")
-        if isinstance(src, str) and src:
+        if isinstance(src, str):
             width = token.meta["source_end"] - token.meta["source_start"]
             yield 0, 0, width, src, token.content
     elif token.type in ("html_inline", "html_block"):
@@ -463,7 +579,7 @@ def _image_path(src: str) -> str:
 
 def _image_offsets(
     block: Token, starts: list[int],
-) -> Iterator[tuple[int, int, str, str]]:
+) -> Iterator[tuple[int, int, str, str, Token]]:
     """给出 Markdown 块内的起止字符位置，行内节点与原生 HTML 走同一映射。"""
     for token in block.children or [block]:
         if token.type not in {"image", "html_inline", "html_block"}:
@@ -472,16 +588,33 @@ def _image_offsets(
         row = bisect_right(starts, start) - 1
         for offset, column, width, src, alt in _image_tokens(token):
             first = (starts[row + offset] if offset else start) + column
-            yield first, first + width, src, alt
+            yield first, first + width, src, alt, token
+
+
+_DEFINITION_LABEL = re.compile(r"\[(?:\\[\s\S]|[^\\\]])*+\](?=:)")
 
 
 class _SourceRows:
     """按解析器的行序核对原文后缀，跳过容器前缀，还原表格里的转义竖线。"""
 
     def __init__(self, text: str) -> None:
+        self.text = text
         self.rows = _NEWLINE.split(text)
         self.starts = [0, *(m.end() for m in _NEWLINE.finditer(text))]
         self.cursor = 0
+
+    def definitions(self, blocks: list[Token]) -> Iterator[tuple[int, re.Match[str]]]:
+        """标签从语法确定的列开始，原文还包含行首 BOM、容器前缀和 CRLF。"""
+        for token in blocks:
+            if token.type == "definition" and token.map:
+                row = token.map[0]
+                start = self.starts[row] + token.meta["column"]
+                if row == 0 and self.text.startswith("\ufeff"):
+                    start += 1
+                match = _DEFINITION_LABEL.match(self.text, start)
+                if match is None:
+                    raise ValueError("无法定位插图引用定义")
+                yield row, match
 
     def align(self, row: int, line: str, cell: bool) -> int | None:
         if row >= len(self.rows) or not (fragment := line.strip()):
@@ -498,7 +631,7 @@ class _SourceRows:
     def positions(
         self, token: Token, cell: bool,
     ) -> tuple[list[int], Callable[[int], tuple[int | None, int | None]]]:
-        lines = _NEWLINE.split(token.content)
+        lines = _NEWLINE.split(token.meta.get("source_content", token.content))
         starts = [0, *(m.end() for m in _NEWLINE.finditer(token.content))]
         # 空间上先出现的代码示例也消耗单元格，不能在更早的格子里找真实图片。
         first = token.map[0] if token.map else len(self.rows)
@@ -516,13 +649,63 @@ class _SourceRows:
 
     def block(
         self, token: Token, cell: bool,
-    ) -> Iterator[tuple[int | None, int | None, int | None, str, str]]:
+    ) -> Iterator[tuple[int | None, int | None, int | None, str, str, Token]]:
         starts, locate = self.positions(token, cell)
-        for start, end, src, alt in _image_offsets(token, starts):
+        for start, end, src, alt, image_token in _image_offsets(token, starts):
             row, left = locate(start)
             _, right = locate(end - 1)
             stop = right + 1 if right is not None else None
-            yield row, left, stop, _image_path(src), alt
+            yield row, left, stop, _image_path(src), alt, image_token
+
+
+def _html_at_source_offsets(raw: str, content: str) -> str:
+    """与前端 htmlAtSourceOffsets 一致，遮蔽续行容器标记，保留属性中的 > 和 CRLF。"""
+    if "\n" not in content or ">" not in raw:
+        return raw
+    lines = re.split(r"(\r\n?|\n)", raw)
+    for i, line in enumerate(content.split("\n")):
+        if 2 * i >= len(lines):
+            break
+        source = lines[2 * i]
+        suffix = line.lstrip(" \t")
+        if source.endswith(suffix):
+            lines[2 * i] = suffix.rjust(len(source))
+    return "".join(lines)
+
+
+def markdown_html(text: str, *, blocks: list[Token] | None = None) -> str:
+    """仅保留 HTML 节点中的左尖括号，供 HTMLParser 按原文坐标追踪跨块隐藏范围。"""
+    if "<" not in text:
+        return text
+    rows = _SourceRows(text)
+    cell = False
+    parts: list[str] = []
+    cursor = 0
+
+    def keep(start: int, end: int, content: str) -> None:
+        nonlocal cursor
+        raw = _html_at_source_offsets(text[start:end], content)
+        parts.extend((text[cursor:start].replace("<", " "), raw))
+        cursor = end
+
+    for block in blocks if blocks is not None else _PARSER.parse(text):
+        if block.type in ("tr_open", "tr_close"):
+            cell = block.type == "tr_open"
+        elif block.type == "html_block" and block.map:
+            first, stop = block.map
+            end = rows.starts[stop] if stop < len(rows.starts) else len(text)
+            keep(rows.starts[first], end, block.content)
+        elif block.type == "inline" and (cell or "<" in block.content):
+            _, locate = rows.positions(block, cell)
+            for token in block.children or ():
+                if token.type == "html_inline":
+                    _, start = locate(token.meta["source_start"])
+                    _, last = locate(token.meta["source_end"] - 1)
+                    if (start is not None and last is not None
+                            and cursor <= start <= last):
+                        keep(start, last + 1, token.content)
+    parts.append(text[cursor:].replace("<", " "))
+    return "".join(parts)
 
 
 def _markdown_literals(text: str, html_blocks: bool) -> Iterator[tuple[int, int]]:
@@ -596,6 +779,12 @@ def literal_ranges(
             cursor = end
 
 
+def definition_delimiters(text: str) -> Iterator[int]:
+    """返回实际引用定义的 ]: 起点，避免把同一行前面的脚注标号当作定义。"""
+    for _, label in _SourceRows(text).definitions(_READING.parse(text)):
+        yield label.end() - 1
+
+
 class PageImageLabels:
     """按篇登记引用定义。单页里已绑定的裁图不能被前页同名定义覆盖。"""
 
@@ -617,10 +806,12 @@ class PageImageLabels:
             number += 1
 
     def bind(self, text: str) -> str:
+        # 每次绑定的输入都是独立页面。插入页标、拼接页面后就失去了这个边界。
+        text = text.removeprefix("\ufeff")
         if "]:" not in text:
             return text
         env: dict[str, object] = {}
-        blocks = _PARSER.parse(text, env)
+        blocks = _READING.parse(text, env)
         definitions = env.get("references")
         if not isinstance(definitions, dict):
             return text
@@ -641,13 +832,11 @@ class PageImageLabels:
 
         rows = _SourceRows(text)
         edits: list[tuple[int, int, str]] = []
+        labels = dict(rows.definitions(blocks))
         for label, alias in aliases.items():
             row = definitions[label]["map"][0]
-            start = rows.starts[row] + rows.rows[row].index("[")
-            match = re.compile(r"\[(?:\\[\s\S]|[^\\\]])*+\](?=:)").match(text, start)
-            if match is None:
-                raise ValueError("无法定位本页插图引用定义")
-            edits.append((start, match.end(), self._renamed(match[0], alias)))
+            match = labels[row]
+            edits.append((match.start(), match.end(), self._renamed(match[0], alias)))
         edits.extend(self._usage_edits(text, blocks, rows, aliases))
         parts: list[str] = []
         cursor = 0
@@ -708,18 +897,181 @@ class PageImageLabels:
                     yield start, base + token.meta["source_end"], aliases[label]
 
 
+@dataclass(frozen=True)
+class ReadingImage:
+    start: int
+    end: int
+    path: str
+    display_alt: str
+    visible: bool
+
+
+class _Caption(HiddenHTML):
+    def __init__(self, text: str) -> None:
+        self.parts: list[str] = []
+        super().__init__(text, convert_charrefs=True)
+
+    def handle_data(self, data: str) -> None:
+        if not self.stack:
+            self.parts.append(data)
+
+
+def _alt_text(token: Token) -> str:
+    """仅 HTML 节点能改变可见性。转义、实体、行内代码里的标签是字面量。"""
+    children = token.children or ()
+    markup = any(child.type == "html_inline" for child in children)
+    parts = []
+    for child in children:
+        if child.type == "html_inline":
+            parts.append(child.content)
+            continue
+        value = child.content
+        if child.type == "image":
+            value = _alt_text(child)
+        elif child.type in ("softbreak", "hardbreak"):
+            value = "\n"
+        parts.append(escape(value, quote=False) if markup else value)
+    text = "".join(parts)
+    return "".join(_Caption(text).parts) if markup else text
+
+
+def _body_runs(block: Token) -> Iterator[tuple[int, int]]:
+    """只在两处图片或标签之间有正文令牌时保留该段。字面标点仍是正文。"""
+    if block.type == "html_block":
+        # HTML 的标签由整篇解析排除。这里只登记实际行内容，不能包含引用或列表前缀。
+        for match in re.finditer(r"\S[^\n]*", block.content):
+            yield match.start(), match.start() + len(match[0].rstrip())
+        return
+    start = 0
+    content = False
+    for token in block.children or ():
+        if (token.type in {"image", "html_inline", "link_close"}
+                and "source_start" in token.meta):
+            end = token.meta["source_start"]
+            if content and start < end:
+                yield start, end
+            start = token.meta["source_end"]
+            content = False
+        elif (token.type in {"text", "code_inline", "math_inline"}
+              and token.content.strip()):
+            content = True
+    if content and start < len(block.content):
+        yield start, len(block.content)
+
+
+class ReadingDocument:
+    """一次整篇解析。先判定图片所在的语法范围和可见性，再由调用方选择附件或占位。"""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.blocks = _READING.parse(text)
+        self.html = HiddenHTML(markdown_html(text, blocks=self.blocks))
+        self.hidden = self.html.ranges.copy()
+        rows = _SourceRows(text)
+        for token in self.blocks:
+            if token.type == "definition" and token.map:
+                first, end = token.map
+                stop = rows.starts[end - 1] + len(rows.rows[end - 1])
+                self.hidden.append((rows.starts[first], stop))
+
+    def markup(self) -> tuple[dict[int, list[ReadingImage]], list[tuple[int, int]]]:
+        """隐藏图片仍占用同一行的锚点顺序。"""
+        result: dict[int, list[ReadingImage]] = {}
+        for line, image, _ in self.images():
+            if line is not None and image is not None:
+                result.setdefault(line, []).append(image)
+        return result, list(byte_ranges(self.text, self.hidden))
+
+    def body_ranges(self) -> list[tuple[int, int]]:
+        """正文候选的原文字节区间。可见性和图片仍按各自位置裁剪。"""
+        rows = _SourceRows(self.text)
+        spans: list[tuple[int, int]] = []
+        cell = False
+        for block in self.blocks:
+            if block.type in ("tr_open", "tr_close"):
+                cell = block.type == "tr_open"
+            elif block.type in ("code_block", "fence", "math_flow") and block.map:
+                first, end = block.map
+                spans.append((rows.starts[first], rows.starts[end - 1]
+                              + len(rows.rows[end - 1])))
+            elif block.type in ("inline", "html_block"):
+                _, locate = rows.positions(block, cell)
+                for start, end in _body_runs(block):
+                    _, left = locate(start)
+                    _, right = locate(end - 1)
+                    if left is not None and right is not None and left <= right:
+                        spans.append((left, right + 1))
+        return list(byte_ranges(self.text, spans))
+
+    def non_body(self) -> list[tuple[int, int]]:
+        """可见正文不含定义、隐藏子树、HTML 标记和链接目标。图片另投影为图注。"""
+        spans = self.hidden + self.html.tags
+        spans.extend(self.destinations())
+        if self.text.startswith("\ufeff"):
+            spans.append((0, 1))
+        return list(byte_ranges(self.text, spans))
+
+    def destinations(self) -> Iterator[tuple[int, int]]:
+        """复用实际行内链接的目标和标题范围，代码、公式和 HTML 示例不再按链接重解析。"""
+        rows = _SourceRows(self.text)
+        cell = False
+        for block in self.blocks:
+            if block.type in ("tr_open", "tr_close"):
+                cell = block.type == "tr_open"
+            elif block.type == "inline":
+                _, locate = rows.positions(block, cell)
+                for token in block.children or ():
+                    if token.type != "link_close" or "source_start" not in token.meta:
+                        continue
+                    start, end = token.meta["source_start"], token.meta["source_end"]
+                    if start < end:
+                        _, left = locate(start)
+                        _, right = locate(end - 1)
+                        if left is not None and right is not None:
+                            yield left, right + 1
+
+    def images(self) -> Iterator[tuple[int | None, ReadingImage | None, str]]:
+        """行号从一开始。不可定位的图片保留清单失败原因，不凭名称猜位置。"""
+        cursor = byte = 0
+        occurrences = placed_images(self.text, blocks=self.blocks, for_reading=True)
+        for row, start, end, path, caption in occurrences:
+            if (row is None or start is None or end is None
+                    or not cursor <= start < end <= len(self.text)):
+                yield None, None, path
+                continue
+            left = byte + len(self.text[cursor:start].encode())
+            byte = left + len(self.text[start:end].encode())
+            cursor = end
+            visible = not overlaps(self.html.ranges, start, end)
+            yield row + 1, ReadingImage(left, byte, path, caption, visible), path
+
+
+def reading_markup(
+    text: str,
+) -> tuple[dict[int, list[ReadingImage]], list[tuple[int, int]]]:
+    """按原文 UTF-8 字节对齐同一行的附件锚点。隐藏图片仍占用自己的顺序。"""
+    return ReadingDocument(text).markup()
+
+
 def placed_images(
     text: str, env: dict[str, object] | None = None,
+    *, for_reading: bool = False, blocks: list[Token] | None = None,
 ) -> Iterator[tuple[int | None, int | None, int | None, str, str]]:
-    """产出原文行、字符起止、路径和替代文字。无法定位也保留清单所需的引用。"""
+    """导出只取有目标的图片并保留源码。阅读清单也隔离空目标的图注，只取可见文字。"""
     rows = _SourceRows(text)
     cell = False
-    for block in _PARSER.parse(text, env):
+    for block in blocks if blocks is not None else _PARSER.parse(text, env):
         if block.type in ("tr_open", "tr_close"):
             cell = block.type == "tr_open"
         elif block.type in ("inline", "html_block"):
-            if cell or "![" in block.content or "<img" in block.content.lower():
-                yield from rows.block(block, cell)
+            if not (cell or "![" in block.content or "<img" in block.content.lower()):
+                continue
+            for row, start, end, path, alt, token in rows.block(block, cell):
+                if not for_reading and not path:
+                    continue
+                if for_reading and token.type == "image":
+                    alt = _alt_text(token)
+                yield row, start, end, path, alt
 
 
 def image_locations(

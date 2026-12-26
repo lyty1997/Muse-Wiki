@@ -44,7 +44,7 @@ function* htmlTargets(fragment: string, offset: number, includeLinks: boolean): 
 }
 
 /** 解析器会剥去续行的引用符号和列表缩进。用等长空白占位，保留原文偏移。 */
-function htmlAtSourceOffsets(raw: string, parsed: string): string {
+export function htmlAtSourceOffsets(raw: string, parsed: string): string {
   if (raw === parsed) return raw;
   const lines = parsed.split(/\r\n?|\n/u);
   return raw.split(/(\r\n?|\n)/u).map((part, i) => {

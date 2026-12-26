@@ -29,7 +29,11 @@ import pytest
 from markdown_it import MarkdownIt
 
 from docrestore.models import PageOCR, Region
-from docrestore.output.markdown_refs import image_references
+from docrestore.output.markdown_refs import (
+    _PARSER, PageImageLabels, image_references, image_spans, markdown_blocks,
+    reading_markup,
+)
+from docrestore.output.renderer import Renderer
 from docrestore.pipeline.config import DedupConfig
 from docrestore.processing.dedup import (
     AdjacentSourceReview, IncrementalMerger, PageDeduplicator, retain_field_context,
@@ -81,6 +85,63 @@ def test_local_image_labels_keep_each_pages_crop_and_caption(
     html = MarkdownIt("commonmark").enable("table").render(batch)
     for name in ("one", "two", "three"):
         assert f'<a href="{name}_OCR/images/0.jpg" title="图题{name}">原图</a>' in html
+
+
+@pytest.mark.parametrize("label", ["图 例", "图　例", "图\u00a0例", "　", "\u00a0"])
+@pytest.mark.parametrize("suffix", ["", "[]"])
+def test_merged_crops_keep_their_bytes(tmp_path: Path, label: str, suffix: str) -> None:
+    pages = []
+    expected = []
+    for name in ("one", "two"):
+        crop = tmp_path / f"{name}_OCR/images/0.jpg"
+        crop.parent.mkdir(parents=True)
+        crop.write_bytes(name.encode())
+        expected.append(crop.read_bytes())
+        body = f"![{label}]{suffix}\n\n[{label}]: images/0.jpg"
+        pages.append(PageOCR(Path(name + ".png"), (1, 1), body))
+    batch = _make_dedup().merge_all_pages(pages).markdown
+    stream = IncrementalMerger(DedupConfig())
+    for page in pages:
+        stream.add_page(page)
+    assert stream.get_markdown() == batch
+    rendered, _ = Renderer.resolve_images(batch, tmp_path)
+    paths = [tmp_path / src for _, src, _ in image_references(rendered)]
+    assert [path.read_bytes() for path in paths] == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_document_order_does_not_change_reference_parsing(reverse: bool) -> None:
+    ordinary = "[ref]: images/a.png"
+    options = dict(_PARSER.options)
+    assert not options.get("inline_definitions")
+    docs = [
+        ("![x][图 例]\n\n[图\t例]: images/a.png", ["images/a.png"]),
+        ("![x][图　例] ![y][图 例]\n\n[图 例]: images/a.png\n[图　例]: images/b.png",
+         ["images/b.png", "images/a.png"]),
+        ("![x][图\u00a0例]\n\n[图 例]: images/c.png", []),
+    ]
+    if reverse:
+        docs.reverse()
+    for doc, paths in [*docs, *reversed(docs)]:
+        images, _ = reading_markup(doc)
+        assert [im.path for im in images.get(1, [])] == paths
+        assert [path for _, _, path in image_spans(doc)] == paths
+        assert dict(_PARSER.options) == options
+        assert not list(markdown_blocks(ordinary, {"definition"}))
+        assert _PARSER.render(ordinary) == ""
+
+
+def test_bom_is_only_consumed_at_the_start_of_each_bound_page() -> None:
+    label = "图　例"
+    paths = ["images/a.png", "images/b.png"]
+    middle = "前\ufeff后"
+    for order in (paths, paths[::-1]):
+        labels = PageImageLabels()
+        pages = [f"\ufeff[{label}]: {p}\r\n\r\n![{label}][]{middle}" for p in order]
+        combined = "\r\n\r\n".join(labels.bind(page) for page in pages)
+        assert combined.count(middle) == len(pages)
+        assert combined.count("\ufeff") == len(pages)
+        assert [path for _, _, path in image_spans(combined)] == order
 
 
 def test_distinct_referenced_crops_cannot_prove_page_overlap() -> None:

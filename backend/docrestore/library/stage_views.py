@@ -10,7 +10,9 @@ import sqlite3
 from dataclasses import dataclass
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .candidate import Candidate
+from docrestore.output.markdown_refs import reading_markup
+
+from .candidate import Asset, Candidate
 from .contracts import LibraryError, Principal, canonical, digest
 from .decisions import key_hash, next_page, page_position, record, replay
 from .objects import Holder
@@ -172,6 +174,25 @@ def load_stage(
         return row, candidate_for(db, row)
 
 
+def _preview_markup(text: str, assets: list[Asset]) -> dict[str, object]:
+    """只下发本单元中可保留的附件身份，不把外链目标传给渲染器。"""
+    images, hidden = reading_markup(text)
+    targets = {a.name: a.ref.id for a in assets
+               if a.retainable and a.ref.role == "attachment"}
+    result: dict[str, object] = {}
+    if hidden:
+        result["hidden_ranges"] = [{"start": a, "end": b} for a, b in hidden]
+    alts = [
+        {"start": img.start, "end": img.end, "alt": img.display_alt,
+         **({"asset_id": targets[img.path]} if img.path in targets else {})}
+        for row in images.values() for img in row
+        if img.visible
+    ]
+    if alts:
+        result["image_alts"] = alts
+    return result
+
+
 def preview(store: Store, principal: Principal, stage: str) -> dict[str, object]:
     with store.lock:
         _, item = load_stage(store, principal, stage, allow_isolated=True)
@@ -179,8 +200,11 @@ def preview(store: Store, principal: Principal, stage: str) -> dict[str, object]
         units: list[dict[str, object]] = []
         bodies = store.objects.read_many(holder, [unit.body for unit in item.units])
         for i, (unit, data) in enumerate(zip(item.units, bodies, strict=True)):
-            entry: dict[str, object] = {"ordinal": i, "text": data.decode()}
+            text = data.decode()
+            entry: dict[str, object] = {"ordinal": i, "text": text}
             if not item.decision.isolated:
+                if item.format not in ("txt", "code") and ("<" in text or "[" in text):
+                    entry.update(_preview_markup(text, unit.assets))
                 entry.update(unit.model_dump(exclude={"reading"}))
                 if unit.reading:
                     entry["block_count"] = len(unit.reading.blocks)

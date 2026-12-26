@@ -9,7 +9,7 @@ import pytest
 from httpx import AsyncClient
 
 from docrestore.library.chunks import build_manifest
-from docrestore.library.contracts import Principal
+from docrestore.library.contracts import Principal, new_id
 from docrestore.library.schema import connect
 from docrestore.library.store import Store
 
@@ -65,6 +65,47 @@ async def test_chapter_round_trip(
         ]
     with connect(store.path) as db:
         assert db.execute("SELECT count(*) FROM cursors").fetchone()[0] == before
+
+
+async def test_chapter_titles_use_visible_text_and_captions(
+    store: Store, desk: AsyncClient, owner: Principal,
+) -> None:
+    secret, visible, alt = new_id(), "可见😀", "图注"
+    parent = f"# {visible}<!--{secret}-->![{alt}<!--{secret}-->]()"
+    child = f"## {secret}"
+    text = f"{parent}\n\n<div hidden>\n\n{child}\n\n</div>\n\n{visible}"
+    saved = await admit(desk, store, await prepare(desk, pasted(text)))
+    full = (await read(desk, saved))["blocks"]
+    assert [b["text"] for b in full if b["kind"] == "heading"] == [parent, child]
+    manifest = build_manifest(store, owner, saved["source_id"], saved["revision_id"])
+    assert all(secret not in c.text for c in manifest.chunks)
+    for target in [full[0], full[-1]]:
+        page = await read(desk, saved, around=target["block_id"], limit="1")
+        assert [c["title"] for c in page["chapters"]] == [f"# {visible}{alt}"]
+
+
+@pytest.mark.parametrize("shape", [
+    "# {}", "# **{}**", "# [{}](url)", "{}\n---", "# ~{}~", "# ~~{}~~",
+])
+async def test_chapter_requires_body_or_visible_caption(
+    store: Store, desk: AsyncClient, owner: Principal, shape: str,
+) -> None:
+    secret, caption = new_id(), new_id()
+    image = f'<img src="images/a.png" alt="{caption}">'
+    title = shape.format(f'<span style="opacity:0">{secret}{image}</span>')
+    body = f"{title}\n\n# {image}\n\n# !\n\n# \x60{secret}\x60"
+    saved = await admit(desk, store, await prepare(desk, pasted(body)))
+    page = await read(desk, saved)
+    heads = [b for b in page["blocks"] if b["kind"] == "heading"]
+    assert heads[0]["text"] == title
+    for head, expected in zip(
+        heads, [[], [f"# {caption}"], ["# !"], [f"# \x60{secret}\x60"]], strict=True,
+    ):
+        window = await read(desk, saved, around=head["block_id"], limit="1")
+        assert [c["title"] for c in window["chapters"]] == expected
+    result = build_manifest(store, owner, saved["source_id"], saved["revision_id"])
+    assert [c.text for c in result.chunks] == [h["text"] for h in heads[2:]]
+    assert [f.caption for f in result.figures] == [caption]
 
 
 async def test_deep_link_is_revision_scoped(store: Store, desk: AsyncClient) -> None:

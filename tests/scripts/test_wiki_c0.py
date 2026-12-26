@@ -77,6 +77,10 @@ def test_denominators_and_offsets() -> None:
     with pytest.raises(ValueError, match="反证"):
         check(label("反证", anchor(21), anchor(27)))
     bad = anchor(21)
+    short = bad.quote[:-1]
+    offset = len(short.encode()) - len(bad.quote.encode())
+    with pytest.raises(ValueError, match="回读"):
+        check(label("同句异义", bad.model_copy(update={"end": offset, "quote": short})))
     with pytest.raises(ValueError, match="回读"):
         check(label("同句异义", bad.model_copy(update={"end": len(bad.quote)})))
 

@@ -8,7 +8,7 @@ import { z } from "zod";
 
 import { handleResponse } from "./client";
 import {
-  digestSchema, libraryKey as id, materialSchema, previewSchema, request, saveDownload,
+  digestSchema, libraryKey as id, materialSchema, previewSchema, readingRange, request, saveDownload,
   type Material, type Preview,
 } from "./library";
 
@@ -37,8 +37,7 @@ const sourceDetails = sourceSchema.extend({
   revisions: z.array(z.object({ revision_id: id, created_at: z.iso.datetime(), parent: id.nullable() })).min(1),
 });
 export type SourceDetails = z.infer<typeof sourceDetails>;
-const span = z.object({
-  start: z.number().int().nonnegative(), end: z.number().int().nonnegative(),
+const span = readingRange.extend({
   first_line: z.number().int().positive(), last_line: z.number().int().positive(),
 });
 const unitSchema = z.object({
@@ -52,6 +51,8 @@ const table = z.object({
   })),
 });
 const blockSchema = z.object({
+  hidden_ranges: z.array(readingRange).optional(),
+  image_nodes: z.array(readingRange.extend({ alt: z.string(), anchor_id: id.optional() })).optional(),
   block_id: id, unit_id: id, parent_id: id.nullable(), text: z.string(), kind: z.string(),
   span, table: table.nullable(), reason: z.string().nullable(), position: z.number().int(),
   anchors: z.array(z.object({

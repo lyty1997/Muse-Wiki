@@ -16,7 +16,7 @@
 import type { TranslationKey } from "./zh-CN";
 
 export const zhTW: Record<TranslationKey, string> = {
-  "library.renderFailed": "無法載入排版，已顯示原文。",
+  "library.renderFailed": "無法載入排版，可展開原文核對。",
   "library.noImage": "外部連結或附件無法使用",
   "library.selection": "選取範圍核對",
   "library.wholeBlock": "排版、字素或合併儲存格無法精確拆分。請核對整塊原文。",

@@ -68,12 +68,13 @@ function Draft({ item }: { readonly item: Preview }): React.JSX.Element {
       {unit && <div ref={root} key={item.snapshot + "-" + String(ordinal)}>
         <SelectionPanel root={root} blocks={[{
           id: String(unit.ordinal), text: unit.text, unit: unit.name ?? "", start: 0,
+          hidden: unit.hidden_ranges, images: unit.image_alts,
           end: new TextEncoder().encode(unit.text).length,
         }]} />
         <div className="lib-stage-body">
           <Reader context={item} assets={item.state === "isolated" ? [] : unit.assets.filter((a) => a.retainable)}
             plain={plain}
-            text={unit.text} evidence={String(unit.ordinal)} />
+            text={unit.text} evidence={String(unit.ordinal)} preview={unit} />
         </div>
         {!plain && <details><summary>{t("library.raw")}</summary>
           <pre className="lib-text" tabIndex={0}>{unit.text}</pre></details>}

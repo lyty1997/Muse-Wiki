@@ -52,8 +52,13 @@ const material = z.object({
 });
 export { id as libraryKey, hash as digestSchema, material as materialSchema };
 export type Material = z.infer<typeof material>;
+export const readingRange = z.object({
+  start: z.number().int().nonnegative(), end: z.number().int().nonnegative(),
+});
 const unit = z.object({
   ordinal: z.number().int(), text: z.string(), name: z.string().optional(),
+  hidden_ranges: z.array(readingRange).optional(),
+  image_alts: z.array(readingRange.extend({ alt: z.string(), asset_id: id.optional() })).optional(),
   body: ref.optional(), assets: z.array(material).default([]),
   missing: z.array(z.string()).default([]),
   evidence: z.object({ precision: z.string().optional() }).optional(),

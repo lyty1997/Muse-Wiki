@@ -12,7 +12,7 @@
  */
 
 export const zhCN = {
-  "library.renderFailed": "无法加载排版，已显示原文。",
+  "library.renderFailed": "无法加载排版，可展开原文核对。",
   "library.noImage": "外链或附件不可用",
   "library.selection": "选区核对",
   "library.wholeBlock": "排版、字素或合并单元格无法精确拆分。请核对整块原文。",

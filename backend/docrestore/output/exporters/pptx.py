@@ -157,9 +157,14 @@ def _split_pages(markdown: str, env: dict[str, object] | None = None) -> list[st
     for token in blocks:
         if (token.type == "definition" and token.map
                 and local_image_reference(token.meta["url"])):
-            # 定义已保存在全篇的引用表中，不把声明文字放进幻灯片。
+            # 定义已保存在全篇的引用表中。保留容器前缀，否则后面的续段会变成代码。
             start, end = token.map
+            bom = start == 0 and markdown.startswith("\ufeff")
+            column = token.meta["column"] + int(bom)
+            prefix = lines[start][:column]
             lines[start:end] = ["\n"] * (end - start)
+            if prefix.strip(" \t\ufeff"):
+                lines[start] = prefix + "\n"
     cuts = [t.map for t in blocks if t.type == "hr" and t.level == 0 and t.map]
     pages = ["".join(lines[start:end]).strip("\r\n")
              for start, end in zip([0, *(c[1] for c in cuts)],

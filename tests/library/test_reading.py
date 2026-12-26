@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Literal
 
 import pytest
@@ -13,6 +15,8 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from docrestore.library.candidate import Asset, Unit
+from docrestore.library.chunk_input import Document
+from docrestore.library.chunks import _Builder
 from docrestore.library.contracts import LibraryError, Principal, digest, new_id
 from docrestore.library.objects import Ref
 from docrestore.library.reading import parse_reading
@@ -21,7 +25,7 @@ from docrestore.library.stage_views import load_stage
 from docrestore.library.store import Store
 from docrestore.output.exporters.html_table import build_grid, parse_one_table
 from docrestore.output.markdown_refs import (
-    image_locations, image_spans, rendered_tables,
+    _PARSER, image_locations, image_spans, reading_markup, rendered_tables,
 )
 
 from .admit_support import admit, read
@@ -38,6 +42,91 @@ def unit(text: str) -> Unit:
 
 def parse(text: str, fmt: Literal["markdown", "code"] = "markdown") -> Reading:
     return parse_reading(unit(text), text.encode(), fmt)
+
+
+def test_isolated_document_visibility_and_references_under_contention() -> None:
+    """相同标签、不同目标和隐藏状态交替处理，同时检查完整文档和 C1 的位置。"""
+    ordinary = "[ref]: images/a.png"
+    options = dict(_PARSER.options)
+    barrier = Barrier(8, timeout=20)
+
+    def check(key: str) -> None:
+        path, label = f"images/{key}.png", "图　例"
+        caption = f"图{key}"
+        secret = new_id()
+        syntax = f"![{caption}<!--{secret}-->][{label}]"
+        body = (f"[^n]: 首\r\n\r\n\t{syntax}" if key == "A" else
+                f'> <div>\r\n> <img style="opacity:0" src={path}>{caption}</div>')
+        tail = new_id()
+        text = (f"\ufeff{body}\r\n\r\n<div hidden>\r\n\r\n{secret}</div>{tail}"
+                f"\r\n\r\n{syntax}\r\n\r\n[{label}]: {path}")
+        blocks = tuple((str(b.ordinal), b) for b in parse(text).blocks)
+        doc = Document(key, key, "markdown", blocks, {}, frozenset())
+        builder = _Builder()
+        builder.add(doc, text.encode())
+        chunks = "".join(c.text for c in builder.chunks)
+        assert secret not in chunks
+        assert tail in chunks
+        rows, hidden = reading_markup(text)
+        assert hidden
+        visible = [im for row in rows.values() for im in row if im.visible]
+        assert [im.path for im in visible] == [path] * (2 if key == "A" else 1)
+        assert [(f.start, f.end, f.caption) for f in builder.figures] == [
+            (im.start, im.end, caption) for im in visible
+        ]
+        assert dict(_PARSER.options) == options
+        assert _PARSER.render(ordinary) == ""
+
+    def concurrent(index: int) -> None:
+        barrier.wait()
+        order = ("A", "B") if index % 2 else ("B", "A")
+        for key in order * 16:
+            check(key)
+
+    for key in "ABABA":
+        check(key)
+    with ThreadPoolExecutor(max_workers=barrier.parties) as pool:
+        list(pool.map(concurrent, range(barrier.parties)))
+
+
+@pytest.mark.parametrize("template", [
+    "\ufeff{}", "# {}", "> {}", "- {}", "> - {}", "1. > {}", "[^n]: {}",
+    "**{}**", "~~{}~~", "[{}](url)", "[**{}**][n]\n\n[n]: url",
+    "~{}~", "# ~{}~", "> - [x] {}", "1. [ ] {}", "> - [X]\t~{}~",
+    "> - [x] {}\r\n>   ![图](images/b.png)\r\n\r\n[x]: /note",
+    "|{}|\r\n|---|\r\n|{}|", "<table><tr><td>{}</td></tr></table>",
+    "> <div>\r\n> {}\r\n> </div>",
+])
+@pytest.mark.parametrize("visible", [False, True])
+def test_no_chunks_for_markup_surrounding_an_image(
+    template: str, visible: bool,
+) -> None:
+    path = "images/a.png"
+    image = f'<img src="{path}">' if visible else f'<img hidden src="{path}">'
+    text = template.replace("{}", image)
+    blocks = tuple((str(b.ordinal), b) for b in parse(text).blocks)
+    result = _Builder()
+    result.add(Document("d", "d", "markdown", blocks, {}, frozenset()), text.encode())
+    assert not result.chunks
+    expected = [image] * (text.count(image) if visible else 0)
+    if "![" in template:
+        expected.append(template.splitlines()[1].split()[-1])
+    assert [text.encode()[f.start:f.end].decode() for f in result.figures] == expected
+
+
+@pytest.mark.parametrize("indent", ["        ", "\t\t"])
+def test_nested_footnote_code_and_literal_punctuation(indent: str) -> None:
+    literal = '<img hidden src="images/a.png">'
+    code = f"{indent}{literal}"
+    punctuation = ["!", "**", r"\*", f"\x60{literal}\x60", r"\~", "~", "[x]", r"- \[x]"]
+    text = "\r\n\r\n".join(["[^n]: 首", code, *punctuation])
+    blocks = tuple((str(b.ordinal), b) for b in parse(text).blocks)
+    assert blocks[1][1].kind == "code_block"
+    result = _Builder()
+    result.add(Document("d", "d", "markdown", blocks, {}, frozenset()), text.encode())
+    assert not result.figures
+    assert [p.text for c in result.chunks for p in c.parts][1:] == [code, *punctuation]
+    assert reading_markup(text) == ({}, [])
 
 
 def test_budget_counts_crlf_and_inline_anchors() -> None:
@@ -528,6 +617,17 @@ def test_escaped_cell_keeps_real_image_after_example(before: str, alt: str) -> N
     assert [a.detail["name"] for a in block.anchors if a.kind == "attachment"] == [name]
     start = text.rindex(image)
     assert list(image_spans(text)) == [(start, start + len(image), name)]
+
+
+def test_reference_spaces_are_not_interchangeable() -> None:
+    labels = ["甲　乙", "甲 乙", "甲\u00a0乙"]
+    paths = [f"images/{i}.png" for i in range(len(labels))]
+    definitions = [f"[{k}]: {v}" for k, v in zip(labels, paths, strict=True)]
+    shown = ["![甲　乙][]", "![甲  乙]", "![示例][甲\u00a0乙]"]
+    text = " ".join(shown) + "\n\n" + "\n".join([*definitions, "[甲 乙]: images/x.png"])
+    assert [(text[a:b], path) for a, b, path in image_spans(text)] == list(
+        zip(shown, paths, strict=True)
+    )
 
 
 def test_repeated_table_images_preserve_occurrence_order() -> None:

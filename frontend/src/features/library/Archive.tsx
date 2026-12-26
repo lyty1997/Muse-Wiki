@@ -119,15 +119,16 @@ function UnitReading({ page, unit, library, navigate }: {
         {blocks.map((block) => (
           <section className="lib-block" tabIndex={-1} key={block.block_id} id={"block-" + block.block_id}>
             <Reader context={page} text={block.text} evidence={block.block_id}
+              block={block}
               assets={unit.assets.filter((a) => block.anchors.some((anchor) =>
                 anchor.kind === "attachment" && anchor.detail.name === a.name))}
-              plain={["txt", "code"].includes(page.metadata.format) || ["footnote", "text"].includes(block.kind)} />
+              plain={["txt", "code"].includes(page.metadata.format)} />
             {block.reason && <p className="lib-warning">{t("library." + block.reason)}</p>}
             <div className="lib-tools">
               <Locations block={block} />
               <BlockLink library={library} page={page} block={block.block_id} navigate={navigate} />
             </div>
-            {!["txt", "code"].includes(page.metadata.format) && !["footnote", "text"].includes(block.kind) &&
+            {!["txt", "code"].includes(page.metadata.format) &&
               <details><summary>{t("library.raw")}</summary><pre className="lib-original">{block.text}</pre></details>}
           </section>
         ))}
@@ -277,6 +278,7 @@ function Revision({ target, navigate, actions, library }: {
       </div>
       <SelectionPanel root={article} blocks={reading.blocks.map((block) => ({
         id: block.block_id, unit: block.unit_id, text: block.text, start: block.span.start, end: block.span.end,
+        hidden: block.hidden_ranges, images: block.image_nodes,
       }))} />
       {reading.units.map((unit) => <UnitReading key={unit.unit_id} unit={unit} page={reading}
         library={library} navigate={navigate} />)}

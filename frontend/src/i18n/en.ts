@@ -17,7 +17,7 @@
 import type { TranslationKey } from "./zh-CN";
 
 export const en: Record<TranslationKey, string> = {
-  "library.renderFailed": "Formatting failed. Showing the original text.",
+  "library.renderFailed": "Formatting failed. Expand the original text to review it.",
   "library.noImage": "External or unavailable image",
   "library.selection": "Check selection",
   "library.wholeBlock": "Layout, grapheme or merged cell cannot be split reliably. Confirm the entire block.",

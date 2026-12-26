@@ -4,22 +4,24 @@
  */
 
 import { Component, createContext, useContext, useEffect, useState, type ReactNode, type RefObject } from "react";
-import Markdown from "react-markdown";
+import Markdown, { type ExtraProps, type Options } from "react-markdown";
 
 import type { Material, Preview } from "../../api/library";
 import { readIllustration, type Target } from "../../api/revisions";
 import { useTranslation } from "../../i18n";
 import { PREVIEW_REHYPE_PLUGINS, PREVIEW_REMARK_PLUGINS } from "../task/markdownSanitize";
 import { registerOffsets, selectionRanges, type EvidenceBlock, type Hit } from "./evidence";
+import {
+  readingHandlers, readingSource, readingSyntax, readingVisibility, type PreviewMarkup, type ReadingBlock,
+} from "./readingSyntax";
 import { useReadingError } from "./useReadingError";
 
 type Context = Target | Pick<Preview, "stage_id">;
 interface Illustrations {
-  readonly assets: readonly Material[];
+  readonly images: ReturnType<typeof readingSource>["images"];
   readonly context: Context;
 }
 const Materials = createContext<Illustrations | undefined>(undefined);
-const plugins = [...PREVIEW_REHYPE_PLUGINS, registerOffsets];
 const forbidden = ["source", "video", "audio", "picture", "iframe", "object", "embed", "link", "style", "script"];
 
 function Illustration({ asset, context, alt }: {
@@ -51,26 +53,16 @@ function Illustration({ asset, context, alt }: {
     : <span className="lib-placeholder">{alt} · {t("common.loading")}</span>;
 }
 
-/** 与成稿端的相对路径规则一致。转义只解一次，不按文件名从其他单元补图。 */
-function attachment(src: unknown, assets: readonly Material[]): Material | undefined {
-  if (typeof src !== "string" || !src.startsWith("images/")) return;
-  let name: string;
-  try {
-    name = decodeURIComponent(src);
-  } catch (error) {
-    if (error instanceof URIError) return;
-    throw error;
-  }
-  if (name.includes("\\") || name.split("/").includes("..")) return;
-  return assets.find((a) => a.name === name && a.ref.role === "attachment");
-}
-
-function Figure({ src, alt }: React.ImgHTMLAttributes<HTMLImageElement>): React.JSX.Element {
+/** 只接受完整单元确认的可见位置。原生 HTML 的 src 和 alt 都不能替代附件授权或图注。 */
+function Figure({ node }: ExtraProps): React.JSX.Element | undefined {
   const materials = useContext(Materials);
   const { t } = useTranslation();
-  const asset = materials && attachment(src, materials.assets);
-  if (!materials || !asset) return <span className="lib-placeholder">{alt} · {t("library.noImage")}</span>;
-  return <Illustration key={asset.ref.id} asset={asset} context={materials.context} alt={alt ?? ""} />;
+  const at = node?.position?.start.offset;
+  const image = at === undefined ? undefined : materials?.images.get(at);
+  if (!materials || !image || image.end !== node?.position?.end.offset) return;
+  const { asset, alt } = image;
+  if (!asset) return <span className="lib-placeholder">{alt} · {t("library.noImage")}</span>;
+  return <Illustration key={asset.ref.id} asset={asset} context={materials.context} alt={alt} />;
 }
 
 /** 坏格式只影响对应块，原文仍能核对。 */
@@ -80,24 +72,42 @@ class Guard extends Component<{ readonly children: ReactNode; readonly fallback:
   override render(): ReactNode { return this.state.failed ? this.props.fallback : this.props.children; }
 }
 
-export function Reader({ text, context, assets, plain, evidence }: {
+interface ReaderProps {
+  readonly block?: ReadingBlock | undefined;
+  readonly preview?: PreviewMarkup;
   readonly text: string;
   readonly context: Context;
   readonly assets: readonly Material[];
   readonly plain: boolean;
   readonly evidence: string;
-}): React.JSX.Element {
+}
+
+function Formatted({ text, context, block, preview, assets }: ReaderProps): React.JSX.Element | undefined {
+  // Markdown 中的普通引用定义只有原文入口。分块后失去容器，不能重新判为缩进代码。
+  if (block?.kind === "text") return;
+  const projection = readingSource(text, block, preview, assets);
+  const remark: NonNullable<Options["remarkPlugins"]> = [
+    ...PREVIEW_REMARK_PLUGINS, [readingSyntax, projection, block?.kind ?? ""],
+  ];
+  const rehype: NonNullable<Options["rehypePlugins"]> = [
+    [readingVisibility, projection], ...PREVIEW_REHYPE_PLUGINS, [registerOffsets, projection.origin],
+  ];
+  return <Materials.Provider value={{ context, images: projection.images }}>
+    <Markdown remarkPlugins={remark} remarkRehypeOptions={readingHandlers} rehypePlugins={rehype}
+      disallowedElements={forbidden} components={{ img: Figure }}>{text}</Markdown>
+  </Materials.Provider>;
+}
+
+export function Reader(props: ReaderProps): React.JSX.Element {
+  const { text, plain, context, evidence } = props;
   const { t } = useTranslation();
   const original = <pre className={"stage_id" in context && plain ? "lib-text" : "lib-original"}>
     <span data-from={0} data-to={text.length}>{text}</span>
   </pre>;
   return (
     <div className="lib-render" data-evidence={evidence}>
-      {plain ? original : <Guard fallback={<><p className="lib-warning">{t("library.renderFailed")}</p>{original}</>}>
-        <Materials.Provider value={{ context, assets }}>
-          <Markdown remarkPlugins={PREVIEW_REMARK_PLUGINS} rehypePlugins={plugins}
-            disallowedElements={forbidden} components={{ img: Figure }}>{text}</Markdown>
-        </Materials.Provider>
+      {plain ? original : <Guard fallback={<p className="lib-warning">{t("library.renderFailed")}</p>}>
+        <Formatted {...props} />
       </Guard>}
     </div>
   );
@@ -123,7 +133,7 @@ export function SelectionPanel({ root, blocks }: {
   return <aside className="lib-selection" role="status">
     <div className="lib-row"><strong>{t("library.selection")}</strong>
       <button type="button" onClick={() => { setHits([]); }}>{t("common.close")}</button></div>
-    {hits.map((hit) => <div key={hit.id}>
+    {hits.map((hit) => <div key={hit.id + "-" + String(hit.start)}>
       <small>{hit.unit} · {hit.id} · UTF-8 [{hit.start}, {hit.end})</small>
       {hit.approximate && <p className="lib-warning">{t("library.wholeBlock")}</p>}
       <pre>{hit.quote}</pre>

@@ -23,7 +23,7 @@ from .store import Store
 
 TARGET, LIMIT = 512, 1024
 VERSION = (
-    f"c1-v1:{TARGET}:{LIMIT}:regex-{version('regex')}:"
+    f"c1-v5:{TARGET}:{LIMIT}:regex-{version('regex')}:css-{version('tinycss2')}:"
     f"markdown-{version('markdown-it-py')}"
 )
 _GRAPHEME = regex.compile(r"\X")
@@ -154,7 +154,8 @@ class _Builder:
         self.flush()
 
     def flush(self) -> None:
-        if any(p.text.strip() for p in self.pending):
+        if any(p.text.strip() and self.visibility.has_body(p.start, p.end)
+               for p in self.pending):
             self.chunks.append(Chunk(
                 len(self.chunks), self.doc.id, self.doc.name, self.headings,
                 tuple(self.pending), self.context,

@@ -14,25 +14,20 @@ from urllib.parse import unquote
 
 from markdown_it import MarkdownIt
 
+from docrestore.output.html_visibility import VOID_TAGS, hidden_element
 from docrestore.output.markdown_refs import (
-    configure_markdown, html_image_attributes, local_image_reference, markdown_lines,
-    page_marker_sections, rendered_inline_text,
+    configure_markdown, html_image_attributes, local_image_reference,
+    markdown_lines, page_marker_sections, rendered_inline_text,
 )
 from docrestore.processing.cleaner import ui_button_lines
 from docrestore.processing.table_dedup import HTMLTableRecords
 
 _PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
-_VOID_TAGS = frozenset({"area", "base", "br", "embed", "hr", "img", "input", "link",
-                        "meta", "param", "source", "track", "wbr"})
 _NON_TEXT_TAGS = frozenset({"script", "style", "template", "head", "title", "iframe"})
 _FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
 _Section = tuple[str, int] | None
 _Asset = tuple[_Section, str, str]
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
-_HIDDEN_STYLE = re.compile(
-    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|"
-    r"opacity\s*:\s*0(?:\.0+)?)\s*(?:!important\s*)?(?:;|$)", re.I,
-)
 
 
 class _VisibleProse(HTMLParser):
@@ -45,7 +40,7 @@ class _VisibleProse(HTMLParser):
         self.parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in _VOID_TAGS:
+        if tag in VOID_TAGS:
             if tag == "br" and not any(hidden for _, hidden in self.stack):
                 self.parts.append(" ")
             return
@@ -172,10 +167,10 @@ class _ReadingOrder(_VisibleProse):
         self.table: HTMLTableRecords | None = None
 
     def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
-        return (tag in _NON_TEXT_TAGS or tag == "textarea" or "hidden" in attributes
-                or (tag == "details" and "open" not in attributes)
-                or (attributes.get("aria-hidden") or "").lower() == "true"
-                or bool(_HIDDEN_STYLE.search(attributes.get("style") or "")))
+        return (
+            tag in {"iframe", "textarea"} or hidden_element(tag, attributes)
+            or (tag == "details" and "open" not in attributes)
+        )
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         super().handle_starttag(tag, attrs)

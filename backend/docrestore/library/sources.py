@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from bisect import bisect_left
+from collections import deque
 from contextlib import closing
 from typing import Literal
 
 from pydantic import JsonValue
 
-from .candidate import Unit
+from docrestore.output.html_visibility import overlaps
+from docrestore.output.markdown_refs import ReadingDocument, ReadingImage
+
+from .candidate import Format, Unit
 from .contracts import LibraryError, Principal
 from .decisions import next_page, page_position
 from .grants import require_scope, scope as read_scope
@@ -161,8 +166,38 @@ def info(store: Store, principal: Principal, source: str) -> dict[str, object]:
         }
 
 
+def _image_nodes(
+    block: Block, anchors: list[sqlite3.Row], images: dict[int, list[ReadingImage]],
+) -> list[dict[str, object]]:
+    """按块、原文行和名称逐次消费附件锚点。缺件不暴露引用目标。"""
+    targets: dict[tuple[int, str], deque[str]] = {}
+    for r, a in zip(anchors, block.anchors, strict=True):
+        name = a.detail.get("name")
+        if a.kind == "attachment" and isinstance(name, str):
+            targets.setdefault((a.span.first_line, name), deque()).append(r["id"])
+    nodes: list[dict[str, object]] = []
+    span = block.span
+    for line in range(span.first_line, span.last_line + 1):
+        for image in images.get(line, []):
+            if not span.start <= image.start < image.end <= span.end:
+                continue
+            matches = targets.get((line, image.path))
+            target = matches.popleft() if matches else None
+            # 隐藏节点也必须消费自己的锚点，同一行后续同名图片才能对应正确。
+            if not image.visible:
+                continue
+            node: dict[str, object] = {
+                "start": image.start, "end": image.end, "alt": image.display_alt,
+            }
+            if target:
+                node["anchor_id"] = target
+            nodes.append(node)
+    return nodes
+
+
 def _block(
     row: sqlite3.Row, data: bytes, anchors: list[sqlite3.Row],
+    images: dict[int, list[ReadingImage]], hidden: list[tuple[int, int]],
 ) -> tuple[dict[str, object], Span]:
     decoded = [Anchor.model_validate_json(a["payload"]) for a in anchors]
     block = Block.model_validate({**json.loads(row["payload"]), "anchors": decoded})
@@ -173,8 +208,18 @@ def _block(
         text = data[span.start:span.end].decode()
     except UnicodeDecodeError:
         raise LibraryError("LIBRARY_STORAGE_INVALID", 503) from None
+    nodes = _image_nodes(block, anchors, images) if images else []
+    # 容器可能始于上一个块，单块回读也需获得完整的可见性判断。
+    first = max(0, bisect_left(hidden, (span.start,)) - 1)
+    ranges = [
+        {"start": max(start, span.start), "end": min(end, span.end)}
+        for start, end in hidden[first:bisect_left(hidden, (span.end,))]
+        if end > span.start
+    ]
     return {
         **block.model_dump(exclude={"anchors"}),
+        **({"image_nodes": nodes} if nodes else {}),
+        **({"hidden_ranges": ranges} if ranges else {}),
         "block_id": row["id"], "unit_id": row["unit"], "position": row["position"],
         "parent_id": row["parent"], "text": text,
         "anchors": [{"anchor_id": r["id"], **a.model_dump()}
@@ -241,20 +286,46 @@ def _anchors(
     return anchors
 
 
+def _project_unit(
+    data: bytes, rows: list[sqlite3.Row], anchors: dict[str, list[sqlite3.Row]],
+    *, project: bool, outline: bool,
+) -> tuple[dict[str, dict[str, object]], dict[str, str], dict[str, Span]]:
+    """同一单元的阅读块和目录共享一次语法解析，返回后释放整篇投影。"""
+    images: dict[int, list[ReadingImage]] = {}
+    hidden: list[tuple[int, int]] = []
+    body: list[tuple[int, int]] = []
+    excluded: list[tuple[int, int]] = []
+    if project and (outline or b"<" in data or b"[" in data):
+        document = ReadingDocument(data.decode())
+        images, hidden = document.markup()
+        if outline:
+            body, excluded = document.body_ranges(), document.non_body()
+    parts, titles, spans = {}, {}, {}
+    for row in rows:
+        key = row["id"]
+        part, span = _block(row, data, anchors[key], images, hidden)
+        if outline and part["kind"] == "heading":
+            titles[key] = _chapter_title(part, span, body, excluded)
+        parts[key], spans[key] = part, span
+    return parts, titles, spans
+
+
 def _page_units(
     db: sqlite3.Connection, store: Store, principal: Principal, revision: str,
-    rows: list[sqlite3.Row], *, context: int = 0,
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    rows: list[sqlite3.Row], *, fmt: Format, context: int | None = None,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[str, str]]:
     """按单元处理本页，避免按块复制清单或同时缓存多份完整正文。"""
     if not rows:
-        return [], []
+        return [], [], {}
     anchors = _anchors(db, revision, rows)
-    headings = {row["id"] for row in rows[:context]}
+    headings = {row["id"] for row in rows[:context or 0]}
+    project = principal.purpose == "workbench" or context is not None
     grouped: dict[str, list[sqlite3.Row]] = {}
     for row in rows:
         grouped.setdefault(row["unit"], []).append(row)
     units: dict[str, dict[str, object]] = {}
     parts: dict[str, dict[str, object]] = {}
+    titles: dict[str, str] = {}
     # 同一事务确认分册、角色、持有人、文件大小及可读状态。清单按单元流式读取。
     marks = ",".join("?" for _ in grouped)
     manifests = db.execute(
@@ -281,11 +352,16 @@ def _page_units(
             ):
                 raise missing()
             data = store.objects.verify(unit.body)
-            spans = []
-            for row in grouped[key]:
-                parts[row["id"]], span = _block(row, data, anchors[row["id"]])
-                if row["id"] not in headings:
-                    spans.append(span)
+            projected, names, positions = _project_unit(
+                data, grouped[key], anchors,
+                project=project and fmt not in ("txt", "code"),
+                outline=context is not None and any(
+                    json.loads(r["payload"])["kind"] == "heading" for r in grouped[key]
+                ),
+            )
+            parts.update(projected)
+            titles.update(names)
+            spans = [span for uid, span in positions.items() if uid not in headings]
             del data
             units[key] = {
                 "unit_id": key, "ordinal": manifest["ordinal"],
@@ -296,7 +372,7 @@ def _page_units(
             }
     if len(units) != len(grouped):
         raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
-    return [units[key] for key in grouped], [parts[row["id"]] for row in rows]
+    return [units[key] for key in grouped], [parts[row["id"]] for row in rows], titles
 
 
 def _chapter_path(
@@ -368,7 +444,39 @@ def _chapter(
             rows[right]["id"] if right < len(rows) else None)
 
 
-def _outline(parts: list[dict[str, object]], context: int) -> list[dict[str, object]]:
+def _chapter_title(
+    part: dict[str, object], span: Span,
+    body: list[tuple[int, int]], excluded: list[tuple[int, int]],
+) -> str:
+    """目录也按本块原始字节投影。祖先标题不一定随当前窗口返回给阅读器。"""
+    text = str(part["text"])
+    images = part.get("image_nodes", [])
+    if not isinstance(images, list):
+        raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
+    first = max(0, bisect_left(excluded, (span.start,)) - 1)
+    edits = {(max(a, span.start), min(b, span.end)): b""
+             for a, b in excluded[first:bisect_left(excluded, (span.end,))]
+             if b > span.start}
+    # 可见 HTML 图片也占用一个标签范围，用其可见图注替代。
+    edits.update({(n["start"], n["end"]): n["alt"].encode() for n in images})
+    data = text.encode()
+    base = cursor = span.start
+    title = bytearray()
+    content = False
+    edits[span.end, span.end] = b""
+    for (start, end), replacement in sorted(edits.items()):
+        segment = data[cursor - base:start - base]
+        if replacement.strip() or (overlaps(body, cursor, start) and segment.strip()):
+            content = True
+        title.extend(segment)
+        title.extend(replacement)
+        cursor = end
+    return title.decode() if content else ""
+
+
+def _outline(
+    parts: list[dict[str, object]], context: int, visible: dict[str, str],
+) -> list[dict[str, object]]:
     """核对页内每一条父链，不能只核对当前页的第一块。"""
     titles: dict[int, str] = {}
     outline = []
@@ -387,8 +495,10 @@ def _outline(parts: list[dict[str, object]], context: int) -> list[dict[str, obj
             raise LibraryError("LIBRARY_STORAGE_INVALID", 503)
         if part["kind"] == "heading":
             titles[ordinal] = str(part["block_id"])
-            outline.append({"block_id": part["block_id"], "title": part["text"],
-                            "level": len(ancestors) + 1})
+            title = visible[titles[ordinal]]
+            if title.strip():
+                outline.append({"block_id": part["block_id"], "title": title,
+                                "level": len(ancestors) + 1})
     return outline
 
 
@@ -432,13 +542,17 @@ def blocks(
         if len(rows) > limit:
             last = rows[limit - 1]
             token = next_page(db, principal, scope, last["position"], last["id"], now)
-        units, parts = _page_units(
+        units, parts, titles = _page_units(
             db, store, principal, revision, ancestors + rows[:limit],
-            context=len(ancestors),
+            fmt=meta.format, context=len(ancestors) if around is not None else None,
         )
         if around is not None:
-            extra["chapters"] = _outline(parts, len(ancestors))
+            extra["chapters"] = _outline(parts, len(ancestors), titles)
             parts = parts[len(ancestors):]
+            if principal.purpose != "workbench":
+                for part in parts:
+                    part.pop("image_nodes", None)
+                    part.pop("hidden_ranges", None)
         require_scope(db, principal, source, store.clock())
         return {
             "source_id": source, "revision_id": revision,

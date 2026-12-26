@@ -55,6 +55,19 @@ C1 保留来源、人工观点和已采纳推论的类型及根证据 ID，未�
 缺注和无法定位分别记录。A4 仅保留选中的附件与单元级缺件信号，单凭某次出现无法区分未提供
 和主动取消，统一记为 `UNAVAILABLE`，另列单元级缺件原因，不把缺图归因给读者。
 图片清单不贡献文字片段数，也不证明可供模型调用。
+切片规则 c1-v5 与暂存、固定阅读视图共用完整单元的脚注语法、图片位置、可见性和图注。
+脚注正文参与切片，普通引用定义不进正文。图注内的注释和隐藏子树不进入
+清单，代码和转义中的字面量保留。Markdown 和 HTML 空地址图片均按不可用图片登记，图注源码不混入正文。
+仅在 Markdown 识别的 HTML 内追踪隐藏子树，按解析器剥离的容器前缀
+等长遮蔽续行标记，保持原始字节坐标。隐藏空元素只排除自身，不产出图片，也不影响后文。
+内联样式按 [CSS 声明](https://doc.courtbouillon.org/tinycss2/latest/api_reference.html)
+解析注释、属性和值。同一属性按 [重要性和先后顺序](https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Cascade/Introduction)
+决定生效值。支持直接声明的 `display: none`、`visibility: hidden / collapse` 和透明度零。
+不求值变量、函数、外部样式和后代覆盖。自定义属性中的文本不能冒充隐藏声明。
+按语法识别正文，表格按单元格核实。[单、双波浪删除线](https://github.com/remarkjs/remark-gfm#example-singletilde)
+与阅读器一致，任务框仅占[列表项](https://github.github.com/gfm/#task-list-items-extension-)首段行内标记，
+不改变后续块的语法。去除隐藏范围和图片后只剩容器、格式符或文首 BOM 的部分
+不计为正文，字面标点和代码保留。可见图片仍有独立清单，即便没有文字片段。
 原始记录默认按来源和修订计根，人工观点可无根，受控推论要求给出根来源及依据标识。
 主题未发布或建议未审时仅保留排除原因。C1 不建立跨权限的聚合片段。
 
