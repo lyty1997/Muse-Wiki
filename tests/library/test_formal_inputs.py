@@ -19,8 +19,11 @@ from docrestore.library.schema import connect
 from docrestore.library.store import Store
 from docrestore.output.exporters.json_exporter import build_document_json
 from docrestore.pipeline.render import pptx_to_markdown
+from scripts import wiki_c0
 
-from .admit_support import Json, admit, read, stage_url, url
+from .admit_support import (
+    Json, admit, approve, choice, compare, read, stage_url, submit, url,
+)
 from .code_support import code_task
 from .stage_support import counts, pasted, prepare
 from .task_support import fixture_task
@@ -127,6 +130,45 @@ async def test_referenced_image_survives_admission(
     assets = payload["assets"]
     assert isinstance(assets, list)
     assert [a["path"] for a in assets] == [name]
+
+
+@pytest.mark.parametrize("keep", [(), (1,), (2,), (1, 2)])
+async def test_c0_image_controls_after_admission(
+    store: Store, desk: AsyncClient, tmp_path: Path, library_app: FastAPI,
+    keep: tuple[int, ...],
+) -> None:
+    """同注异图、同图异文及缺件在固定版本回读时仍可区分。"""
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    family = 7
+    root = fx.sample.result.parent
+    for number in (1, 2):
+        path = root / "images" / f"{family}-{number}.png"
+        path.write_bytes(wiki_c0.figure(family, number))
+    rows = [wiki_c0.source(family, doc) for doc in (23, 24, 25, 26)]
+    body = "\n\n".join(rows)
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, body) is None
+    item = await prepare(desk, fx.request().model_dump())
+    names = {f"images/{family}-{number}.png" for number in keep}
+    selected = choice(store, item, keep=False)
+    selected["retained_ids"] = [
+        a["ref"]["id"] for a in item["units"][0]["assets"] if a["name"] in names
+    ]
+    assert len(selected["retained_ids"]) == len(names)
+    diff = await compare(desk, item, selected)
+    result = await submit(desk, item, approve(selected, diff["same_hashes"]))
+    assert result.status_code == 200
+    assert await fx.manager.delete_task(fx.task.task_id) == ""
+    page = await read(desk, result.json())
+    found = []
+    for block in page["blocks"]:
+        for ref in block["anchors"]:
+            if ref["kind"] == "attachment":
+                span = ref["span"]
+                raw = body.encode()[span["start"]:span["end"]]
+                found.append((ref["detail"]["name"], raw.decode().strip()))
+    expected = [(row.split("](")[1][:-1], row) for row in rows[:3]]
+    assert found == [pair for pair in expected if pair[0] in names]
 
 
 @pytest.mark.parametrize("kind", ["document", "ppt", "attachment", "code"])
