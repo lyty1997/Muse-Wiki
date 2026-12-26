@@ -995,14 +995,15 @@ class TestStartPpocrServer:
 
     @pytest.mark.asyncio
     async def test_stdout_drain_starts_before_wait_ready(
-        self, monkeypatch: pytest.MonkeyPatch,
+        self, monkeypatch: pytest.MonkeyPatch, unused_tcp_port: int,
     ) -> None:
         """#38：stdout drain 必须在 _wait_server_ready 之前挂起，防启动期 vLLM 狂打
         日志写满 64KB pipe → server logging 阻塞 → 永不就绪死锁。"""
         manager, config = _make_manager(model="paddle-ocr/ppocr-vl")
-        config = config.model_copy(
-            update={"paddle_server_python": sys.executable},
-        )
+        config = config.model_copy(update={
+            "paddle_server_python": sys.executable,
+            "paddle_server_port": unused_tcp_port,
+        })
 
         spy = SpySupervisor(
             make_supervised_process(stdout=object(), stderr=object()),
@@ -1275,6 +1276,7 @@ async def _start_with_spy(
     spy: SpySupervisor,
     monkeypatch: pytest.MonkeyPatch,
     *,
+    port: int = 8119,
     production_runtime: bool = False,
 ) -> EngineManager:
     """用注入的 spy 走一遍 _start_ppocr_server（stub 掉就绪等待与 drain）。"""
@@ -1283,6 +1285,7 @@ async def _start_with_spy(
         gpu_id="0",
         paddle_server_python=sys.executable,
         paddle_server_bootstrap_script=__file__,
+        paddle_server_port=port,
         paddle_server_model_dir="/release/models/vl-recognition",
         production_runtime=production_runtime,
     )
@@ -1310,13 +1313,13 @@ class TestPpocrServerSpawnParams:
 
     @pytest.mark.asyncio
     async def test_spawn_isolates_group_and_dies_with_parent(
-        self, monkeypatch: pytest.MonkeyPatch,
+        self, monkeypatch: pytest.MonkeyPatch, unused_tcp_port: int,
     ) -> None:
         """isolate_group / die_with_parent 均为 True，且只开 stdout+stderr 管道。"""
         spy = SpySupervisor(
             make_supervised_process(stdout=object(), stderr=object()),
         )
-        await _start_with_spy(spy, monkeypatch)
+        await _start_with_spy(spy, monkeypatch, port=unused_tcp_port)
 
         assert len(spy.spawn_calls) == 1
         call = spy.spawn_calls[0]
@@ -1336,7 +1339,7 @@ class TestPpocrServerSpawnParams:
 
     @pytest.mark.asyncio
     async def test_production_spawn_uses_isolated_python(
-        self, monkeypatch: pytest.MonkeyPatch,
+        self, monkeypatch: pytest.MonkeyPatch, unused_tcp_port: int,
     ) -> None:
         """cache cwd 中的 paddle/ 目录不得遮蔽已安装 Paddle package。"""
         spy = SpySupervisor(
@@ -1345,6 +1348,7 @@ class TestPpocrServerSpawnParams:
         await _start_with_spy(
             spy,
             monkeypatch,
+            port=unused_tcp_port,
             production_runtime=True,
         )
 
@@ -1414,13 +1418,13 @@ class TestPpocrServerSpawnParams:
 
     @pytest.mark.asyncio
     async def test_spawn_registers_emergency_cleanup(
-        self, monkeypatch: pytest.MonkeyPatch,
+        self, monkeypatch: pytest.MonkeyPatch, unused_tcp_port: int,
     ) -> None:
         """启动后必须登记兜底名单，否则 kill -9 后端会留孤儿独占显存。"""
         spy = SpySupervisor(
             make_supervised_process(stdout=object(), stderr=object()),
         )
-        manager = await _start_with_spy(spy, monkeypatch)
+        manager = await _start_with_spy(spy, monkeypatch, port=unused_tcp_port)
 
         # spawn 后立即登记 leader，ready 后再登记一次以刷新
         # vLLM EngineCore 等孙进程指纹。真实 supervisor 的内存
