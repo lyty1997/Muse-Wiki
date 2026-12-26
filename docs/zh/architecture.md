@@ -309,6 +309,10 @@ docrestore/
   是整次 Pipeline 输出工作区的 owner，API/upload 在受管对象边界访问同一实例。Pipeline/Renderer
   继续使用工作区 `Path`，外部 `image_dir`（NAS、stage 软链或上传完成目录）不强行映射成 outputs key；
   完整契约见 [Storage 专项设计](backend/storage.md) §8。
+- **语料导出**　网页提交任务时工作目录始终由服务端分配。另可选择服务端导出父目录、
+  浏览器本机授权目录或两者，按本轮可下载内容分别保存。服务端导出目录必须独立于工作和上传根。
+  副本不登记为任务资源，删除、批量清理、续跑和编辑均不触碰它。浏览器目录句柄不传给服务端，
+  用户应选择独立于任务工作区的本机目录。详见[任务接口](backend/api.md)。
 - **Linux 生产运行时**：生产入口以绝对数据根和经 manifest 校验的只读 prefix 组装 FastAPI、OCR worker、
   同源构建后 SPA 与单一 Storage 实例；运行时不依赖源码 checkout、`PYTHONPATH`、Conda 激活、Node、Vite
   或 Nginx。固定根、readiness、生命周期和 staging 契约见

@@ -41,6 +41,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.websockets import WebSocketDisconnect
 
+from docrestore.api.corpus_export import ExportFolder
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
 from docrestore.api.upload import (
     _get_upload_runtime,
@@ -1692,6 +1693,47 @@ async def _guard_task_ocr(
             ) from exc
 
 
+async def _export_folder(
+    req: CreateTaskRequest, manager: TaskManager,
+) -> ExportFolder | None:
+    value = (req.export_dir or "").strip()
+    if not value:
+        return None
+    try:
+        return await asyncio.to_thread(
+            ExportFolder.select, value, manager.storage.managed_roots,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ApiBusinessError(
+            APIErrorCode.EXPORT_DIR_REJECTED, 400,
+            "请选择工作和上传目录之外、服务端可写的导出目录",
+        ) from exc
+
+
+async def _export_corpus(
+    manager: TaskManager, folder: ExportFolder, kind: str,
+    task: Task, results: list[PipelineResult],
+) -> None:
+    # run_task 仍独占工作区，不能再次获取同一批分册锁。
+    snapshot = dataclasses.replace(task, results=results)
+    prefix = _output_prefix(manager, task.output_dir)
+    if not prefix or prefix != task.active_prefix or not results:
+        raise _pending_delivery()
+    docs = _result_doc_dirs(manager, prefix, snapshot)
+    if len(docs) != len(results) or any(result.error for result in results):
+        raise _pending_delivery()
+    for directory in docs:
+        leaf = _delivery_leaf(manager, prefix, directory)
+        if not leaf or not await _published_leaf(
+            manager, snapshot, leaf, registered=True, require_body=True,
+        ):
+            raise _pending_delivery()
+    response = await _download_ready(manager, snapshot, prefix, docs, [])
+    await finish_before_cancel(asyncio.to_thread(
+        folder.publish, task.task_id, bytes(response.body), kind, docs,
+    ))
+
+
 @router.post("/tasks", response_model=TaskResponse)
 async def create_task(
     req: CreateTaskRequest,
@@ -1765,6 +1807,7 @@ async def _create_task_with_reserved_source(
     # 被 rmtree（任意目录递归删除）。详见 _resolve_output_dir。
     output_dir = _resolve_output_dir(req, manager)
     await _check_private_output(output_dir, (pii_cfg or defaults.pii).enable)
+    folder = await _export_folder(req, manager)
 
     try:
         task = manager.create_task(
@@ -1782,8 +1825,14 @@ async def _create_task_with_reserved_source(
             "输出目录正被其它操作占用，请稍后重试",
         ) from exc
     logger.info("任务已创建: task_id=%s", task.task_id)
+
+    async def export(current: Task, results: list[PipelineResult]) -> None:
+        if folder is not None:
+            await _export_corpus(manager, folder, req.export_format, current, results)
+
     bg = asyncio.create_task(
-        manager.run_task(task.task_id),
+        manager.run_task(task.task_id, export=export) if folder is not None
+        else manager.run_task(task.task_id),
         name=f"run-task-{task.task_id}",
     )
     try:
@@ -2507,7 +2556,7 @@ def _result_doc_dirs(
 
 @router.get("/tasks/{task_id}/download")
 async def download_task_result(
-    task_id: str, formats: str | None = None,
+    task_id: str, formats: str | None = None, complete: bool = False,
 ) -> Response:
     """下载任务结果 zip（AGE-13）。
 
@@ -2534,12 +2583,14 @@ async def download_task_result(
     ) as doc_dirs:
         if not doc_dirs and _result_doc_dirs(manager, prefix, task):
             raise _pending_delivery()
-        return await _download_ready(manager, task, prefix, doc_dirs, export_formats)
+        return await _download_ready(
+            manager, task, prefix, doc_dirs, export_formats, complete=complete,
+        )
 
 
 async def _download_ready(
     manager: TaskManager, task: Task, prefix: str, doc_dirs: list[str],
-    export_formats: list[str],
+    export_formats: list[str], *, complete: bool = False,
 ) -> Response:
 
     # 每册独立核验，不能因相邻成稿存在就把本册残余的图片和质量报告写入 ZIP。
@@ -2548,6 +2599,11 @@ async def _download_ready(
         if (leaf := _delivery_leaf(manager, prefix, directory)) is not None
         and await manager.readable_document(leaf)
     ]
+    if complete and (
+        task.status.value != "completed" or len(doc_dirs) != len(task.results)
+        or any(result.error for result in task.results)
+    ):
+        raise _pending_delivery()
     if not doc_dirs:
         raise ApiBusinessError(
             APIErrorCode.TASK_RESULT_NOT_READY, 404, "任务尚未完成或已失败",
@@ -2569,6 +2625,12 @@ async def _download_ready(
         ))
         if export_formats:
             await manager.storage.absorb(workspace, prefix)
+    if complete:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            names = set(archive.namelist())
+            if any((PurePosixPath(d) / "document.md").as_posix() not in names
+                   for d in doc_dirs):
+                raise _pending_delivery()
     filename = f"docrestore_{task.task_id}.zip"
     return Response(
         content=zip_bytes,

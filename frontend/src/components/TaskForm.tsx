@@ -33,6 +33,9 @@ import type {
 import { fromUnknown, renderLocalized, useTranslation } from "../i18n";
 import { CropPanel } from "./CropPanel";
 import { DirectoryPicker } from "./DirectoryPicker";
+import {
+  canPickFolder, pickFolder, type ExportFormat, type ExportOptions,
+} from "../features/task/corpusExport";
 import { SourcePicker } from "./SourcePicker";
 import type { SelectionKind } from "../features/task/fileKind";
 
@@ -224,7 +227,7 @@ function formatGpuLabel(
 interface TaskFormProps {
   readonly onSubmit: (
     imageDir: string,
-    outputDir?: string,
+    destination?: ExportOptions,
     llm?: LLMConfig,
     pii?: PIIConfig,
     ocr?: OCRConfig,
@@ -246,7 +249,10 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const [stored] = useState(loadLlmConfig);
 
   const [imageDir, setImageDir] = useState("");
-  const [outputDir, setOutputDir] = useState("");
+  const [serverDir, setServerDir] = useState("");
+  const [localDir, setLocalDir] = useState<FileSystemDirectoryHandle>();
+  const [format, setFormat] = useState<ExportFormat>("markdown");
+  const [pickerFailed, setPickerFailed] = useState(false);
   const [showDirPicker, setShowDirPicker] = useState(false);
 
   /* LLM 配置（有已保存值时自动填充） */
@@ -888,7 +894,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
 
     onSubmit(
       trimmed,
-      outputDir.trim() || undefined,
+      serverDir.trim() || localDir ? { server: serverDir.trim(), local: localDir, format } : undefined,
       llm,
       pii,
       ocr,
@@ -1273,16 +1279,16 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
         </div>
       )}
 
-      {/* 输出目录 */}
+      {/* 导出副本不参与工作目录清理。 */}
       <div className="form-group">
-        <label htmlFor="output-dir">{t("taskForm.outputDirLabel")}</label>
+        <label htmlFor="output-dir">{t("taskForm.outputDirLabel")} · {t("taskForm.serverFolder")}</label>
         <div className="output-dir-field">
           <input
             id="output-dir"
             type="text"
-            value={outputDir}
+            value={serverDir}
             onChange={(event) => {
-              setOutputDir(event.target.value);
+              setServerDir(event.target.value);
             }}
             placeholder={t("taskForm.outputDirPlaceholder")}
             disabled={disabled}
@@ -1298,6 +1304,33 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
             {t("taskForm.browse")}
           </button>
         </div>
+      </div>
+
+      <div className="form-group">
+        <div className="output-dir-field">
+          <button type="button" className="btn-browse" disabled={disabled || !canPickFolder()}
+            onClick={() => {
+              setPickerFailed(false);
+              void pickFolder().then((folder) => {
+                if (folder) setLocalDir(folder);
+              }).catch(() => { setPickerFailed(true); });
+            }}>
+            {t("taskForm.localFolder")}
+          </button>
+          {localDir && <button type="button" className="btn-browse export-folder" disabled={disabled}
+            onClick={() => { setLocalDir(undefined); }}>{localDir.name} ×</button>}
+          <select aria-label={t("taskForm.exportType")} value={format} disabled={disabled}
+            onChange={event => {
+              const value = event.target.value;
+              if (value === "markdown" || value === "zip" || value === "both") setFormat(value);
+            }}>
+            <option value="markdown">Markdown</option>
+            <option value="zip">ZIP</option>
+            <option value="both">Markdown + ZIP</option>
+          </select>
+        </div>
+        <small>{t(canPickFolder() ? "taskForm.exportHint" : "taskForm.localUnavailable")}</small>
+        {pickerFailed && <p role="alert">{t("taskForm.pickerFailed")}</p>}
       </div>
 
       {/* OCR 引擎 + GPU 选择 */}
@@ -1712,9 +1745,9 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
       {/* 目录选择器弹窗 */}
       {showDirPicker && (
         <DirectoryPicker
-          initialPath={outputDir || undefined}
+          initialPath={serverDir || undefined}
           onSelect={(path) => {
-            setOutputDir(path);
+            setServerDir(path);
             setShowDirPicker(false);
           }}
           onClose={() => {

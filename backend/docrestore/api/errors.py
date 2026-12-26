@@ -121,6 +121,7 @@ class APIErrorCode(StrEnum):
     # ── 文件系统边界（任意删除防护）──────────────────
     #: 请求级 output_dir 不在受信工作根下（防 DELETE 任务 rmtree 任意目录）
     OUTPUT_DIR_REJECTED = "OUTPUT_DIR_REJECTED"
+    EXPORT_DIR_REJECTED = "EXPORT_DIR_REJECTED"
 
     # ── 输出导出（Epic D：docx / pdf / ...）──────────
     #: formats 含未知 / 未启用的导出格式（fail-closed 白名单，params.format）

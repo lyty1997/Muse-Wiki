@@ -16,6 +16,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createTask, getTaskResults, type CreateTaskBody } from "../../api/client";
 import type { ProcessingMode, TaskResponse, TaskResultResponse } from "../../api/schemas";
 import { fromUnknown, type LocalizedError } from "../../i18n";
+import { saveCorpus, type ExportOptions } from "./corpusExport";
 import {
   mergeProgressFrame,
   type ProgressBuckets,
@@ -54,6 +55,7 @@ interface UseTaskRunnerReturn {
   taskResult: TaskResultResponse | undefined;
   /** 错误信息 */
   error: LocalizedError | undefined;
+  exportWarnings: LocalizedError[];
   /** WS 连接状态 */
   wsState: WsState;
   /** 是否在轮询 */
@@ -65,7 +67,7 @@ interface UseTaskRunnerReturn {
   /** 启动任务 */
   startTask: (
     imageDir: string,
-    outputDir?: string,
+    destination?: ExportOptions,
     llm?: CreateTaskBody["llm"],
     pii?: CreateTaskBody["pii"],
     ocr?: CreateTaskBody["ocr"],
@@ -78,6 +80,7 @@ interface UseTaskRunnerReturn {
 }
 
 export function useTaskRunner(): UseTaskRunnerReturn {
+  const destinationRef = useRef<ExportOptions | undefined>(undefined);
   const [taskId, setTaskId] = useState<string | undefined>();
   const [status, setStatus] = useState<TaskStatus>("idle");
   const [progresses, setProgresses] = useState<ProgressBuckets>({});
@@ -90,6 +93,7 @@ export function useTaskRunner(): UseTaskRunnerReturn {
     TaskResultResponse | undefined
   >();
   const [error, setError] = useState<LocalizedError | undefined>();
+  const [exportWarnings, setExportWarnings] = useState<LocalizedError[]>([]);
   const [wsState, setWsState] = useState<WsState>("closed");
   const [pollingEnabled, setPollingEnabled] = useState(false);
   const [refineEnabled, setRefineEnabled] = useState(true);
@@ -100,6 +104,7 @@ export function useTaskRunner(): UseTaskRunnerReturn {
   const generation = useRef(0);
   const cleanup = useCallback(() => {
     generation.current += 1;
+    destinationRef.current = undefined;
     unsubscribe.current?.();
     unsubscribe.current = undefined;
   }, []);
@@ -147,12 +152,24 @@ export function useTaskRunner(): UseTaskRunnerReturn {
 
       switch (resp.status) {
         case "completed": {
+          const destination = destinationRef.current;
           cleanup();
           setPollingEnabled(false);
           // 必须先拉到结果再翻 completed，详情只在本次交付首次挂载时读取初值。
           // 拉取失败（重试耗尽）→ 翻 failed 而非 completed，避免空白完成态（#48）。
           const delivery = generation.current;
+          if (resp.error) setExportWarnings([{ key: "errors.task.serverExport", fallback: resp.error }]);
           const ok = await fetchResult(tid, delivery);
+          if (generation.current !== delivery) return;
+          if (destination?.local) {
+            try {
+              await saveCorpus(tid, destination.local, destination.format);
+            } catch {
+              if (generation.current !== delivery) return;
+              setExportWarnings(previous => [...previous,
+                { key: "errors.task.localExport", fallback: "本机导出失败" }]);
+            }
+          }
           if (generation.current === delivery) setStatus(ok ? "completed" : "failed");
           break;
         }
@@ -198,9 +215,11 @@ export function useTaskRunner(): UseTaskRunnerReturn {
 
   /** 启动任务 */
   const startTask = useCallback<UseTaskRunnerReturn["startTask"]>(
-    (imageDir, outputDir, llm, pii, ocr, code, ppt, cropBoxes) => {
+    (imageDir, destination, llm, pii, ocr, code, ppt, cropBoxes) => {
       // 重置状态
       cleanup();
+      destinationRef.current = destination;
+      setExportWarnings([]);
       const run = generation.current;
       setTaskId(undefined);
       setStatus("pending");
@@ -225,7 +244,8 @@ export function useTaskRunner(): UseTaskRunnerReturn {
         try {
           const resp = await createTask({
             image_dir: imageDir,
-            output_dir: outputDir,
+            export_dir: destination?.server,
+            export_format: destination?.format,
             llm,
             pii,
             ocr,
@@ -250,6 +270,7 @@ export function useTaskRunner(): UseTaskRunnerReturn {
   /** 重置 */
   const reset = useCallback(() => {
     cleanup();
+    setExportWarnings([]);
     setTaskId(undefined);
     setStatus("idle");
     setProgresses({});
@@ -273,6 +294,7 @@ export function useTaskRunner(): UseTaskRunnerReturn {
     allResults,
     taskResult,
     error,
+    exportWarnings,
     wsState,
     pollingEnabled,
     refineEnabled,

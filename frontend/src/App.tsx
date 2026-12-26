@@ -53,6 +53,7 @@ function App(): React.JSX.Element {
     llmUnavailable,
     allResults,
     error,
+    exportWarnings,
     wsState,
     pollingEnabled,
     refineEnabled,
@@ -225,6 +226,9 @@ function App(): React.JSX.Element {
               )}
             </>
           )}
+          {isTerminal && (isCreateMode || detailId === taskId) && exportWarnings.map(warning => (
+            <p role="alert" key={warning.key}>{renderLocalized(warning, t)}</p>
+          ))}
           {detailId !== undefined && (
             <TaskDetail
               key={detailId}

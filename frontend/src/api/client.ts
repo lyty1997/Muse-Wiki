@@ -84,6 +84,8 @@ const API_BASE = "/api/v1";
 export interface CreateTaskBody {
   image_dir: string;
   output_dir?: string | undefined;
+  export_dir?: string | undefined;
+  export_format?: "markdown" | "zip" | "both" | undefined;
   llm?: {
     /** 云端 / 本地 provider（#49 显式契约，与后端 LLMConfig.provider 对齐） */
     provider?: "cloud" | "local" | undefined;

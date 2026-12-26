@@ -9,8 +9,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createTask, getTask, getTaskResults } from "../../../src/api/client";
 import type { TaskResponse, TaskResultsResponse } from "../../../src/api/schemas";
 import { useTaskRunner } from "../../../src/features/task/useTaskRunner";
+import { saveCorpus } from "../../../src/features/task/corpusExport";
 import { useTaskProgress } from "../../../src/features/task/useTaskProgress";
 
+vi.mock("../../../src/features/task/corpusExport", () => ({ saveCorpus: vi.fn() }));
 vi.mock("../../../src/api/client", async (original) => ({
   ...await original<typeof import("../../../src/api/client")>(),
   createTask: vi.fn(), getTask: vi.fn(), getTaskResults: vi.fn(),
@@ -74,6 +76,28 @@ async function running(): Promise<{ current: ReturnType<typeof useTaskRunner> }>
 async function disconnect(): Promise<void> {
   await dispatch(() => { emit("close"); });
 }
+
+it("双端导出失败仍可查看结果，本机句柄不上传", async () => {
+  const { result } = renderHook(useTaskRunner);
+  const local = { name: "本机" } as FileSystemDirectoryHandle;
+  vi.mocked(getTask).mockResolvedValue({ ...current("one"), error: "导出失败" });
+  vi.mocked(saveCorpus).mockRejectedValue(new Error("写入失败"));
+  await dispatch(() => {
+    result.current.startTask("one", { server: "/nas", local, format: "both" });
+  });
+  const request = vi.mocked(createTask).mock.calls[0]?.[0];
+  expect(request).toMatchObject({ export_dir: "/nas", export_format: "both" });
+  expect(JSON.stringify(request)).not.toContain("本机");
+  expect(request).not.toHaveProperty("output_dir");
+  await disconnect();
+  expect(saveCorpus).toHaveBeenCalledWith("one", local, "both");
+  expect(result.current.status).toBe("completed");
+  expect(result.current.allResults).toHaveLength(1);
+  expect(result.current.exportWarnings.map(item => item.key))
+    .toEqual(["errors.task.serverExport", "errors.task.localExport"]);
+  await dispatch(result.current.reset);
+  expect(result.current.exportWarnings).toEqual([]);
+});
 
 const progress = (percent: number, stage = "ocr"): NonNullable<TaskResponse["progress"]> => ({
   stage, percent, current: percent, total: 100, subtask: "vol", message: "report",

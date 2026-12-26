@@ -153,6 +153,8 @@ class CodeRestoreConfigRequest(BaseModel):
 class CreateTaskRequest(BaseModel):
     image_dir: str
     output_dir: str | None = None
+    export_dir: str | None = None
+    export_format: Literal["markdown", "zip", "both"] = "markdown"
     llm: LLMConfigRequest | None = None
     ocr: OCRConfigRequest | None = None
     pii: PIIConfigRequest | None = None
@@ -432,12 +434,28 @@ class GPUListResponse(BaseModel):
   已登记分册后，质量接口只汇总本任务的分册报告，私有输出仍先核验全树。
   PPTX 直解析的插图、ZIP 与资料库共用本轮抽取清单，旧图片即使仍在磁盘也不参与交付。
 
+`export_dir` 为可写的服务端绝对目录（可含挂载的 NAS，允许在已有目录下新建一级），须在工作和上传受管根之外。
+留空只保留工作副本。新任务全部成功后，按下载规则在该目录新建 `docrestore_<任务ID>`，
+保留分册、Markdown 和配图。已有同名结果不覆盖，选择后改指的目录拒写。
+无效目录在建任务前返回 400。处理中取消或分册失败不导出。进入最终写入后拒绝取消，
+避免出现已取消却仍发布副本。仅服务端副本写入失败时任务仍为 completed，
+状态查询的 error 返回固定导出告警，仍可下载和独立保存本机副本。
+导出的快照不跟随编辑或任务删除。重试和续跑不复用外部写入授权。
+本机自动保存使用下载参数 `complete=true`，仅接受已完成且每册均含正文的 ZIP。
+普通下载仍可取回成功分册。浏览器写入中断可能留下部分文件，检查后可手动重新下载。
+旧客户端的 `output_dir` 仍表示随任务清理的受管工作目录，不能当作永久导出路径。
+
+`export_format` 可选 Markdown 目录、ZIP 或两者。网页还可独立选择本机目录，授权句柄仅在
+浏览器内存中保留，完成后从下载接口保存。每次新建独立目录，写入不完整时明确提示可能有残留。
+关闭网页会中断本机保存，服务端导出不受影响。不支持目录授权时仍可手动下载 ZIP。
+本机目录不经服务器核验，切勿选择会随任务删除的工作或上传目录。
+
 请求示例：
 
 ```json
 {
   "image_dir": "/path/to/images",
-  "output_dir": "/path/to/output",
+  "export_dir": "/path/to/corpus",
   "llm": {
     "model": "openai/glm-5",
     "api_key": "<YOUR_API_KEY>"

@@ -23,6 +23,7 @@
     "@tiptap/pm": "^3.22.4",
     "@tiptap/react": "^3.22.4",
     "@tiptap/starter-kit": "^3.22.4",
+    "fflate": "0.8.4",
     "katex": "^0.16.47",
     "marked": "^18.0.2",
     "mathlive": "^0.110.0",

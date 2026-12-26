@@ -3074,11 +3074,14 @@ body {
 /* ── Output dir field with browse button ──────────── */
 .output-dir-field {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   align-items: stretch;
 }
 
-.output-dir-field input {
+.output-dir-field input,
+.output-dir-field select {
+  min-width: 9rem;
   flex: 1;
   padding: 0.625rem 0.75rem;
   border: 1px solid var(--color-border);
@@ -3104,6 +3107,12 @@ body {
   color: var(--color-text);
   white-space: nowrap;
   transition: border-color 0.2s, background 0.2s;
+}
+
+.btn-browse.export-folder {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .btn-browse:hover:not(:disabled) {

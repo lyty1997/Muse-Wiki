@@ -282,9 +282,18 @@ export const en: Record<TranslationKey, string> = {
 
   // ── Task form ──
   "taskForm.sourceLabel": "Image Source",
-  "taskForm.outputDirLabel": "Output Directory",
+  "taskForm.outputDirLabel": "Export folder (optional)",
+  "taskForm.serverFolder": "Server",
+  "taskForm.localFolder": "Choose local folder",
+  "taskForm.exportType": "Export format",
+  "taskForm.exportHint": "You can save to both locations. Keep this tab open for local exports. Deleting a task keeps exported copies.",
+  "taskForm.localUnavailable": "Local folders are unavailable here. Download the ZIP after processing.",
+  "taskForm.pickerFailed": "Could not open the folder. Check browser permissions.",
+  "errors.task.localExport": "Local export failed. Some files may have been saved. Check each volume and download the ZIP.",
+  "errors.task.serverExport": "Server export failed. Check permissions, duplicate names and free space. You can still download the result.",
+  "errors.api.export_dir_rejected": "Choose a writable server folder outside the work and upload roots.",
   "taskForm.outputDirPlaceholder":
-    "Leave empty for auto-generated path (/tmp/docrestore_xxx)",
+    "Leave blank to skip export. Deleting a task keeps exported files.",
   "taskForm.browse": "Browse...",
   "taskForm.ocrEngine": "OCR Engine",
   "taskForm.gpu": "GPU",

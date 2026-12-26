@@ -50,7 +50,7 @@ vi.mock("../../src/features/task/useTaskRunner", () => ({
   useTaskRunner: () => {
     const [present, setPresent] = useState(true);
     return present
-      ? { taskId: "recent", status: "completed", allResults: [{ ...result, task_id: "recent" }],
+      ? { taskId: "recent", status: "completed", exportWarnings: [], allResults: [{ ...result, task_id: "recent" }],
         reset: () => { setPresent(false); } }
       : { taskId: undefined, status: "idle", allResults: [] };
   },

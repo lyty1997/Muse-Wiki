@@ -213,6 +213,8 @@ class CreateTaskRequest(BaseModel):
 
     image_dir: str
     output_dir: str | None = None
+    export_dir: str | None = None
+    export_format: Literal["markdown", "zip", "both"] = "markdown"
     llm: LLMConfigRequest | None = None
     ocr: OCRConfigRequest | None = None
     pii: PIIConfigRequest | None = None

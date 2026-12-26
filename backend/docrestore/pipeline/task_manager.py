@@ -101,7 +101,9 @@ _MAX_SHUTDOWN_DRAIN_ROUNDS = 5
 
 # 取消属于用户主动状态转换，不包含第三方异常、路径或正文，可保持现有 UX；
 # 其它 production task.error 一律转稳定码 + 不可逆摘要。
+_EXPORT_FAILED = "语料导出失败，请检查目录权限和剩余空间。处理结果仍可下载。"
 _PUBLIC_TASK_ERRORS = frozenset({
+    _EXPORT_FAILED,
     "任务取消", "用户取消", ProcessTerminationError.code, DOCUMENT_NOT_READY,
 })
 
@@ -151,6 +153,7 @@ class Task:
     published_reports: set[str] | None = field(default=None, repr=False)
     # 新建任务没有请求级覆盖时，None 表示沿用服务默认，不能据残留文件猜测。
     mode_recorded: bool = False
+    exporting: bool = field(default=False, repr=False)
     # 保留调用方路径，同时固定实际工作根。别名改指不能转移交付或回收责任。
     output_root: str | None = None
     legacy_roots: frozenset[str] | None = None
@@ -923,6 +926,7 @@ class TaskManager:
             if task.status in _TERMINAL_STATUSES:
                 return False
             task.status = new_status
+            task.exporting = False
             if safe_results is not None:
                 task.results = safe_results
             task.error = safe_error
@@ -996,6 +1000,8 @@ class TaskManager:
 
     async def run_task(  # noqa: C901
         self, task_id: str,
+        *,
+        export: Callable[[Task, list[PipelineResult]], Awaitable[None]] | None = None,
     ) -> None:
         """PENDING → PROCESSING → pipeline.process_tree() → COMPLETED / FAILED"""
         task: Task | None = None
@@ -1057,8 +1063,18 @@ class TaskManager:
                     )
                 return
 
+            # 仍持有本次工作区，导出结束前不公布完成态，避免与清理并发。
+            warning = None
+            if export is not None and task.status is TaskStatus.PROCESSING:
+                task.exporting = True
+                try:
+                    await export(task, results)
+                except Exception as exc:
+                    logger.warning("任务 %s 导出失败：%s", task_id, type(exc).__name__)
+                    warning = _EXPORT_FAILED
+
             if not await self._finalize(
-                task_id, TaskStatus.COMPLETED, results=results,
+                task_id, TaskStatus.COMPLETED, results=results, error=warning,
             ):
                 # 已被并发 cancel_task 置为终态 → 不覆盖（单一真相源，issue #12）
                 logger.info(
@@ -1067,7 +1083,7 @@ class TaskManager:
                 return
 
             await self._persist_results(
-                task_id, results, status="completed",
+                task_id, results, status="completed", error=warning,
             )
         except asyncio.CancelledError:
             logger.info("任务 %s 被取消（应用关闭或用户取消）", task_id)
@@ -1901,6 +1917,8 @@ class TaskManager:
 
         if task.status not in (TaskStatus.PENDING, TaskStatus.PROCESSING):
             return f"任务状态为 {task.status.value}，无法取消"
+        if task.exporting:
+            return "处理已完成，正在保存导出副本，无法取消"
 
         # 取消 asyncio.Task
         bg = self._running_tasks.get(task_id)
