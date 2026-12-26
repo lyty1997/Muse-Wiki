@@ -40,6 +40,8 @@ dependencies = [
     "python-pptx>=1.0",
     "python-multipart>=0.0.9",
     "PyYAML>=6.0",
+    # Wiki 长文分块使用 Unicode 扩展字素；实际版本进入分块指纹。
+    "regex>=2024.11.6",
     "uvicorn>=0.30",
     "websockets>=12.0",
 ]
@@ -132,6 +134,7 @@ module = [
     "spacy", "spacy.*",
     "weasyprint", "weasyprint.*",
     "openpyxl", "openpyxl.*",
+    "regex",
 ]
 ignore_missing_imports = true
 
