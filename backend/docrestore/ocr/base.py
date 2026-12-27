@@ -600,14 +600,18 @@ class WorkerBackedOCREngine(ABC):
     # 优雅 shutdown 命令等 worker 响应的最长时间（秒）。
     # 远短于 _get_timeout() 的 OCR 超时（300s+），避免 worker 假死时 shutdown 雪崩。
     SHUTDOWN_COMMAND_TIMEOUT_SECONDS = 3.0
+    wait_for_shutdown_exit = False
 
     async def _send_graceful_shutdown_command(self) -> None:
         """发送有界 graceful 命令；失败只影响诊断，不跳过强制收口。"""
         try:
-            await asyncio.wait_for(
-                self._send_command({"cmd": "shutdown"}),
-                timeout=self.SHUTDOWN_COMMAND_TIMEOUT_SECONDS,
-            )
+            proc = self._process
+            async with asyncio.timeout(self.SHUTDOWN_COMMAND_TIMEOUT_SECONDS):
+                reply = await self._send_command({"cmd": "shutdown"})
+                if (self.wait_for_shutdown_exit and reply.get("ok") is True
+                        and proc is not None):
+                    # 成功回执可能早于模型释放。等待与命令共享时限，之后仍须确认整棵树。
+                    await proc.wait()
         except (Exception, TimeoutError) as exc:
             if self._production_runtime:
                 logger.debug(

@@ -24,7 +24,7 @@ from .tables import AmbiguousTable, html_table
 
 TARGET, LIMIT = 512, 1024
 VERSION = (
-    f"c1-v8:{TARGET}:{LIMIT}:regex-{version('regex')}:css-{version('tinycss2')}:"
+    f"c1-v9:{TARGET}:{LIMIT}:regex-{version('regex')}:css-{version('tinycss2')}:"
     f"markdown-{version('markdown-it-py')}"
 )
 _GRAPHEME = regex.compile(r"\X")

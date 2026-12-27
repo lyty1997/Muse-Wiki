@@ -138,7 +138,8 @@ def _companions(
 
 
 _TABLE_VERSIONS = {
-    "xlsx": b"\0table-rows-v2\0",
+    "xlsx": b"\0table-rows-v3\0",
+    "pptx": b"\0table-rows-v3\0",
     "pdf": b"\0complete-table-v1\0",
     "docx": b"\0complete-table-v1\0",
 }

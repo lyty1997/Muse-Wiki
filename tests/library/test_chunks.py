@@ -161,6 +161,61 @@ async def test_tables(
     assert sum(p.text == header for c in result.chunks for p in c.parts) == 1
 
 
+@pytest.mark.parametrize("prefix", ["\ufeff", "[^中文]: ", "\ufeff<div>一</div>\n\n"])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_physical_literal_long_table(
+    desk: AsyncClient, store: Store, owner: Principal, monkeypatch: pytest.MonkeyPatch,
+    prefix: str, *, legacy: bool,
+) -> None:
+    rows = ["数" * 520, "值" * 520]
+    raw = (
+        prefix + "<table><tr><td>甲😀\n\n`</td>` 112.8\n\n<td hidden>秘密<td>乙"
+        + "".join(f"<tr><td>{value}<td>x<td>y" for value in rows) + "</table>"
+    )
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(reading, "html_table", _unaligned)
+        stage = await prepare(desk, pasted(raw))
+        saved = await admit(desk, store, stage)
+    before = (await read(desk, saved))["blocks"]
+    cells = [a for b in before for a in b["anchors"] if a["kind"] == "cell"]
+    assert len(cells) == (0 if legacy else 9)
+    manifest = build(store, owner, saved)
+    await verify(desk, saved, manifest)
+    text = "\n".join(c.text for c in manifest.chunks)
+    assert text.count("112.8") == 1
+    assert "秘密" not in text
+    assert all(text.count(row) == 1 for row in rows)
+    assert (await read(desk, saved))["blocks"] == before
+
+
+@pytest.mark.parametrize("literal", [
+    "`</td>`", r"\</td>", "`<td>`", "`</table>`", "~~~\n</tr>\n~~~",
+])
+@pytest.mark.parametrize("prefix", ["", "> "])
+async def test_physical_literal_slices(
+    desk: AsyncClient, store: Store, owner: Principal, literal: str, prefix: str,
+) -> None:
+    """独立核对原始格值的结尾，避免完整阅读正常、C1 却丢掉后半格。"""
+    number = "112.8"
+    for end in ("", "</td>"):
+        raw = f"<table><tr><td>甲😀\n\n{literal}\n{number}\n\n{end}<td>乙</table>"
+        body = "\r\n".join(prefix + line for line in raw.splitlines())
+        stage = await prepare(desk, pasted(body))
+        saved = await admit(desk, store, stage)
+        page = await read(desk, saved)
+        block, = page["blocks"]
+        cells = block["table"]["cells"]
+        assert len(cells) == 2
+        stop = cells[0]["value"]["end"]
+        unit, = stage["units"]
+        assert unit["text"].encode()[stop:].startswith((end + "<td>").encode())
+        result = build(store, owner, saved)
+        await verify(desk, saved, result)
+        assert not result.excluded
+        assert "".join(c.text for c in result.chunks).count(number) == 1
+
+
 @pytest.mark.parametrize(("implicit", "legacy"), [
     (True, False), (True, True), (False, False),
 ])

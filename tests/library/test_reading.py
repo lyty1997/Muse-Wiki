@@ -47,6 +47,29 @@ def parse(text: str, fmt: Literal["markdown", "code"] = "markdown") -> Reading:
     return parse_reading(unit(text), text.encode(), fmt)
 
 
+@pytest.mark.parametrize("prefix", [
+    "\ufeff", "[^中文]: ", "\ufeff<div>一</div>\n\n", "[^😀]: <div>一</div>\r\n\r\n",
+])
+def test_physical_literal_utf8(prefix: str) -> None:
+    text = prefix + "<table>\n<tr><td>甲</table>😀"
+    table, = [b.table for b in parse(text).blocks if b.table]
+    cell, = table.cells
+    assert text.encode()[cell.value.start:cell.value.end].decode() == "甲"
+    assert cell.element.start == text.encode().index(b"<td>")
+
+
+@pytest.mark.parametrize("tag", ["<td>", "</td>", "</tr>", "</table>"])
+def test_physical_literal_offsets(tag: str) -> None:
+    left = f"<table><tr><td>甲😀\r\n\r\n`{tag}` 112.8\r\n\r\n"
+    right = "<td>乙</table>"
+    for end in ("", "</td>"):
+        block, = parse(left + end + right).blocks
+        assert block.table is not None
+        a, b = block.table.cells
+        assert a.value.end == len(left.encode())
+        assert a.element.end == b.element.start == len((left + end).encode())
+
+
 def test_implicit_hidden_subtrees_match_parse5() -> None:
     """由独立的 HTML 树确定真实边界，避免使用同一份错误投影生成预期。"""
     frontend = Path(__file__).resolve().parents[2] / "frontend"

@@ -107,10 +107,18 @@ class Lines:
     @cached_property
     def html_tables(self) -> tuple[bytes, list[tuple[int, int]]]:
         """每单元至多解析一次容器，标签坐标仍可直接回切原文。"""
-        if b"\r" not in self.data and b"\n" not in self.data:
-            return self.data, []
-        view, prefixes = table_source(self.data.decode())
-        return view.encode(), prefixes
+        text = self.data.decode()
+        view, prefixes = table_source(text)
+        encoded = view.encode()
+        if len(encoded) == len(self.data):
+            return encoded, prefixes
+        # 结构视图只把原字符替换为空格。多字节的前缀被遮蔽时，
+        # 必须按原字符的 UTF-8 宽度填充，后续所有块仍按原始字节定位。
+        aligned = bytearray()
+        for original, masked in zip(text, view, strict=True):
+            raw = original.encode()
+            aligned.extend(raw if original == masked else b" " * len(raw))
+        return bytes(aligned), prefixes
 
     def span(self, start: int, end: int) -> Span:
         if start < 0 or end < start or end > len(self.data):

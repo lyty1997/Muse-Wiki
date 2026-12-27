@@ -265,6 +265,21 @@ class TestPptxFailClosed:
 class TestPptxExport:
     """真导出（需 python-pptx）：slide 数=页数 + 派生标题 + 图片 + 公式文本。"""
 
+    @pytest.mark.parametrize("literal", [
+        "`</td>`", r"\<td>", "`</table>`", "![`&lt;/td>`](images/m.jpg)",
+    ])
+    def test_physical_literal_slide(self, tmp_path: Path, literal: str) -> None:
+        from pptx import Presentation
+
+        source = tmp_path / "document.md"
+        value = f"{literal} 112.8"
+        source.write_text(f"<table><tr><td>甲\n\n{value}\n\n<td>乙</table>")
+        out = tmp_path / "slides.pptx"
+        export_to_cache(PptxExporter(), source, tmp_path / "images", out)
+        slide, = Presentation(str(out)).slides
+        shape, = slide.shapes
+        assert [cell.text for cell in shape.table.iter_cells()] == [f"甲 {value}", "乙"]
+
     def test_implicit_quoted_cells_keep_text_and_image(self, tmp_path: Path) -> None:
         from pptx import Presentation
 

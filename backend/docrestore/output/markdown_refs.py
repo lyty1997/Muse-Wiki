@@ -28,6 +28,7 @@ from markdown_it.rules_block.fence import make_fence_rule
 from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import (
     StateInline, autolink, backtick, html_inline,
+    escape as parse_escape,
     image as parse_image, link as parse_link,
 )
 from markdown_it.token import Token
@@ -295,6 +296,9 @@ def _source_parser(*, reading: bool, definitions: bool = False) -> MarkdownIt:
 
 
 _PARSER = _source_parser(reading=False)
+# 取格时须在 text_join 把转义并入普通文字之前保留它的原文位置。
+_TABLE_LITERALS = _source_parser(reading=False).disable("text_join")
+_TABLE_LITERALS.inline.ruler.at("escape", _with_position(parse_escape))
 _TARGETS = _source_parser(reading=False, definitions=True)
 _READING = _source_parser(reading=True)
 _EVIDENCE = configure_markdown(MarkdownIt("commonmark"))
@@ -614,29 +618,55 @@ def rendered_tables(text: str) -> Iterator[re.Match[str]]:
 
 
 def table_contents(text: str) -> Iterator[tuple[re.Match[str], str]]:
-    """保留原文匹配供替换和排版。取格值时只遮蔽解析器确认的容器前缀。"""
+    """保留原文匹配。格值仅解释真实标签，代码和公式中的实体也须按字面取值。"""
     view: str | None = None
+    literals = _markdown_literals(text, html_blocks=False, escapes=True)
+    left = right = 0
     for table in rendered_tables(text):
         if view is None:
             view, _ = table_source(text)
-        yield table, view[table.start():table.end()]
+        start, end = table.span()
+        parts: list[str] = []
+        for match in _TABLE_SPECIAL.finditer(text, start, end):
+            pos = match.start()
+            if match[0] == "&":
+                while right <= pos:
+                    left, right = next(literals, (len(text), len(text)))
+                if pos < left:
+                    continue
+                entity = "&amp;"
+            elif view[pos] == "<":
+                continue
+            else:
+                entity = "&lt;"
+            parts.extend((view[start:pos], entity))
+            start = match.end()
+        parts.append(view[start:end])
+        yield table, "".join(parts)
+
+
+_TABLE_SPECIAL = re.compile("[<&]")
 
 
 def table_source(text: str) -> tuple[str, list[tuple[int, int]]]:
-    """返回等长表格视图和被遮蔽的引用前缀 UTF-8 区间。"""
+    """取格和定位共用等长结构视图。仅引用前缀从原文摘录排除，字面标签仍是正文。"""
+    blocks = _PARSER.parse(text)
+    view = markdown_html(text, blocks=blocks)
     if not re.search(r"[\r\n][ \t]*>", text):
-        return text, []
+        return view, []
     # 每个已识别的引用层只消费自己的一层标记，包括空行和跨块表。
     # 原生 HTML 格内的比较符即便独占一行，也不属于额外的引用层。
     lines = re.split(r"(\r\n?|\n)", text)
     ends: dict[int, int] = {}
     prefix = re.compile(r"[ \t]*>")
-    for block in _PARSER.parse(text):
+    for block in blocks:
         if block.type == "blockquote_open" and block.map:
             for i in range(*block.map):
                 if marker := prefix.match(lines[2 * i], ends.get(i, 0)):
                     ends[i] = marker.end()
     starts = [0, *(m.end() for m in _NEWLINE.finditer(text))]
+    # markdown_html 可能已遮蔽多行标签的续行前缀。按原文计层，避免重复消费比较符。
+    lines = re.split(r"(\r\n?|\n)", view)
     ranges = []
     for i, end in ends.items():
         lines[2 * i] = " " * end + lines[2 * i][end:]
@@ -852,11 +882,28 @@ def markdown_html(text: str, *, blocks: list[Token] | None = None) -> str:
     return "".join(parts)
 
 
-def _markdown_literals(text: str, html_blocks: bool) -> Iterator[tuple[int, int]]:
+def _inline_literals(
+    block: Token, escapes: bool, base: int = 0,
+) -> Iterator[tuple[int, int]]:
+    """子令牌的位置相对其解析输入。图片替代文字独立解析，逐层还原到行内块。"""
+    for token in block.children or ():
+        if token.type in ("code_inline", "math_inline") or (
+            escapes and token.type == "text_special" and token.info == "escape"
+        ):
+            yield base + token.meta["source_start"], base + token.meta["source_end"]
+        elif token.type == "image" and escapes:
+            inner = base + token.meta["source_start"] + len("![")
+            yield from _inline_literals(token, escapes, inner)
+
+
+def _markdown_literals(
+    text: str, html_blocks: bool, *, escapes: bool = False,
+) -> Iterator[tuple[int, int]]:
     """清理时保护完整代码和数学块，行内字面量仅保护实际定界范围。"""
     rows = _SourceRows(text)
     cell = False
-    for block in _PARSER.parse(text):
+    parser = _TABLE_LITERALS if escapes else _PARSER
+    for block in parser.parse(text):
         if block.type in ("tr_open", "tr_close"):
             cell = block.type == "tr_open"
         if not block.map:
@@ -868,15 +915,14 @@ def _markdown_literals(text: str, html_blocks: bool) -> Iterator[tuple[int, int]
         ):
             yield rows.starts[start], end
         elif block.type == "inline":
-            literals = [t for t in block.children or ()
-                        if t.type in ("code_inline", "math_inline")]
+            literals = list(_inline_literals(block, escapes))
             if not literals:
                 continue
             _, locate = rows.positions(block, cell)
             ranges = []
-            for token in literals:
-                _, left = locate(token.meta["source_start"])
-                _, right = locate(token.meta["source_end"] - 1)
+            for first, limit in literals:
+                _, left = locate(first)
+                _, right = locate(limit - 1)
                 if left is None or right is None or left > right:
                     # 解析器消化了容器前缀等字符，无法定位时不从本块删字。
                     yield rows.starts[start], end

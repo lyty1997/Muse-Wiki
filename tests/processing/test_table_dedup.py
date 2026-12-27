@@ -53,6 +53,114 @@ def test_signatures_distinguish_real_tables_from_display_examples() -> None:
 
 
 class TestSignature:
+    @pytest.mark.parametrize("alt", [
+        "`@`", r"\@", "$@$", "图 ![`@`](images/n.jpg)",
+    ])
+    def test_physical_literal_alt(self, alt: str) -> None:
+        raw = (
+            "<table><tr><th>A<th>B<tr><td>甲\n\n"
+            f"![{alt}](images/m.jpg) 112.8\n\n<td>乙</table>"
+        )
+        a, b = raw.replace("@", "&lt;/td>"), raw.replace("@", "</td>")
+        assert table_signature_counts(a) != table_signature_counts(b)
+        assert not dedup_html_tables(a + "\n\n" + b, sim_threshold=1)[1]
+
+    @pytest.mark.parametrize("quote", ["", "> ", "> > "])
+    def test_physical_literal_escaped_entity(self, quote: str) -> None:
+        def sample(value: str, *, inline: bool = True) -> str:
+            sep = "\n\n" if inline else " "
+            raw = (
+                f"<table><tr><th>一<th>二<tr><td>甲{sep}{value} 112.8\n\n<td>乙</table>"
+            )
+            return "\n".join(quote + line for line in raw.splitlines())
+
+        source, other = sample(r"\&lt;/td>"), sample(r"\</td>")
+        assert table_signature_counts(source) != table_signature_counts(other)
+        assert not dedup_html_tables(source + "\n\n" + other)[1]
+        # 原生 HTML 块和转义过的反斜杠均不应禁止实体解码。
+        for value, inline in ((r"\&lt;", False), (r"\\&lt;", True)):
+            a = sample(value, inline=inline)
+            assert table_signature_counts(a) == table_signature_counts(
+                a.replace("&lt;", "&#60;"),
+            )
+
+    @pytest.mark.parametrize("template", [
+        "<table><tr><td>\n\n{}", "<table><caption>\n\n{}</caption></table>",
+        "<table><tr><td>甲\n\n乙</td></tr></table>尾{}",
+    ])
+    def test_physical_hidden_prose(self, template: str) -> None:
+        assert not _preserves_document(
+            template.format("112.8"), template.format("0"), None, protected=True,
+        )
+
+    @pytest.mark.parametrize("literal", [
+        "`@`", "~~~\n@\n~~~", "$$\n@\n$$", "$@$",
+    ])
+    def test_physical_literal_entity(self, literal: str) -> None:
+        def sample(value: str) -> str:
+            code = literal.replace("@", value)
+            return (
+                f"<table><tr><th>A<th>B<tr><td>甲\n\n{code}\n\n"
+                "112.8\n\n<td hidden>0</table>"
+            )
+
+        source, other = sample("</td>"), sample("&lt;/td>")
+        assert table_signature_counts(source) != table_signature_counts(other)
+        assert not dedup_html_tables(source + "\n\n" + other)[1]
+
+    @pytest.mark.parametrize("value", ["112.8", '<img src="images/a.png">'])
+    def test_physical_hidden_multiline(self, value: str) -> None:
+        start = f"<table><tr><td>\n\n{value}"
+        short = start + "<td hidden>0</table>"
+        full = start + "</td><td hidden>0</td></tr></table>"
+        for protected in (False, True):
+            for a, b in ((short, full), (full, short)):
+                assert _preserves_document(a, b, None, protected=protected)
+                assert not _preserves_document(
+                    a, b.replace(value, "0"), None, protected=protected,
+                )
+                assert not _preserves_document(
+                    f"112.8\n\n{a}", b, None, protected=protected,
+                )
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    @pytest.mark.parametrize("value", ["112.8", '<img src="images/a.png">'])
+    @pytest.mark.parametrize("layout", ["cell", "row", "nested", "span"])
+    def test_physical_hidden_grid(
+        self, value: str, layout: str, explicit: bool,
+    ) -> None:
+        """隐藏格及行保留位置。不能仅比较过滤后的可见记录。"""
+        def sample(swap: bool, explicit: bool) -> str:
+            a, b = f"<td>{value}</td>", "<td hidden>0</td>"
+            if layout == "row":
+                a, b = f"<tr>{a}</tr>", "<tr hidden><td>0</td></tr>"
+            if layout == "span":
+                b = '<td colspan="2" hidden>0</td>'
+            body = b + a if swap else a + b
+            if layout != "row":
+                body = f"<tr>{body}</tr>"
+            if layout == "nested":
+                body = f"<tr><td><table>{body}</table></td></tr>"
+            if not explicit:
+                body = body.replace("</td>", "").replace("</tr>", "")
+            return f"<table><tr><th>A</th><th>B</th></tr>{body}</table>"
+
+        source = sample(False, explicit)
+        for protected in (False, True):
+            for pages in (None, ["a"]):
+                for swap in (False, True):
+                    assert _preserves_document(
+                        source, sample(swap, not explicit), pages, protected=protected,
+                    ) is not swap
+
+    @pytest.mark.parametrize("literal", ["`</td>`", r"\</td>", "`<td>`"])
+    def test_physical_literal_signature(self, literal: str) -> None:
+        head = f"<table><tr><td>甲\n\n{literal} "
+        tail = "\n\n<td>乙</table>"
+        assert table_signature_counts(head + "0" + tail) != table_signature_counts(
+            head + "112.8" + tail,
+        )
+
     @pytest.mark.parametrize("prefix", ["> ", "> > ", "  > "])
     @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
     def test_implicit_quoted_cells_keep_comparison(

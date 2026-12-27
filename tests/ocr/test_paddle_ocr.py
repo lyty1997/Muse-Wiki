@@ -271,6 +271,53 @@ async def test_unconfirmed_worker_keeps_handle_and_blocks_restart() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [
+    "exit", "timeout", "cancel", "rejected", "unconfirmed",
+])
+async def test_shutdown_ack_before_exit(mode: str) -> None:
+    """命令回执、进程退出和整树确认是三件事。任何一步失败仍须交还原句柄。"""
+    proc = make_supervised_process(isolate_group=True)
+    proc.raw.stdin = None
+    supervisor = SpySupervisor(proc)
+    config = OCRConfig()
+    engine = PaddleOCREngine(config, supervisor)
+    engine._process = proc  # noqa: SLF001
+    reply = AsyncMock(return_value={"ok": mode != "rejected"})
+    engine._send_command = reply  # type: ignore[method-assign]
+
+    async def wait() -> int:
+        supervisor.events.append("wait")
+        if mode == "cancel":
+            raise asyncio.CancelledError
+        if mode == "timeout":
+            await asyncio.Event().wait()
+        return 0
+
+    proc.raw.wait = wait  # type: ignore[method-assign]
+    if mode == "timeout":
+        engine.SHUTDOWN_COMMAND_TIMEOUT_SECONDS = 0
+    if mode == "unconfirmed":
+        supervisor.terminate_error = ProcessTerminationError(proc.pid)
+        with pytest.raises(ProcessTerminationError):
+            await engine.shutdown()
+        assert engine.termination_failure_process_id == proc.pid
+        assert engine.managed_process_id == proc.pid
+    elif mode == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await engine.shutdown()
+    else:
+        await engine.shutdown()
+    reply.assert_awaited_once_with({"cmd": "shutdown"})
+    expected = [] if mode == "rejected" else ["wait"]
+    expected.append("terminate_tree")
+    if mode != "unconfirmed":
+        expected.append("untrack")
+    assert supervisor.events == expected
+    grace = 0.0 if mode == "cancel" else config.worker_terminate_timeout
+    assert supervisor.terminated == [(proc, grace)]
+
+
+@pytest.mark.asyncio
 async def test_cancelled_graceful_shutdown_still_force_terminates_worker() -> None:
     """取消落在 graceful command 时仍用原句柄零宽限收口，再传播取消。"""
     proc = make_supervised_process(isolate_group=True)

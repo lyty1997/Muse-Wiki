@@ -509,6 +509,29 @@ class PaddleOCREngine:
 - 请求：`{"cmd": "initialize", "server_url": "...", "server_model_name": "..."}` | `{"cmd": "ocr", ...}` | `{"cmd": "shutdown"}`
 - 响应：`{"ok": true, ...}` | `{"ok": false, "error": "..."}`
 
+正常关闭时，Paddle worker 的成功回执只表示处理了命令。回执与等待子进程退出共用原有的
+3 秒时限，给运行时留出释放模型的机会。超时或失败立即交给进程管理器。强制重启不等待，
+取消时仍按原句柄零宽限终止。即使主进程已退出，也须完成[进程树和归属确认](process-supervisor.md)，
+确认失败仍保留句柄和失败状态。
+
+**本地组合验收。** 准备本机 PaddleOCR-VL 1.6、PP-DocLayoutV3 和照片画布模型、
+GPU 0、DejaVu Sans 与 Office 导出依赖。在项目 Python 环境执行以下命令。
+普通门禁保留可控的模拟 OCR 输入，这组额外验收显式调用独立的本地 Python 环境。
+
+```bash
+export DR_LOCAL_PADDLE=/path/to/ppocr_client/bin/python
+export PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True PADDLE_PDX_DISABLE_UPDATE_MODEL=True
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export CUDA_MODULE_LOADING=EAGER CUDA_LAUNCH_BLOCKING=1
+python -m pytest -s tests/library/local_ocr_acceptance.py
+```
+
+每个顺序共享同一引擎。A 为 PNG，B 为无文字层的位图 PDF。连字符表示顺序执行，
+加号表示并发提交给同一调度器，模型调用受 GPU 锁保护。分别指定完整
+用例节点 `'tests/library/local_ocr_acceptance.py::test_local_ocr[A]'` 和对应的 B 节点，
+分两次启动可核对独立进程基线。比较同一文档的 C1 摘要和每组退出码。首次导出使用真实
+识别稿，再显式修订加入隐藏格与字面标签复验。未启用 LLM，不把修订内容当作模型输出。
+
 **配置项**（OCRConfig）：
 
 | 字段 | 默认值 | 说明 |

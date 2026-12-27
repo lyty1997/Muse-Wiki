@@ -127,6 +127,22 @@ class TestXlsxFailClosed:
 class TestXlsxExport:
     """真导出（需 openpyxl）：派生单元格 / 合并区 / 数值 + 无表退化。"""
 
+    @pytest.mark.parametrize("literal", [
+        "`</td>`", r"\<td>", "`</table>`", "![`&lt;/td>`](images/m.jpg)",
+    ])
+    def test_physical_literal_book(self, tmp_path: Path, literal: str) -> None:
+        import openpyxl
+
+        value = f"{literal} 112.8"
+        source = _build_doc(tmp_path, f"<table><tr><td>甲\n\n{value}\n\n<td>乙</table>")
+        out = tmp_path / "table.xlsx"
+        XlsxExporter().export(source, source.parent / "images", out)
+        book = openpyxl.load_workbook(out, data_only=True)
+        try:
+            assert list(book.active.values) == [(f"甲 {value}", "乙")]
+        finally:
+            book.close()
+
     def test_implicit_quoted_cells_keep_types(self, tmp_path: Path) -> None:
         import openpyxl
 

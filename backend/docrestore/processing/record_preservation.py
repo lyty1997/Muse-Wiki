@@ -37,8 +37,14 @@ class _VisibleProse(HTMLScope):
         self.output = output
         self.parts: list[str] = []
 
+    @property
+    def in_cell(self) -> bool:
+        return ("td" in self.stack or "th" in self.stack) and "tr" in self.stack and (
+            "table" in self.stack
+        )
+
     def opened(self, tag: str, _attrs: list[tuple[str, str | None]], /) -> None:
-        if tag == "br" and not self.hidden:
+        if tag == "br" and not self.hidden and not self.in_cell:
             self.parts.append(" ")
 
     def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
@@ -52,7 +58,9 @@ class _VisibleProse(HTMLScope):
 
     def handle_data(self, data: str) -> None:
         super().handle_data(data)
-        if not self.hidden:
+        # 跨空行后 Markdown 可恢复段落解析。表内数据由行格记录核验，
+        # 不可再作为独立正文，也不能替代表格外的同名段落。
+        if not self.hidden and not self.in_cell:
             self.parts.append(data)
 
     def text(self) -> str:
@@ -69,7 +77,7 @@ def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, in
     while index < len(tokens):
         token = tokens[index]
         parser.feed(_PARSER.renderer.render([token], _PARSER.options, env))
-        if token.type == "math_flow" and token.map:
+        if token.type == "math_flow" and token.map and not parser.in_cell:
             # 完整公式算一条记录。内部图片或标题写法不能再作为独立证据。
             raw = f"$$\n{token.content}$$"
             available = not parser.hidden
@@ -79,10 +87,11 @@ def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, in
             index += 1
             raw = tokens[index].content
             available = not parser.hidden
+            in_cell = parser.in_cell
             parser.parts.clear()
             parser.feed(_PARSER.renderer.render([tokens[index]], _PARSER.options, env))
             visible = parser.text()
-            if visible or output:
+            if visible or (output and not in_cell and not parser.in_cell):
                 result.append((raw, visible, available, (tokens[index].map or [0])[0]))
         index += 1
     parser.close()
@@ -164,13 +173,16 @@ class _ReadingOrder(_VisibleProse):
 
     def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
         super().opened(tag, attrs)
-        if self.hidden:
-            return
-        if tag == "table" and self.table is None:
+        if tag == "table" and self.table is None and not self.hidden:
             self.table = HTMLTableRecords()
             self.records.append((self.section, "table_start", ""))
-        if self.table is not None:
-            self.table.handle_starttag(tag, attrs)
+        # 直接复用外层已经配对的开闭事件。隐藏内容不参与比较，行格仍须占位。
+        if self.table is not None and (
+            not self.hidden or tag in {"table", "tr", "td", "th"}
+        ):
+            self.table.opened(tag, attrs)
+        if self.hidden:
+            return
         if tag in _HEADINGS or tag == "p":
             self.parts.clear()
         elif tag == "img":
@@ -189,13 +201,13 @@ class _ReadingOrder(_VisibleProse):
         self.records.append((self.section, "image", location))
 
     def closing(self, tag: str, _explicit: bool, /) -> None:
-        if self.hidden:
-            return
         if self.table is not None:
-            self.table.handle_endtag(tag)
+            self.table.closing(tag, _explicit)
             if self.table.depth == 0:
                 self.records.append((self.section, "table", self.table.signature()))
                 self.table = None
+        elif self.hidden:
+            return
         elif tag in _HEADINGS and (title := self.text()):
             self.titles[title] += 1
             self.section = title, self.titles[title]
@@ -212,6 +224,9 @@ class _ReadingOrder(_VisibleProse):
         parser = cls()
         parser.feed(_PARSER.render(markdown))
         parser.close()
+        # 截断的识别稿也要比较末格，不能只留下 table_start。
+        while "table" in parser.stack:
+            parser.handle_endtag("table")
         parser.finish_optional(0)
         return parser.records
 

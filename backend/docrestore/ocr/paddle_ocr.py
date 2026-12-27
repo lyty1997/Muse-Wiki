@@ -316,6 +316,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
     engine_name = "PaddleOCR"
     worker_script_path = "scripts/paddle_ocr_worker.py"
+    wait_for_shutdown_exit = True
 
     def __init__(
         self,
