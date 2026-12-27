@@ -44,19 +44,17 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from html.parser import HTMLParser
 
 from markdown_it import MarkdownIt
 
 from docrestore.output.markdown_refs import (
-    VisibleHTMLText,
+    HTMLTableRows,
     configure_markdown,
     rendered_inline_text,
-    rendered_tables,
+    table_contents,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,58 +69,19 @@ class _TableEntry:
     cell_count: int
 
 
-_TR_RE = re.compile(
-    r"<tr\b[^>]*>(.*?)</tr>",
-    re.DOTALL | re.IGNORECASE,
-)
-_CELL_RE = re.compile(
-    r"<t[hd]\b[^>]*>(.*?)</t[hd]>",
-    re.DOTALL | re.IGNORECASE,
-)
-_TAG_RE = re.compile(r"<[^>]+>")
 _TABLE_PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 
 
-class HTMLTableRecords(HTMLParser):
-    """按表格、行和单元格提取内容，保留合并单元格的跨度。"""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.depth = 0
-        self.rows: list[list[tuple[str, str, str]]] = []
-        self.row: list[tuple[str, str, str]] | None = None
-        self.cell: VisibleHTMLText | None = None
-        self.spans = ("1", "1")
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "table":
-            self.depth += 1
-        elif self.depth == 1 and tag == "tr":
-            self.row = []
-        elif self.depth == 1 and tag in {"th", "td"} and self.row is not None:
-            values = dict(attrs)
-            self.spans = (values.get("rowspan") or "1", values.get("colspan") or "1")
-            self.cell = VisibleHTMLText()
-        elif self.cell is not None:
-            self.cell.handle_starttag(tag, attrs)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "table":
-            self.depth -= 1
-        elif self.depth == 1 and tag in {"th", "td"} and self.cell is not None:
-            if self.row is not None:
-                self.row.append((self.cell.text(), *self.spans))
-            self.cell = None
-        elif self.depth == 1 and tag == "tr" and self.row is not None:
-            self.rows.append(self.row)
-            self.row = None
-
-    def handle_data(self, data: str) -> None:
-        if self.cell is not None:
-            self.cell.handle_data(data)
+class HTMLTableRecords(HTMLTableRows):
+    """精修记录在共享网格上比较各格的文本与跨度。"""
 
     def signature(self) -> str:
         """按单元格、行及跨度比较表格内容。"""
+        if self.nested:
+            return json.dumps(
+                {"rows": self.rows, "nested": self.nested},
+                ensure_ascii=False, separators=(",", ":"),
+            )
         return _record_signature(self.rows)
 
 
@@ -137,20 +96,16 @@ def _table_signature(table_html: str) -> str:
     去所有 HTML 标签 + 压缩空白。两张表格如果单元格内容相同（哪怕属性不同、
     空白不同），signature 相同 → sim=1.0。
     """
-    cells: list[str] = []
-    for tr in _TR_RE.finditer(table_html):
-        for cell in _CELL_RE.finditer(tr.group(1)):
-            text = _TAG_RE.sub("", cell.group(1))
-            text = " ".join(text.split())
-            if text:
-                cells.append(text)
-    return " | ".join(cells)
+    parser = HTMLTableRows(image_alt=False)
+    parser.feed(table_html)
+    parser.close()
+    return " | ".join(value for row in parser.rows for value, _, _ in row if value)
 
 
 def _build_entries(markdown: str) -> list[_TableEntry]:
     entries: list[_TableEntry] = []
-    for m in rendered_tables(markdown):
-        sig = _table_signature(m.group(0))
+    for m, html in table_contents(markdown):
+        sig = _table_signature(html)
         cell_count = sig.count(" | ") + 1 if sig else 0
         entries.append(_TableEntry(
             start=m.start(),
@@ -165,9 +120,9 @@ def _build_entries(markdown: str) -> list[_TableEntry]:
 def table_signature_counts(markdown: str) -> Counter[str]:
     """统计实际渲染的 HTML 和 Markdown 表格，允许两种形式互转。"""
     counts: Counter[str] = Counter()
-    for match in rendered_tables(markdown):
+    for _, html in table_contents(markdown):
         parser = HTMLTableRecords()
-        parser.feed(match.group(0))
+        parser.feed(html)
         parser.close()
         if parser.rows:
             counts[parser.signature()] += 1

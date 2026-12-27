@@ -65,7 +65,7 @@ from docrestore.output.exporters.html_table import (
 )
 from docrestore.output.markdown_refs import (
     PageSyntax, configure_markdown, html_example_rows, image_spans,
-    local_image_reference, markdown_lines, rendered_tables,
+    local_image_reference, markdown_lines, table_contents,
 )
 from docrestore.output.doc_meta_sidecar import (
     INCOMPLETE_ENTITY_NOTICE, entity_check_notice_end,
@@ -235,8 +235,8 @@ def _heading_text(token: Token, env: dict[str, object] | None) -> str:
     """行内图片没有文字，标题内的原生表格同样不重复写入标题框。"""
     if "<table" in token.content.lower():
         text = token.content
-        for table in reversed(list(rendered_tables(text))):
-            if parse_one_table(table[0]):
+        for table, markup in reversed(list(table_contents(text))):
+            if parse_one_table(markup):
                 text = text[:table.start()] + text[table.end():]
         token = _MARKDOWN.parseInline(text, env)[0]
     return _inline_text(token).strip()
@@ -265,8 +265,8 @@ def _page_elements(
         elif token.type in {"fence", "code_block", "math_flow"}:
             text = page[start:end] if token.type == "math_flow" else token.content
             elements.append((start, end, _TextBlock(markdown_lines(text))))
-    for table in rendered_tables(page):
-        rows = parse_one_table(table[0])
+    for table, markup in table_contents(page):
+        rows = parse_one_table(markup)
         if rows:
             elements.append((table.start(), table.end(), _TableBlock(rows)))
     for start, end, src in image_spans(page, env):
@@ -287,11 +287,13 @@ def _media_start(page: str, pos: int, start: int, end: int) -> int:
 def _page_blocks(
     page: str, env: dict[str, object] | None,
 ) -> Iterator[_Block | _Heading]:
-    """表格包含其内部元素，标题只消费文字，题图仍按原序出图。"""
+    """表格和标题只消费文字，内部的图片仍按原序出图。"""
     raw_html = False
     pos = table_end = 0
     for start, end, block in _page_elements(page, env):
-        if start < table_end or (start < pos and isinstance(block, Token)):
+        if start < table_end and not isinstance(block, _ImageBlock):
+            continue
+        if start < pos and isinstance(block, Token):
             continue
         if isinstance(block, _TableBlock):
             table_end = end
@@ -471,6 +473,23 @@ def _add_image_block(
     return disp_h
 
 
+def _image_height(blocks: list[_Block], width: int) -> int:
+    """先为每段文字、全部表格行和块间距留位，再均分可用图片高度。"""
+    available = _CONTENT_BOTTOM - _CONTENT_TOP - _GAP * (len(blocks) - 1)
+    images = 0
+    for block in blocks:
+        if isinstance(block, _TextBlock):
+            available -= _estimate_text_height(block.lines, width)
+        elif isinstance(block, _TableBlock):
+            rows = max(
+                i + rowspan for i, row in enumerate(block.rows) for _, rowspan, _ in row
+            )
+            available -= rows * _TABLE_ROW_H
+        else:
+            images += 1
+    return max(_MIN_BLOCK_H, available // images) if images else 0
+
+
 def _render_slide(
     slide: Any, title: str | None, blocks: list[_Block], doc_dir: Path,
 ) -> None:
@@ -479,12 +498,13 @@ def _render_slide(
         _add_title(slide, title)
     width = _SLIDE_W - 2 * _MARGIN
     top = _CONTENT_TOP
+    image_height = _image_height(blocks, width)
     for block in blocks:
-        remaining = max(_CONTENT_BOTTOM - top, _MIN_BLOCK_H)  # 兜底高度防丢内容
         if isinstance(block, _TableBlock):
+            remaining = max(_CONTENT_BOTTOM - top, _MIN_BLOCK_H)
             used = _add_table_block(slide, block.rows, top, width, remaining)
         elif isinstance(block, _ImageBlock):
-            used = _add_image_block(slide, block.src, doc_dir, top, width, remaining)
+            used = _add_image_block(slide, block.src, doc_dir, top, width, image_height)
         else:
             used = _add_text_block(slide, block.lines, top, width)
         if used > 0:

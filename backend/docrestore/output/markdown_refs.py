@@ -32,7 +32,9 @@ from markdown_it.rules_inline import (
 )
 from markdown_it.token import Token
 
-from docrestore.output.html_visibility import HiddenHTML, byte_ranges, overlaps
+from docrestore.output.html_visibility import (
+    HTMLScope, HiddenHTML, byte_ranges, overlaps,
+)
 from docrestore.source_formats import preview_key
 
 
@@ -343,6 +345,71 @@ class VisibleHTMLText(HTMLParser):
         return " ".join("".join(self.parts).split())
 
 
+class HTMLTableRows(HTMLScope):
+    """按实际开闭事件收集外表，保留行序、空单元格与原始跨度。"""
+
+    def __init__(self, *, image_alt: bool = True) -> None:
+        super().__init__()
+        self.image_alt = image_alt
+        self.depth = 0
+        self.rows: list[list[tuple[str, str, str]]] = []
+        self.row: list[tuple[str, str, str]] | None = None
+        self.cell: VisibleHTMLText | None = None
+        self.spans = ("1", "1")
+        self.nested: list[tuple[int, int, str, str, str, str]] = []
+        self._segment = 0
+
+    def hidden_tag(self, _tag: str, _attributes: dict[str, str | None], /) -> bool:
+        # 成稿保留原表，精修的可见记录由调用方筛选后送入。
+        return False
+
+    def _nested_boundary(self, tag: str, spans: tuple[str, str] = ("", "")) -> None:
+        """另存内表结构和相邻边界之间的文字，不能从已折叠的外格文字反推。"""
+        if self.row is None or self.cell is None:
+            return
+        parts = self.cell.parts
+        text = " ".join("".join(parts[self._segment:]).split())
+        self.nested.append((len(self.rows), len(self.row), text, tag, *spans))
+        self._segment = len(parts)
+        self.cell.handle_data(" ")
+
+    def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
+        if tag == "table":
+            self.depth += 1
+        if tag in {"th", "td"} and self.row is not None:
+            values = dict(reversed(attrs))
+            spans = (values.get("rowspan") or "1", values.get("colspan") or "1")
+            if self.depth == 1:
+                self.spans = spans
+                self.cell = VisibleHTMLText()
+                self._segment = 0
+            else:
+                self._nested_boundary(tag, spans)
+        elif self.depth == 1 and tag == "tr":
+            self.row = []
+        elif self.depth > 1 and tag in {"table", "tr"}:
+            self._nested_boundary(tag)
+        elif self.cell is not None and (tag != "img" or self.image_alt):
+            self.cell.handle_starttag(tag, attrs)
+
+    def closing(self, tag: str, _explicit: bool, /) -> None:
+        if self.depth > 1 and tag in {"table", "tr", "th", "td"}:
+            self._nested_boundary("/" + tag)
+        if tag == "table":
+            self.depth -= 1
+        elif self.depth == 1 and tag in {"th", "td"} and self.cell is not None:
+            if self.row is not None:
+                self.row.append((self.cell.text(), *self.spans))
+            self.cell = None
+        elif self.depth == 1 and tag == "tr" and self.row is not None:
+            self.rows.append(self.row)
+            self.row = None
+
+    def handle_data(self, data: str) -> None:
+        if self.cell is not None:
+            self.cell.handle_data(data)
+
+
 def rendered_inline_text(text: str, *, env: dict[str, object] | None = None) -> str:
     """以整篇文档的引用定义解析行内格式，再比较实际显示文本。"""
     parser = VisibleHTMLText()
@@ -544,6 +611,31 @@ def rendered_tables(text: str) -> Iterator[re.Match[str]]:
         match = TABLE_RE.fullmatch(text, start, end)
         if match is not None:
             yield match
+
+
+def table_contents(text: str) -> Iterator[tuple[re.Match[str], str]]:
+    """保留原文匹配供替换和排版。取格值时只遮蔽解析器确认的容器前缀。"""
+    view: str | None = None
+    for table in rendered_tables(text):
+        if view is None:
+            view = _table_source_view(text)
+        yield table, view[table.start():table.end()]
+
+
+def _table_source_view(text: str) -> str:
+    if not re.search(r"[\r\n][ \t]*>", text):
+        return text
+    # 每个已识别的引用层只消费自己的一层标记，包括空行和跨块表。
+    # 原生 HTML 格内的比较符即便独占一行，也不属于额外的引用层。
+    lines = re.split(r"(\r\n?|\n)", text)
+    prefix = re.compile(r"[ \t]*>")
+    for block in _PARSER.parse(text):
+        if block.type == "blockquote_open" and block.map:
+            for i in range(*block.map):
+                line = lines[2 * i]
+                if marker := prefix.match(line):
+                    lines[2 * i] = " " * marker.end() + line[marker.end():]
+    return "".join(lines)
 
 
 def exact_table_span(text: str, table: str) -> tuple[int, int] | None:

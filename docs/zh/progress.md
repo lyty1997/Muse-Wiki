@@ -9,6 +9,19 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-27 · 补验来源表格与导出 #273、#274
+
+#283 独立组合复验在 `1ec491c` 的同一批阅读样本上发现导出缺格或缺图。
+按[表格边界](backend/processing.md)统一记录与导出行列，保留内表和无图注图片的格位。
+[导出](export-mode.md)仍使用成稿内容。按解析器确认的引用层遮蔽格值中的容器前缀，
+按原文定位图片。PPTX 为正文和表格留位后分配图片高度，XLSX 保留数值与合并区。
+两种格式分别淘汰受影响的旧缓存。
+
+同批 [记录](../../tests/processing/test_table_dedup.py)、[PPTX](../../tests/output/test_export_pptx.py)、
+[XLSX](../../tests/output/test_export_xlsx.py) 和[下载缓存](../../tests/api/test_zip_export_formats.py)
+33 项定向回归，旧版 32 失败、1 通过，新版全部通过。留存中间版本的内格错移、后表越界
+和引用前缀反例。模块审查、组合复验和最终停止判定按 #269 的依赖回写，后续功能保持暂停。
+
 ## 2026-12-27 · 补验 HTML 隐式结束与图片可见性 #273、#279
 
 在 `5413505` 上独立复现省略首个隐藏同级的结束标签导致目录、后文和图片同时缺失。

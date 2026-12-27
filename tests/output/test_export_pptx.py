@@ -265,6 +265,99 @@ class TestPptxFailClosed:
 class TestPptxExport:
     """真导出（需 python-pptx）：slide 数=页数 + 派生标题 + 图片 + 公式文本。"""
 
+    def test_implicit_quoted_cells_keep_text_and_image(self, tmp_path: Path) -> None:
+        from pptx import Presentation
+
+        assets = tmp_path / "images"
+        assets.mkdir()
+        image = assets / "a.png"
+        Image.new("RGB", (16, 16), "green").save(image)
+        source = tmp_path / "document.md"
+        source.write_text(
+            '> <table>\r\n> <tr><td>112.8<img src="images/a.png">\r\n'
+            '> <td hidden>0\r\n> </table>\r\n\r\n尾'
+        )
+        out = tmp_path / "slides.pptx"
+        export_to_cache(PptxExporter(), source, assets, out)
+        slide, = Presentation(str(out)).slides
+        table, picture, tail = slide.shapes
+        assert [cell.text for cell in table.table.iter_cells()] == ["112.8", "0"]
+        assert picture.image.blob == image.read_bytes()
+        assert tail.text == "尾"
+
+    @pytest.mark.parametrize("omit", [False, True])
+    def test_implicit_table_image_reserves_following_blocks(
+        self, tmp_path: Path, omit: bool,
+    ) -> None:
+        from pptx import Presentation
+
+        first = '<table><tr><td><img src="images/a.png"></td></tr></table>'
+        last = (
+            '<table><tr><td rowspan="2">次表</td><td>1</td></tr>'
+            '<tr><td>2</td></tr></table>'
+        )
+        text = f"{first}\n\n尾\n\n{last}"
+        if omit:
+            text = text.replace("</td>", "").replace("</tr>", "")
+        assets = tmp_path / "images"
+        assets.mkdir()
+        Image.new("RGB", (16, 16), "green").save(assets / "a.png")
+        source = tmp_path / "document.md"
+        source.write_text(text)
+        out = tmp_path / "slides.pptx"
+        export_to_cache(PptxExporter(), source, assets, out)
+        presentation = Presentation(str(out))
+        slide, = presentation.slides
+        table, image, tail, second = slide.shapes
+        assert table.has_table
+        assert image.image.blob == (assets / "a.png").read_bytes()
+        assert tail.text == "尾"
+        assert second.table.cell(0, 0).text == "次表"
+        end = 0
+        for shape in slide.shapes:
+            assert end <= shape.top
+            end = shape.top + shape.height
+            assert end <= presentation.slide_height
+
+    @pytest.mark.parametrize("omit", [False, True])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_implicit_cells_keep_table_and_images(
+        self, tmp_path: Path, omit: bool, reverse: bool,
+    ) -> None:
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        assets = tmp_path / "images"
+        assets.mkdir()
+        pixels = {}
+        for i, name in enumerate("abc"):
+            path = assets / f"{name}.png"
+            Image.new("RGB", (12, 12), (80 * i, 20, 90)).save(path)
+            pixels[name] = path.read_bytes()
+        img = '<img src="images/a.png">'
+        cells = [("112.8", "", img), ("0", " hidden", '<img src="images/b.png">' + img)]
+        if reverse:
+            cells.reverse()
+        row = "".join(
+            f"<td{attrs}>{value}{images}</td>" for value, attrs, images in cells
+        )
+        table = f"<table><tr>{row}</tr></table>"
+        if omit:
+            table = table.replace("</td>", "").replace("</tr>", "")
+        source = tmp_path / "document.md"
+        source.write_text(f"{table}\n\n尾 ![末](images/c.png)")
+        out = tmp_path / "slides.pptx"
+        export_to_cache(PptxExporter(), source, assets, out)
+        presentation = Presentation(str(out))
+        slide, = presentation.slides
+        native, = [s.table for s in slide.shapes if s.has_table]
+        assert [c.text for c in native.iter_cells()] == [cell[0] for cell in cells]
+        pictures = [s for s in slide.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        expected = [pixels[k] for k in ("baac" if reverse else "abac")]
+        assert [s.image.blob for s in pictures] == expected
+        assert all(s.top + s.height <= presentation.slide_height for s in pictures)
+        assert [s.text for s in slide.shapes if s.has_text_frame] == ["尾"]
+
     @pytest.mark.parametrize("reverse", [False, True])
     @pytest.mark.parametrize("private", [None, False, True])
     async def test_definition_only_slide_supplies_another_slides_image(

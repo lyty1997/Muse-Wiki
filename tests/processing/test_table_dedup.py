@@ -23,12 +23,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from docrestore.processing.table_dedup import (
     _table_signature,
     dedup_html_tables,
     table_signature_counts,
 )
-from docrestore.pipeline.pipeline import _preserves_protected_records
+from docrestore.pipeline.pipeline import (
+    _preserves_document, _preserves_protected_records,
+)
 
 
 def _table(*rows: list[str]) -> str:
@@ -49,6 +53,85 @@ def test_signatures_distinguish_real_tables_from_display_examples() -> None:
 
 
 class TestSignature:
+    @pytest.mark.parametrize("prefix", ["> ", "> > ", "  > "])
+    @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+    def test_implicit_quoted_cells_keep_comparison(
+        self, prefix: str, newline: str,
+    ) -> None:
+        rows = ["<table>", "<tr><td>112.8", "", "<td>值", "> 3", "</table>"]
+        source = newline.join(prefix + row for row in rows)
+        explicit = "<table><tr><td>112.8</td><td>值 &gt; 3</td></tr></table>"
+        expected = table_signature_counts(explicit)
+        assert table_signature_counts(source) == expected
+        assert table_signature_counts(newline.join(rows)) == expected
+
+    @pytest.mark.parametrize("nested", [True, False])
+    @pytest.mark.parametrize("omit", [True, False])
+    def test_implicit_table_image_keeps_cell(self, nested: bool, omit: bool) -> None:
+        def pair(first: str, second: str, *, short: bool) -> str:
+            table = f"<table><tr><td>{first}</td><td>{second}</td></tr></table>"
+            if nested:
+                table = f"<table><tr><td>前{table}后</td></tr></table>"
+            return table.replace("</td>", "").replace("</tr>", "") if short else table
+
+        img = '<img src="images/a.png">'
+        a = pair(img, "", short=omit)
+        b = pair("", img, short=omit)
+        same = pair(img, "", short=not omit)
+        for protected in (False, True):
+            for names in (None, {"p1"}):
+                assert _preserves_document(a, same, names, protected=protected)
+                assert not _preserves_document(a, b, names, protected=protected)
+
+    @pytest.mark.parametrize("omit", [False, True])
+    @pytest.mark.parametrize("replacement", [
+        "12 3</td><td>", "12</td></tr><tr><td>3", '12</td><td colspan="2">3',
+    ])
+    def test_implicit_nested_boundaries(self, omit: bool, replacement: str) -> None:
+        source = (
+            "<table><tr><td>前<table><tr><td>12</td><td>3</td></tr></table>后"
+            "</td></tr></table>"
+        )
+        output = source.replace("12</td><td>3", replacement)
+        if omit:
+            source, output = (
+                s.replace("</td>", "").replace("</tr>", "") for s in (source, output)
+            )
+        assert table_signature_counts(source) != table_signature_counts(output)
+        for protected in (False, True):
+            for names in (None, {"p1"}):
+                assert not _preserves_document(
+                    source, output, names, protected=protected,
+                )
+
+    def test_implicit_cells_distinguish_measurements(self) -> None:
+        def sample(value: str) -> str:
+            row = f"<td>甲</td><td>一</td><td>二</td><td>{value}"
+            return f"<table><tr>{row}</tr></table>"
+
+        source = sample("112.8") + "\n\n" + sample("0")
+        explicit = source.replace("</tr>", "</td></tr>")
+        assert _table_signature(sample("112.8")) == "甲 | 一 | 二 | 112.8"
+        assert table_signature_counts(source) == table_signature_counts(explicit)
+        assert len(table_signature_counts(source)) == 2
+        assert dedup_html_tables(source) == (source, [])
+        assert _preserves_protected_records(source, explicit)
+        assert not _preserves_protected_records(source, source.replace("112.8", "0"))
+
+    def test_implicit_rows_keep_nested_text_and_spans(self) -> None:
+        explicit = (
+            '<table><thead><tr><th colspan="2">记录</th></tr></thead>'
+            '<tbody><tr><td>前<table><tr><td>1</td><td>2</td></tr></table>后</td>'
+            '<td>3</td></tr><tr><td></td><td>4</td></tr></tbody></table>'
+        )
+        short = explicit
+        for tag in ("td", "th", "tr", "thead", "tbody"):
+            short = short.replace(f"</{tag}>", "")
+        assert _table_signature(short) == "记录 | 前 1 2 后 | 3 | 4"
+        assert table_signature_counts(short) == table_signature_counts(explicit)
+        assert _preserves_protected_records(short, explicit)
+        assert not _preserves_protected_records(short, short.replace("<td>2", "<td>0"))
+
     def test_signature_strips_html_and_whitespace(self) -> None:
         t = "<table><tr><td>  A  </td><td>B</td></tr></table>"
         assert _table_signature(t) == "A | B"

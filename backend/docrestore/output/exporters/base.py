@@ -137,6 +137,13 @@ def _companions(
             yield path
 
 
+_TABLE_VERSIONS = {
+    "xlsx": b"\0table-rows-v2\0",
+    "pdf": b"\0complete-table-v1\0",
+    "docx": b"\0complete-table-v1\0",
+}
+
+
 def export_content_hash(doc_md: Path, fmt: str = "") -> str:
     """含图导出逐文件校验本轮输入，正文相同也能识别同名换图和版面变动。"""
     data = doc_md.read_bytes()
@@ -146,11 +153,11 @@ def export_content_hash(doc_md: Path, fmt: str = "") -> str:
     if fmt in ("pdf", "docx") and b"$$" in data:
         digest.update(b"\0display-math-v2\0")
     if fmt == "pptx":
-        digest.update(b"\0markdown-slides-v7\0")
+        digest.update(b"\0markdown-slides-v8\0")
     if fmt == "xlsx" and any(c.encode() in data for c in "\x85\u2028\u2029"):
         digest.update(b"\0markdown-lines-v1\0")
-    if fmt in ("pdf", "docx", "xlsx") and b"<table" in data.lower():
-        digest.update(b"\0complete-table-v1\0")
+    if fmt in _TABLE_VERSIONS and b"<table" in data.lower():
+        digest.update(_TABLE_VERSIONS[fmt])
     if fmt in ("pptx", "xlsx") and any(mark in data for mark in (b"$", rb"\(", rb"\[")):
         digest.update(b"\0math-literals-v1\0")
     if fmt in ("pptx", "xlsx") and INCOMPLETE_ENTITY_NOTICE.encode() in data:

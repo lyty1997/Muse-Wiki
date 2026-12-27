@@ -376,6 +376,24 @@ class TestExportsInZip:
             assert archive.read(f"document.{fmt}").endswith(body)
 
     @pytest.mark.parametrize("fmt", ["pptx", "xlsx"])
+    def test_implicit_cells_retire_incomplete_office_cache(
+        self, tmp_path: Path, fmt: str,
+    ) -> None:
+        body = b"<table><tr><td>112.8<td hidden>0</td></tr></table>"
+        (tmp_path / "document.md").write_bytes(body)
+        if fmt == "pptx":
+            prefix, tail = "", b"\0markdown-slides-v7\0\0legacy\0"
+        else:
+            prefix, tail = "v4-", b"\0complete-table-v1\0"
+        old = hashlib.sha256(body + tail).hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        (cache / f"{prefix}{old}.{fmt}").write_bytes(b"missing-first-cell")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read(f"document.{fmt}").endswith(body)
+
+    @pytest.mark.parametrize("fmt", ["pptx", "xlsx"])
     def test_notice_before_body_retires_unlabelled_office_cache(
         self, tmp_path: Path, fmt: str,
     ) -> None:

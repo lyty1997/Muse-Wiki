@@ -127,6 +127,47 @@ class TestXlsxFailClosed:
 class TestXlsxExport:
     """真导出（需 openpyxl）：派生单元格 / 合并区 / 数值 + 无表退化。"""
 
+    def test_implicit_quoted_cells_keep_types(self, tmp_path: Path) -> None:
+        import openpyxl
+
+        text = "> <table>\r\n> <tr><td>112.8\r\n> <td hidden>0\r\n> </table>"
+        source = _build_doc(tmp_path, text)
+        out = tmp_path / "table.xlsx"
+        XlsxExporter().export(source, source.parent / "images", out)
+        book = openpyxl.load_workbook(out, data_only=True)
+        try:
+            assert list(book.active.values) == [(112.8, 0)]
+        finally:
+            book.close()
+
+    @pytest.mark.parametrize("omit", [False, True])
+    def test_implicit_cells_keep_numbers_and_spans(
+        self, tmp_path: Path, omit: bool,
+    ) -> None:
+        import openpyxl
+
+        body = (
+            '<table><thead><tr><th colspan="2">记录</th></tr></thead>\r\n'
+            '<tbody><tr><td>112.8</td><td hidden>0</td></tr>'
+            '<tr><td>001</td><td>前<table><tr><td>1</td><td>2</td></tr></table>后</td>'
+            '</tr></tbody></table>'
+        )
+        if omit:
+            for tag in ("td", "th", "tr", "thead", "tbody"):
+                body = body.replace(f"</{tag}>", "")
+        source = _build_doc(tmp_path, body)
+        out = tmp_path / "data.xlsx"
+        XlsxExporter().export(source, source.parent / "images", out)
+        book = openpyxl.load_workbook(out, data_only=True)
+        try:
+            assert book.sheetnames == ["Table 1"]
+            assert list(book.active.values) == [
+                ("记录", None), (112.8, 0), ("001", "前 1 2 后"),
+            ]
+            assert str(book.active.merged_cells) == "A1:B1"
+        finally:
+            book.close()
+
     @pytest.mark.parametrize("extra", [False, True])
     def test_text_limit_counts_nonempty_lines(
         self, tmp_path: Path, *, extra: bool,

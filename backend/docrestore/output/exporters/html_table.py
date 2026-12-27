@@ -31,11 +31,10 @@ xlsx（每表一 sheet）与 pptx（每表一 slide table）都需要把携 ``ro
 
 from __future__ import annotations
 
-from html.parser import HTMLParser
 from typing import TypeAlias
 
 from docrestore.output.markdown_refs import TABLE_RE as TABLE_RE
-from docrestore.output.markdown_refs import rendered_tables
+from docrestore.output.markdown_refs import HTMLTableRows, table_contents
 
 #: 解析出的一行单元格：(文本, rowspan, colspan)
 RawCell: TypeAlias = tuple[str, int, int]
@@ -43,11 +42,6 @@ RawCell: TypeAlias = tuple[str, int, int]
 GridCells: TypeAlias = dict[tuple[int, int], str]
 #: 合并区 ``(r1, c1, r2, c2)``（0 基，闭区间）
 Merge: TypeAlias = tuple[int, int, int, int]
-
-
-def clean_text(raw: str) -> str:
-    """折叠空白（``convert_charrefs`` 已解码实体）。"""
-    return " ".join(raw.split())
 
 
 def _int_attr(value: str | None) -> int:
@@ -60,61 +54,11 @@ def _int_attr(value: str | None) -> int:
         return 1
 
 
-class _TableHTMLParser(HTMLParser):
-    """解析单个 ``<table>`` → ``rows``（每行是 :data:`RawCell` 列表）。"""
-
-    def __init__(self) -> None:
-        """初始化解析状态（``convert_charrefs`` 自动解码 HTML 实体）。"""
-        super().__init__(convert_charrefs=True)
-        self.rows: list[list[RawCell]] = []
-        self._cur_row: list[RawCell] | None = None
-        self._buf: list[str] = []
-        self._in_cell = False
-        self._span: tuple[int, int] = (1, 1)
-
-    def handle_starttag(
-        self, tag: str, attrs: list[tuple[str, str | None]],
-    ) -> None:
-        """进入行 / 单元格；记录跨行跨列；``<br>`` 折成空格。"""
-        name = tag.lower()
-        if name == "tr":
-            self._cur_row = []
-        elif name in {"td", "th"}:
-            self._in_cell = True
-            self._buf = []
-            amap = dict(attrs)
-            self._span = (
-                _int_attr(amap.get("rowspan")),
-                _int_attr(amap.get("colspan")),
-            )
-        elif name == "br" and self._in_cell:
-            self._buf.append(" ")
-
-    def handle_data(self, data: str) -> None:
-        """累积当前单元格内的文本（嵌套标签的文本一并归该单元格）。"""
-        if self._in_cell:
-            self._buf.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        """单元格 / 行收尾，落地到 ``rows``。"""
-        name = tag.lower()
-        if name in {"td", "th"} and self._in_cell:
-            rowspan, colspan = self._span
-            if self._cur_row is not None:
-                self._cur_row.append(
-                    (clean_text("".join(self._buf)), rowspan, colspan),
-                )
-            self._in_cell = False
-        elif name == "tr" and self._cur_row is not None:
-            self.rows.append(self._cur_row)
-            self._cur_row = None
-
-
 def parse_tables(markdown: str) -> list[list[list[RawCell]]]:
     """抽取 markdown 中所有 ``<table>`` → 各表的 ``rows``（丢弃空表）。"""
     tables: list[list[list[RawCell]]] = []
-    for match in rendered_tables(markdown):
-        tables_rows = parse_one_table(match.group(0))
+    for _, html in table_contents(markdown):
+        tables_rows = parse_one_table(html)
         if tables_rows:
             tables.append(tables_rows)
     return tables
@@ -122,10 +66,13 @@ def parse_tables(markdown: str) -> list[list[list[RawCell]]]:
 
 def parse_one_table(table_html: str) -> list[list[RawCell]]:
     """解析单个 ``<table>...</table>`` 片段 → 非空行列表。"""
-    parser = _TableHTMLParser()
+    parser = HTMLTableRows(image_alt=False)
     parser.feed(table_html)
     parser.close()
-    return [row for row in parser.rows if row]
+    return [
+        [(text, _int_attr(height), _int_attr(width)) for text, height, width in row]
+        for row in parser.rows if row
+    ]
 
 
 def build_grid(rows: list[list[RawCell]]) -> tuple[GridCells, list[Merge]]:

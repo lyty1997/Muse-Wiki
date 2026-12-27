@@ -25,7 +25,7 @@ _PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 _NON_TEXT_TAGS = frozenset({"script", "style", "template", "head", "title", "iframe"})
 _FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
 _Section = tuple[str, int] | None
-_Asset = tuple[_Section, str, str]
+_Asset = tuple[_Section, str, str | tuple[str, int, int, int]]
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 
 
@@ -177,7 +177,16 @@ class _ReadingOrder(_VisibleProse):
             attributes = html_image_attributes(attrs)
             src = attributes.get("src") or ""
             if local_image_reference(src, include_ocr=True):
-                self.records.append((self.section, "image", unquote(src)))
+                self._image(unquote(src))
+
+    def _image(self, src: str) -> None:
+        table = self.table
+        if table is None or table.row is None or table.cell is None:
+            self.records.append((self.section, "image", src))
+            return
+        # 表内的空图注不占正文。外表行列和内表事件序号仍能区分同形空格。
+        location = (src, len(table.rows), len(table.row), len(table.nested))
+        self.records.append((self.section, "image", location))
 
     def closing(self, tag: str, _explicit: bool, /) -> None:
         if self.hidden:
