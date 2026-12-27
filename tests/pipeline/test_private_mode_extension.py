@@ -968,6 +968,22 @@ async def test_private_ocr_unconfirmed_termination_is_not_retried(
     assert not restarted
 
 
+def _hold_termination_failure(
+    worker: PaddleOCREngine, proc: asyncio.subprocess.Process,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """保留真实命令超时，分别同步重启开始与终止失败回报。"""
+    restarting, report_failure = asyncio.Event(), asyncio.Event()
+
+    async def cannot_terminate() -> None:
+        restarting.set()
+        await report_failure.wait()
+        raise ProcessTerminationError(proc.pid)
+
+    monkeypatch.setattr(worker, "_restart_worker", cannot_terminate)
+    return restarting, report_failure
+
+
 async def test_cancel_keeps_private_directory_until_worker_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -991,16 +1007,9 @@ async def test_cancel_keeps_private_directory_until_worker_exits(
         start_new_session=True,
     )
     engine = PaddleOCREngine(OCRConfig())
-    restarting, unavailable = asyncio.Event(), asyncio.Event()
-
-    async def cannot_terminate() -> None:
-        restarting.set()
-        await unavailable.wait()
-        raise ProcessTerminationError(proc.pid)
-
     monkeypatch.setattr(engine, "_process", SupervisedProcess(proc, isolate_group=True))
     monkeypatch.setattr(engine, "_get_timeout", lambda: 1.0)
-    monkeypatch.setattr(engine, "_restart_worker", cannot_terminate)
+    restarting, report_failure = _hold_termination_failure(engine, proc, monkeypatch)
 
     class Engine(_BasicLineEngine):
         async def ocr(self, image_path: Path, output_dir: Path) -> Any:
@@ -1015,14 +1024,17 @@ async def test_cancel_keeps_private_directory_until_worker_exits(
         pii=PIIConfig(enable=True, ner_backend="none"),
     ))
     try:
-        await asyncio.wait_for(restarting.wait(), 8)
-        assert (tmp_path / "started").exists()
+        # 命令超时与进程实际读到命令没有先后保证。
+        async with asyncio.timeout(8):
+            await restarting.wait()
+            while not (tmp_path / "started").exists():  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
         work, = tmp_path.glob("docrestore-private-*/run-*")
         identity = work.stat()
         task.cancel()
         await asyncio.sleep(0)
         task.cancel()
-        unavailable.set()
+        report_failure.set()
         with pytest.raises(ProcessTerminationError, match=ProcessTerminationError.code):
             await task
         with private_canvas.document_work_directory(output, private_canvas=True):
@@ -1043,7 +1055,7 @@ async def test_cancel_keeps_private_directory_until_worker_exits(
         assert ProcessTerminationError.code in report
         assert not list(output.rglob("late"))
     finally:
-        unavailable.set()
+        report_failure.set()
         (tmp_path / "release").touch(exist_ok=True)
         if proc.returncode is None:
             proc.kill()
@@ -1118,14 +1130,10 @@ async def test_private_code_secondary_ocr_owns_late_worker_write(
     )
     worker = PaddleOCREngine(OCRConfig())
     monkeypatch.setattr(worker, "_process", SupervisedProcess(proc, isolate_group=True))
-    monkeypatch.setattr(
-        worker, "_get_timeout", lambda: 0.6 if termination_failed else 5.0,
-    )
-
-    async def cannot_terminate() -> None:
-        raise ProcessTerminationError(proc.pid)
-
-    monkeypatch.setattr(worker, "_restart_worker", cannot_terminate)
+    # 只在失败对照触发短超时，正常回执不与测试观察写者共用一个时限。
+    if termination_failed:
+        monkeypatch.setattr(worker, "_get_timeout", lambda: 0.6)
+    restarting, report_failure = _hold_termination_failure(worker, proc, monkeypatch)
 
     pipe = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
     pipe.set_ocr_engine(_PrivateRetryEngine(worker, retry_kind, size))
@@ -1137,7 +1145,7 @@ async def test_private_code_secondary_ocr_owns_late_worker_write(
         ),
     ))
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(8):
             while not (tmp_path / "secondary-started").exists():  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
         work, = tmp_path.glob("docrestore-private-*/run-*")
@@ -1145,12 +1153,16 @@ async def test_private_code_secondary_ocr_owns_late_worker_write(
         task.cancel()
         await asyncio.sleep(0.02)
         task.cancel()
-        done, _ = await asyncio.wait({task}, timeout=0.15)
-        assert task not in done
+        if termination_failed:
+            await asyncio.wait_for(restarting.wait(), 5)
+        else:
+            await asyncio.wait({task}, timeout=0.15)
+        assert not task.done()
         assert work.stat().st_ino == identity
         assert list(work.glob(".ocr-writer-*"))
         if retry_kind == "metadata":
             assert list(work.glob(".code-meta-ocr-*"))
+        report_failure.set()
         if termination_failed:
             with pytest.raises(ProcessTerminationError):
                 await task
@@ -1159,7 +1171,8 @@ async def test_private_code_secondary_ocr_owns_late_worker_write(
         (tmp_path / "release").touch()
         if not termination_failed:
             with pytest.raises(asyncio.CancelledError):
-                await task
+                await asyncio.wait_for(asyncio.shield(task), 5)
+            assert not restarting.is_set()
         await asyncio.wait_for(proc.wait(), 5)
         if termination_failed:
             assert list(work.rglob("late"))
@@ -1169,6 +1182,7 @@ async def test_private_code_secondary_ocr_owns_late_worker_write(
             assert not work.exists()
         assert not list(output.rglob("late"))
     finally:
+        report_failure.set()
         (tmp_path / "release").touch(exist_ok=True)
         if proc.returncode is None:
             proc.kill()
@@ -1203,11 +1217,7 @@ async def test_secondary_ocr_cancel_api_reports_unconfirmed_writer(
     worker = PaddleOCREngine(OCRConfig())
     monkeypatch.setattr(worker, "_process", SupervisedProcess(proc, isolate_group=True))
     monkeypatch.setattr(worker, "_get_timeout", lambda: 0.4)
-
-    async def cannot_terminate() -> None:
-        raise ProcessTerminationError(proc.pid)
-
-    monkeypatch.setattr(worker, "_restart_worker", cannot_terminate)
+    _, report_failure = _hold_termination_failure(worker, proc, monkeypatch)
 
     class Engine(_BasicLineEngine):
         async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
@@ -1231,12 +1241,23 @@ async def test_secondary_ocr_cancel_api_reports_unconfirmed_writer(
     )
     bg = asyncio.create_task(manager.run_task(task.task_id))
     manager.register_running_task(task.task_id, bg)
+    cancelling = None
     try:
         async with asyncio.timeout(5):
             while not (tmp_path / "started").exists():  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
         work, = tmp_path.glob("docrestore-private-*/run-*")
-        response = await api_client.post(f"/api/v1/tasks/{task.task_id}/cancel")
+        cancelling = asyncio.create_task(
+            api_client.post(f"/api/v1/tasks/{task.task_id}/cancel"),
+        )
+        # Task 只提供同步的取消计数，不能拿发起 HTTP 请求当作取消已经送达。
+        async with asyncio.timeout(5):
+            while not bg.cancelling() and not cancelling.done():  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        assert bg.cancelling()
+        assert not cancelling.done()
+        report_failure.set()
+        response = await cancelling
         assert response.status_code == 409
         assert ProcessTerminationError.code in response.text
         assert task.error == ProcessTerminationError.code
@@ -1249,10 +1270,13 @@ async def test_secondary_ocr_cancel_api_reports_unconfirmed_writer(
         ):
             assert not work.exists()
     finally:
+        report_failure.set()
         (tmp_path / "release").touch(exist_ok=True)
         if proc.returncode is None:
             proc.kill()
         await proc.wait()
+        if cancelling is not None:
+            await asyncio.gather(cancelling, return_exceptions=True)
         await asyncio.gather(bg, return_exceptions=True)
         await manager.shutdown()
 
