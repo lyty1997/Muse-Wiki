@@ -23,7 +23,7 @@ from .store import Store
 
 TARGET, LIMIT = 512, 1024
 VERSION = (
-    f"c1-v6:{TARGET}:{LIMIT}:regex-{version('regex')}:css-{version('tinycss2')}:"
+    f"c1-v7:{TARGET}:{LIMIT}:regex-{version('regex')}:css-{version('tinycss2')}:"
     f"markdown-{version('markdown-it-py')}"
 )
 _GRAPHEME = regex.compile(r"\X")

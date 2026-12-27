@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from html import unescape
 from html.parser import HTMLParser
 
 VOID_TAGS = frozenset({
@@ -86,58 +87,193 @@ def overlaps(ranges: list[tuple[int, int]], start: int, end: int) -> bool:
     return i > 0 and ranges[i - 1][1] > start
 
 
-class HiddenHTML(HTMLParser):
-    """保守屏蔽隐藏子树。按完整文档追踪跨行、跨块注释和容器。"""
+# HTML 13.1.2.4。每行描述“当前元素可在哪些后继开始前结束”。
+# 仅检查栈顶，逐层闭合。嵌套的列表或表格自身构成边界，不能越过它去找同名祖先。
+_SECTIONS = {"thead", "tbody", "tfoot"}
+_ROWS = _SECTIONS | {"tr"}
+_TABLE_CONTENT = _ROWS | {"colgroup"}
+_CLOSE_BEFORE = {
+    "li": {"li"},
+    "dt": {"dt", "dd"},
+    "dd": {"dt", "dd"},
+    "p": set(
+        "address article aside blockquote details dialog div dl fieldset figcaption "
+        "figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p "
+        "pre search section table ul".split()
+    ),
+    "rt": {"rt", "rp"},
+    "rp": {"rt", "rp"},
+    "option": {"option", "optgroup", "hr"},
+    "optgroup": {"optgroup", "hr"},
+    "caption": _TABLE_CONTENT | {"col"},
+    "colgroup": _TABLE_CONTENT,
+    "thead": {"tbody", "tfoot"},
+    "tbody": {"tbody", "tfoot"},
+    "tr": _ROWS,
+    "td": _ROWS | {"td", "th"},
+    "th": _ROWS | {"td", "th"},
+}
+_HEAD_CONTENT = {
+    "base", "link", "meta", "noscript", "script", "style", "template", "title",
+}
 
-    def __init__(self, text: str, *, convert_charrefs: bool = False) -> None:
+
+class HTMLScope(HTMLParser):
+    """为原文区间和渲染记录提供相同的开闭事件，不合成或改写源字符。"""
+
+    def __init__(self, *, convert_charrefs: bool = True) -> None:
+        super().__init__(convert_charrefs=convert_charrefs)
+        self.stack: list[str] = []
+        self.hidden_depth: int | None = None
+
+    @property
+    def hidden(self) -> bool:
+        return self.hidden_depth is not None
+
+    def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
+        return hidden_element(tag, attributes)
+
+    def close_before(self, tag: str, depth: int = 0) -> None:
+        while len(self.stack) > depth:
+            top = self.stack[-1]
+            # 段落可随父元素一起结束，例如末格中的段落紧接下一行。
+            parent_ends = (
+                top == "p" and len(self.stack) > depth + 1
+                and tag in _CLOSE_BEFORE.get(self.stack[-2], ())
+            )
+            if not (parent_ends or tag in _CLOSE_BEFORE.get(top, ())
+                    or (top == "head" and tag not in _HEAD_CONTENT)):
+                break
+            self._pop(explicit=False)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.close_before(tag)
+        self.stack.append(tag)
+        if not self.hidden and self.hidden_tag(tag, dict(reversed(attrs))):
+            self.hidden_depth = len(self.stack)
+        self.opened(tag, attrs)
+        if tag in VOID_TAGS:
+            self._pop(explicit=False)
+
+    def handle_endtag(self, tag: str) -> None:
+        # 先核实父元素存在。孤立结束标签不能截断真正跨块的隐藏子树。
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i] == tag:
+                while len(self.stack) > i + 1:
+                    self._pop(explicit=False)
+                self._pop(explicit=True)
+                return
+
+    def handle_data(self, data: str) -> None:
+        # head 与 body 的交界也可能只有正文，标签和空白均可省略。
+        if self.stack and self.stack[-1] == "head" and data.strip(" \t\n\r\f"):
+            self._pop(explicit=False)
+
+    def _pop(self, *, explicit: bool) -> None:
+        tag = self.stack[-1]
+        if tag not in VOID_TAGS:
+            self.closing(tag, explicit)
+        if self.hidden_depth == len(self.stack):
+            self.hidden_depth = None
+        self.stack.pop()
+
+    def finish_optional(self, depth: int) -> None:
+        while len(self.stack) > depth and self.stack[-1] in _CLOSE_BEFORE:
+            self._pop(explicit=False)
+
+    def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
+        """进入元素，空元素只产生这一个事件。"""
+
+    def closing(self, tag: str, explicit: bool, /) -> None:
+        """离开元素前，当前元素的可见性仍有效。"""
+
+
+class HiddenHTML(HTMLScope):
+    """按完整文档追踪跨行、跨块注释和容器。"""
+
+    def __init__(
+        self, text: str, *, convert_charrefs: bool = False,
+        blocks: Iterable[tuple[int, str | None]] = (),
+    ) -> None:
         super().__init__(convert_charrefs=convert_charrefs)
         self.starts = [0, *(m.end() for m in re.finditer("\n", text))]
         self.ranges: list[tuple[int, int]] = []
         self.tags: list[tuple[int, int]] = []
-        self.stack: list[str] = []
         self.first = 0
         self.text = text
+        self.boundaries = iter(blocks)
+        self.boundary = next(self.boundaries, None)
+        self.scopes = [0]
+        self.at = self.token_end = 0
         self.feed(text)
         self.close()
-        if self.stack:
+        self._advance(len(text))
+        if self.hidden:
             self.ranges.append((self.first, len(text)))
 
-    def position(self) -> int:
-        row, col = self.getpos()
-        return self.starts[row - 1] + col
+    def _advance(self, start: int) -> None:
+        """按原文顺序合并两类事件。分段 feed 可能因未决字符引用滞后于实际块边界。"""
+        while self.boundary is not None and self.boundary[0] <= start:
+            self.at, tag = self.boundary
+            self.boundary = next(self.boundaries, None)
+            # 生成标签不占原文字节，不能切开原生标签或注释，也不能关闭外层子树。
+            if tag is None:
+                depth = self.scopes.pop()
+                if self.at >= self.token_end:
+                    self.finish_optional(depth)
+            else:
+                if self.at >= self.token_end:
+                    self.close_before(tag, self.scopes[-1])
+                self.scopes.append(len(self.stack))
+        self.at = start
 
-    def handle_starttag(
-        self, tag: str, attrs: list[tuple[str, str | None]],
-    ) -> None:
-        attributes = dict(reversed(attrs))
-        start = self.position()
-        self.tags.append((start, start + len(self.get_starttag_text() or "")))
-        hidden = hidden_element(tag, attributes)
-        if tag in VOID_TAGS:
-            # 空元素没有后代，但它自身仍可能是一张不应入清单的图片。
-            if hidden and not self.stack:
+    def _start(self) -> int:
+        row, col = self.getpos()
+        self._advance(self.starts[row - 1] + col)
+        return self.at
+
+    def handle_data(self, data: str) -> None:
+        if self.stack and self.stack[-1] == "head":
+            self.at = self._start() + len(data) - len(data.lstrip(" \t\n\r\f"))
+            super().handle_data(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self.handle_data(unescape(f"&{name};"))
+
+    def handle_charref(self, name: str) -> None:
+        self.handle_data(unescape(f"&#{name};"))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        start = self._start()
+        self.token_end = start + len(self.get_starttag_text() or "")
+        self.tags.append((start, self.token_end))
+        super().handle_starttag(tag, attrs)
+
+    def opened(self, tag: str, _attrs: list[tuple[str, str | None]], /) -> None:
+        if self.hidden_depth == len(self.stack):
+            if tag in VOID_TAGS:
                 self.ranges.append(self.tags[-1])
-            return
-        if hidden or (self.stack and self.stack[-1] == tag):
-            if not self.stack:
-                self.first = self.position()
-            self.stack.append(tag)
+            else:
+                self.first = self.at
 
     def handle_endtag(self, tag: str) -> None:
-        start = self.position()
-        end = self.text.index(">", start) + 1
-        self.tags.append((start, end))
-        if self.stack and tag == self.stack[-1]:
-            self.stack.pop()
-            if not self.stack:
-                self.ranges.append((self.first, end))
+        start = self._start()
+        self.token_end = self.text.index(">", start) + 1
+        self.tags.append((start, self.token_end))
+        super().handle_endtag(tag)
+
+    def closing(self, _tag: str, explicit: bool, /) -> None:
+        if self.hidden_depth == len(self.stack):
+            end = self.token_end if explicit else self.at
+            self.ranges.append((self.first, end))
 
     def handle_comment(self, data: str) -> None:
-        if not self.stack:
-            start = self.position()
-            prefix = 4 if self.text.startswith("<!--", start) else 2
-            stop = self.text.find(">", start + prefix + len(data))
-            self.ranges.append((start, stop + 1 if stop >= 0 else len(self.text)))
+        start = self._start()
+        prefix = 4 if self.text.startswith("<!--", start) else 2
+        stop = self.text.find(">", start + prefix + len(data))
+        self.token_end = stop + 1 if stop >= 0 else len(self.text)
+        if not self.hidden:
+            self.ranges.append((start, self.token_end))
 
 
 def byte_ranges(

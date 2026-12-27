@@ -37,6 +37,8 @@ from .test_chunks import build, verify
 
 _HIDDEN_IMAGE = "<span hidden>![图例][y]</span>"
 _PAIR = "![图例][x] " + _HIDDEN_IMAGE
+_RAW_IMAGE = '<img alt="图例" src="images/0.png">'
+_NEXT_ITEM = "<li>可见😀尾"
 
 
 class _SwapVisibility(_RecordingRefiner):
@@ -44,7 +46,7 @@ class _SwapVisibility(_RecordingRefiner):
         reply = await super().refine(text, context)
         reply.markdown = reply.markdown.replace(
             _PAIR, "<span hidden>![图例][x]</span> ![图例][y]",
-        )
+        ).replace(_NEXT_ITEM, _NEXT_ITEM.replace("<li>", "<li hidden>"))
         return reply
 
 
@@ -52,6 +54,12 @@ def _paragraphs(boundary: str) -> tuple[str, str, str]:
     visible = "可见😀<span hidden>隐藏备注</span>尾 ![图例][x]"
     definition = "[x]: images/0.png"
     final = f"{definition}\n\n末页"
+    if boundary == "implicit":
+        # 两页各自有同名文件。第二页的列表项结束上一页隐藏项，精修不能让两图都消失。
+        return (
+            f"<ul><li hidden>隐藏备注{_RAW_IMAGE}",
+            f"{_NEXT_ITEM}{_RAW_IMAGE}</li></ul>\n\n示例 {definition}", final,
+        )
     if boundary == "visibility":
         return (
             visible + " " + _HIDDEN_IMAGE,
@@ -83,7 +91,9 @@ async def _check(
 
 @pytest.mark.usefixtures("stub_canvas_stages")
 @pytest.mark.parametrize("pdf", [True, False])
-@pytest.mark.parametrize("boundary", ["fence", "spacing", "button", "visibility"])
+@pytest.mark.parametrize("boundary", [
+    "fence", "spacing", "button", "visibility", "implicit",
+])
 async def test_physical_page_to_revision(
     tmp_path: Path, desk: AsyncClient, store: Store, owner: Principal,
     library_app: FastAPI, pdf: bool, boundary: str,
@@ -125,7 +135,8 @@ async def test_physical_page_to_revision(
     engine = MagicMock()
     engine.ocr = AsyncMock(side_effect=ocr)
     pipeline.set_ocr_engine(engine)
-    refiner = _SwapVisibility() if boundary == "visibility" else _RecordingRefiner()
+    swap = boundary in {"visibility", "implicit"}
+    refiner = _SwapVisibility() if swap else _RecordingRefiner()
     pipeline.set_refiner(_as_refiner(refiner))
     db = TaskDatabase(str(tmp_path / "tasks.sqlite"))
     await db.initialize()
@@ -136,8 +147,9 @@ async def test_physical_page_to_revision(
         await manager.run_task(task.task_id)
         assert task.status is TaskStatus.COMPLETED, task.error
         assert refiner.refine_inputs
-        if boundary == "visibility":
-            assert any(_PAIR in text for text in refiner.refine_inputs)
+        if swap:
+            before = _NEXT_ITEM if boundary == "implicit" else _PAIR
+            assert any(before in text for text in refiner.refine_inputs)
             codes = {w.code for w in task.results[0].warnings}
             assert "pii_record_preservation_fallback" in codes
         md, slides = output / "document.md", output / "presentation.pptx"
@@ -147,7 +159,10 @@ async def test_physical_page_to_revision(
             s.image.blob for p in Presentation(str(slides)).slides
             for s in p.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE
         ]
-        expected = [crops[2], crops[1]] if boundary == "visibility" else [crops[2]]
+        expected = {
+            "visibility": [crops[2], crops[1]], "implicit": crops[:2],
+        }.get(boundary, [crops[2]])
+        visible = crops[1] if boundary == "implicit" else crops[2]
         assert embedded == expected
         request = TaskInput(kind="task_result", task_id=task.task_id, result_index=0)
         stage = await prepare(desk, request.model_dump())
@@ -155,10 +170,18 @@ async def test_physical_page_to_revision(
         unit, = stage["units"]
         raw = unit["text"].encode()
         node, = unit["image_alts"]
-        assert raw[node["start"]:node["end"]].decode() == "![图例][x]"
+        use = raw[node["start"]:node["end"]].decode()
+        if boundary == "implicit":
+            assert use.startswith('<img alt="图例"')
+            assert raw[:node["start"]].endswith(_NEXT_ITEM.encode())
+        else:
+            assert use == "![图例][x]"
         assert node["alt"] == "图例"
         hidden = [raw[r["start"]:r["end"]].decode() for r in unit["hidden_ranges"]]
-        assert hidden[0] == "<span hidden>隐藏备注</span>"
+        if boundary == "implicit":
+            assert hidden[0] == unit["text"].split("<ul>")[1].split(_NEXT_ITEM)[0]
+        else:
+            assert hidden[0] == "<span hidden>隐藏备注</span>"
         if boundary == "visibility":
             assert len(hidden) == 4
             assert hidden[1] == _HIDDEN_IMAGE
@@ -170,9 +193,9 @@ async def test_physical_page_to_revision(
             f"staged-documents/{stage['stage_id']}/assets/{node['asset_id']}",
         )
         assert preview.status_code == 200
-        assert preview.content == crops[2]
+        assert preview.content == visible
         first = await admit(desk, store, stage)
-        await _check(desk, store, owner, first, crops[2])
+        await _check(desk, store, owner, first, visible)
         updated = md.read_text("utf-8") + "\n修订补记\n"
         assert await manager.update_result_markdown(task.task_id, 0, updated) is None
         edit = await prepare(desk, request.model_dump())
@@ -180,7 +203,7 @@ async def test_physical_page_to_revision(
         assert first["revision_id"] != second["revision_id"]
         assert "修订补记" not in str((await read(desk, first))["blocks"])
         assert "修订补记" in str((await read(desk, second))["blocks"])
-        await _check(desk, store, owner, second, crops[2])
+        await _check(desk, store, owner, second, visible)
         other = await admit(desk, store, await prepare(desk, request.model_dump()))
         media = medium(store, owner, tmp_path)
         deleted = await desk.delete(
@@ -199,6 +222,6 @@ async def test_physical_page_to_revision(
         async with make_desk(make_app(recovered, owner)) as client:
             for old in (first, second):
                 assert (await client.get(url(old) + "/blocks")).status_code == 404
-            await _check(client, recovered, owner, other, crops[2])
+            await _check(client, recovered, owner, other, visible)
     finally:
         recovered.close()

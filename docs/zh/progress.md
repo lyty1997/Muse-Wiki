@@ -9,6 +9,23 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-27 · 补验 HTML 隐式结束与图片可见性 #273、#279
+
+在 `5413505` 上独立复现省略首个隐藏同级的结束标签导致目录、后文和图片同时缺失。
+按 [#269 停止条件](https://github.com/lyty1997/Muse-Wiki/issues/269)撤回原判定，重开 #273、
+#279、#283、#284 和父项。其余历史记录仍可追溯。Wiki-RAG 后续功能继续暂停。
+
+[阅读](wiki-rag-reading.md)与[精修保真](backend/processing.md)共用开闭事件。
+按原文位置处理父元素结束、同级切换与嵌套，保留真正跨块的隐藏内容和原始字节。
+补齐 Markdown 列表、引用、脚注、表格和公式产生的边界。切片指纹更新至
+[c1-v7](wiki-rag-retrieval.md)，旧清单不可与新版混算。
+
+同一批 44 项定向测试在原版 41 失败、3 通过，修订后全部通过。首组列表、表格、段落
+均从零片段恢复为三片一图。补充 [parse5 对照](../../tests/library/test_reading.py)、
+[精修接受与拒绝](../../tests/processing/test_record_preservation.py)、
+[暂存与固定版字节](../../tests/library/test_chunks.py)和[照片及 PDF 跨页回放](../../tests/library/test_pipeline_revision.py)。
+仅使用合成内容。完整门禁、独立复核和父级验收分别回写到对应 Issue。
+
 ## 2026-12-27 · 全仓治理父级组合验收 #269
 
 [#284 的两轮独立审查](https://github.com/lyty1997/Muse-Wiki/issues/284#issuecomment-8115538779)

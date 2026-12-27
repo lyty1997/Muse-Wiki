@@ -8,13 +8,12 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from html.parser import HTMLParser
 from itertools import zip_longest
 from urllib.parse import unquote
 
 from markdown_it import MarkdownIt
 
-from docrestore.output.html_visibility import VOID_TAGS, hidden_element
+from docrestore.output.html_visibility import HTMLScope, hidden_element
 from docrestore.output.markdown_refs import (
     configure_markdown, html_image_attributes, local_image_reference,
     markdown_lines, page_marker_sections, rendered_inline_text,
@@ -30,21 +29,17 @@ _Asset = tuple[_Section, str, str]
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 
 
-class _VisibleProse(HTMLParser):
+class _VisibleProse(HTMLScope):
     """图片替代文字、隐藏节点和代码不能冒充模型保留的普通正文。"""
 
     def __init__(self, *, output: bool) -> None:
         super().__init__(convert_charrefs=True)
         self.output = output
-        self.stack: list[tuple[str, bool]] = []
         self.parts: list[str] = []
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in VOID_TAGS:
-            if tag == "br" and not any(hidden for _, hidden in self.stack):
-                self.parts.append(" ")
-            return
-        self.stack.append((tag, self.hidden_tag(tag, dict(reversed(attrs)))))
+    def opened(self, tag: str, _attrs: list[tuple[str, str | None]], /) -> None:
+        if tag == "br" and not self.hidden:
+            self.parts.append(" ")
 
     def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
         return tag in _NON_TEXT_TAGS or (
@@ -55,14 +50,9 @@ class _VisibleProse(HTMLParser):
             )
         )
 
-    def handle_endtag(self, tag: str) -> None:
-        for index in range(len(self.stack) - 1, -1, -1):
-            if self.stack[index][0] == tag:
-                del self.stack[index:]
-                break
-
     def handle_data(self, data: str) -> None:
-        if not any(hidden for _, hidden in self.stack):
+        super().handle_data(data)
+        if not self.hidden:
             self.parts.append(data)
 
     def text(self) -> str:
@@ -82,13 +72,13 @@ def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, in
         if token.type == "math_flow" and token.map:
             # 完整公式算一条记录。内部图片或标题写法不能再作为独立证据。
             raw = f"$$\n{token.content}$$"
-            available = not any(hidden for _, hidden in parser.stack)
+            available = not parser.hidden
             result.append((raw, raw, available, token.map[0]))
         elif (token.type == "paragraph_open" and index + 1 < len(tokens)
               and tokens[index + 1].type == "inline"):
             index += 1
             raw = tokens[index].content
-            available = not any(hidden for _, hidden in parser.stack)
+            available = not parser.hidden
             parser.parts.clear()
             parser.feed(_PARSER.renderer.render([tokens[index]], _PARSER.options, env))
             visible = parser.text()
@@ -144,7 +134,7 @@ def _sections(
         if (token.type != "heading_open" or (h2_only and token.tag != "h2")
                 or token.map is None
                 or tokens[index + 1].type != "inline"
-                or any(hidden or tag == "table" for tag, hidden in parser.stack)):
+                or parser.hidden or "table" in parser.stack):
             continue
         title = rendered_inline_text(tokens[index + 1].content, env=env)
         if not title or (titles is not None and title not in titles):
@@ -172,9 +162,9 @@ class _ReadingOrder(_VisibleProse):
             or (tag == "details" and "open" not in attributes)
         )
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        super().handle_starttag(tag, attrs)
-        if any(hidden for _, hidden in self.stack):
+    def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
+        super().opened(tag, attrs)
+        if self.hidden:
             return
         if tag == "table" and self.table is None:
             self.table = HTMLTableRecords()
@@ -186,14 +176,11 @@ class _ReadingOrder(_VisibleProse):
         elif tag == "img":
             attributes = html_image_attributes(attrs)
             src = attributes.get("src") or ""
-            if (local_image_reference(src, include_ocr=True)
-                    and not self.hidden_tag(tag, attributes)):
+            if local_image_reference(src, include_ocr=True):
                 self.records.append((self.section, "image", unquote(src)))
 
-    def handle_endtag(self, tag: str) -> None:
-        visible = not any(hidden for _, hidden in self.stack)
-        super().handle_endtag(tag)
-        if not visible:
+    def closing(self, tag: str, _explicit: bool, /) -> None:
+        if self.hidden:
             return
         if self.table is not None:
             self.table.handle_endtag(tag)
@@ -208,7 +195,7 @@ class _ReadingOrder(_VisibleProse):
 
     def handle_data(self, data: str) -> None:
         super().handle_data(data)
-        if self.table is not None and not any(hidden for _, hidden in self.stack):
+        if self.table is not None and not self.hidden:
             self.table.handle_data(data)
 
     @classmethod
@@ -216,6 +203,7 @@ class _ReadingOrder(_VisibleProse):
         parser = cls()
         parser.feed(_PARSER.render(markdown))
         parser.close()
+        parser.finish_optional(0)
         return parser.records
 
 

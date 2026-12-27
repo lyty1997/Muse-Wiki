@@ -216,21 +216,24 @@ def _footnote(state: StateBlock, start: int, stop: int, silent: bool) -> bool:
         return False
     if silent:
         return True
-    first = len(state.tokens)
     line = state.bMarks[start], state.tShift[start], state.sCount[start]
     indent, level, tight = state.blkIndent, state.level, state.tight
     state.blkIndent += 4
-    state.level += 1
+    # 阅读器把脚注就地包在 div 中。保留容器边界，才能区分脚注内外的下一张图。
+    container = state.push("footnote_open", "div", 1)
+    first = len(state.tokens)
     state.bMarks[start] = state.skipSpaces(marker.end())
     state.tShift[start] = 0
     state.sCount[start] = state.blkIndent
     try:
         # 不预设首块为段落。围栏、引用定义和嵌套列表都须在容器内完成识别。
         state.md.block.tokenize(state, start, stop)
+        container.map = [start, state.line]
         if first < len(state.tokens):
             token = state.tokens[first]
             if token.map and token.map[0] == start:
                 token.meta["footnote"] = True
+        state.push("footnote_close", "div", -1)
     finally:
         state.bMarks[start], state.tShift[start], state.sCount[start] = line
         state.blkIndent, state.level, state.tight = indent, level, tight
@@ -1244,7 +1247,8 @@ class _Caption(HiddenHTML):
         super().__init__(text, convert_charrefs=True)
 
     def handle_data(self, data: str) -> None:
-        if not self.stack:
+        super().handle_data(data)
+        if not self.hidden:
             self.parts.append(data)
 
 
@@ -1291,15 +1295,48 @@ def _body_runs(block: Token) -> Iterator[tuple[int, int]]:
         yield start, len(block.content)
 
 
+def _block_boundaries(
+    blocks: list[Token], rows: _SourceRows,
+) -> Iterator[tuple[int, str | None]]:
+    """原文中不存在的块标签只提供边界。表格的每一格都是独立的父元素。"""
+    ends: list[int] = []
+    cell = False
+    for block in blocks:
+        if block.hidden:
+            continue
+        if block.tag in ("td", "th"):
+            cell = block.nesting == 1
+        elif cell and block.type == "inline" and block.content:
+            _, locate = rows.positions(block, True)
+            _, start = locate(0)
+            _, last = locate(len(block.content) - 1)
+            if start is not None and last is not None:
+                yield start, "td"
+                yield last + 1, None
+        elif block.nesting == -1:
+            yield ends.pop(), None
+        elif block.map and block.nesting == 1:
+            first, end = block.map
+            ends.append(rows.starts[end - 1] + len(rows.rows[end - 1]))
+            yield rows.starts[first], block.tag
+        elif block.map and block.type in {"fence", "code_block", "math_flow", "hr"}:
+            start = rows.starts[block.map[0]]
+            yield start, "hr" if block.type == "hr" else "pre"
+            yield start, None
+
+
 class ReadingDocument:
     """一次整篇解析。先判定图片所在的语法范围和可见性，再由调用方选择附件或占位。"""
 
     def __init__(self, text: str) -> None:
         self.text = text
         self.blocks = _READING.parse(text)
-        self.html = HiddenHTML(markdown_html(text, blocks=self.blocks))
-        self.hidden = self.html.ranges.copy()
         rows = _SourceRows(text)
+        html = markdown_html(text, blocks=self.blocks)
+        self.html = HiddenHTML(
+            html, blocks=_block_boundaries(self.blocks, rows) if "<" in html else (),
+        )
+        self.hidden = self.html.ranges.copy()
         for token in self.blocks:
             if token.type == "definition" and token.map:
                 first, end = token.map

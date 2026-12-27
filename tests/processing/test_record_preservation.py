@@ -5,7 +5,7 @@
 
 import pytest
 
-from docrestore.output.markdown_refs import reading_markup
+from docrestore.output.markdown_refs import preserves_crop_bindings, reading_markup
 from docrestore.processing.record_preservation import (
     preserves_distinct_record_fields,
     preserves_page_positions,
@@ -174,6 +174,87 @@ def test_tables_and_images_keep_mixed_reading_order_and_same_title_occurrence() 
 def test_preserves_visible_html_image(image: str) -> None:
     assert preserves_tables_and_images(image, "![图](images/a.png)")
     assert not preserves_tables_and_images(image, "![图](images/other.png)")
+
+
+@pytest.mark.parametrize(("parent", "tag", "end"), [
+    ("<ul>", "li", "</ul>"),
+    ("<table><tr>", "td", "</tr></table>"),
+    ("<div>", "p", "</div>"),
+    ("<dl>", "dd", "</dl>"),
+])
+def test_implicit_sibling_keeps_visible_crop(
+    parent: str, tag: str, end: str,
+) -> None:
+    """两处同名图片，第二处被改成隐藏或删去时，整稿来源和渲染记录都应拒绝。"""
+    from docrestore.pipeline.pipeline import _preserves_document
+
+    image = '<img src="images/0.png">'
+    start = f"{parent}<{tag} hidden>{image}"
+    sibling = f"<{tag}>"
+    explicit = f"{start}</{tag}>{sibling}{image}</{tag}>{end}"
+    source = f"{start}{sibling}{image}{end}"
+    lost = f"{start}{sibling}{end}"
+    hidden = f"{start}<{tag} hidden>{image}{end}"
+    names = ["page"]
+    for candidate, ok in ((explicit, True), (lost, False), (hidden, False)):
+        assert preserves_crop_bindings(source, candidate, names) is ok
+        assert preserves_tables_and_images(source, candidate) is ok
+        for protected in (True, False):
+            assert _preserves_document(
+                source, candidate, names, protected=protected,
+            ) is ok
+            assert _preserves_document(
+                source, candidate, None, protected=protected,
+            ) is ok
+
+
+def test_implicit_table_boundaries_keep_records_and_images() -> None:
+    image = '<img src="images/0.png">'
+    cell = f"<td><p>{image}"
+    hidden = "<thead hidden><tr><th>甲"
+    start = f"<table>{hidden}<tbody><tr><td>乙"
+    source = f"{start}{cell}<tr><td>丙</table>"
+    expanded = (
+        f"<table>{hidden}</th></tr></thead><tbody><tr><td>乙</td>"
+        f"{cell}</p></td></tr><tr><td>丙</td></tr></tbody></table>"
+    )
+    for before, after in ((source, expanded), (expanded, source)):
+        assert preserves_tables_and_images(before, after)
+        assert not preserves_tables_and_images(before, after.replace(image, ""))
+        assert not preserves_tables_and_images(before, after.replace("丙", ""))
+
+
+@pytest.mark.parametrize("suffix", ["", "&", "&#43", "&amp;"])
+@pytest.mark.parametrize(("prefix", "gap", "end"), [
+    ("- ", "\n- ", ""),
+    ("> ", "\n\n", ""),
+    ("[^n]: ", "\n\n", ""),
+    ("|a|b|\n|---|---|\n|", "|", "|"),
+    ("<div>", "\n\n$$\nx\n$$\n\n", "\n\n</div>"),
+])
+def test_markdown_parent_preserves_image_visibility(
+    prefix: str, gap: str, end: str, suffix: str,
+) -> None:
+    image = '<img src="images/1.png">'
+    start = prefix + "<p hidden>秘密" + suffix
+    source = start + gap + image + end
+    explicit = start + "</p>" + gap + image + end
+    assert preserves_crop_bindings(source, explicit, ["a"])
+    assert preserves_tables_and_images(source, explicit)
+    assert not preserves_tables_and_images(source, source.replace(image, ""))
+    assert not preserves_crop_bindings(
+        source, source.replace("<img", "<img hidden"), ["a"],
+    )
+
+
+def test_footnote_retains_hidden_paragraph_until_its_last_child() -> None:
+    image = '<img src="images/1.png">'
+    start = "[^n]: <p hidden>秘密"
+    note = f"{start}\n\n    {image}"
+    source = f"{note}\n\n{image}"
+    rows, _ = reading_markup(source)
+    assert [im.visible for row in rows.values() for im in row] == [False, True]
+    assert not preserves_tables_and_images(source, note)
 
 
 @pytest.mark.parametrize(("style", "visible"), [

@@ -168,7 +168,7 @@ def _markdown_parts(text: str, lines: Lines, env: dict[str, object]) -> Iterator
         # 容器本身与子节点行范围重叠。按叶块消费原文，表格仍一次消费整张表。
         if not token.map or token.type in {
             "blockquote_open", "ordered_list_open", "bullet_list_open",
-            "list_item_open", "inline",
+            "list_item_open", "footnote_open", "inline",
         }:
             continue
         start, stop = token.map

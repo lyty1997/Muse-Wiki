@@ -27,7 +27,7 @@ from docrestore.pipeline.config import DedupConfig
 from docrestore.processing.dedup import IncrementalMerger, PageDeduplicator
 from scripts.wiki_c0 import figure, source
 
-from .admit_support import Json, admit, read
+from .admit_support import Json, admit, read, url
 from .code_support import code_task
 from .stage_support import pasted, prepare
 from .task_support import fixture_task
@@ -399,6 +399,69 @@ async def test_unavailable_image_still_owns_its_alt_and_hidden_text(
     for node, image in zip(nodes, result.figures, strict=True):
         assert node["alt"] == image.caption == "示例 <span> & <字面量>"
         assert "anchor_id" not in node
+
+
+@pytest.mark.parametrize(("parent", "tag", "end"), [
+    ("<ul>", "li", "</ul>"),
+    ("<table><tr>", "td", "</tr></table>"),
+    ("<div>", "p", "</div>"),
+])
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_implicit_close_across_stage_outline_and_manifest(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, parent: str, tag: str, end: str, *, explicit: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name, asset = "images/a.png", figure(4, 1)
+    (fx.sample.result.parent / name).write_bytes(asset)
+    secret, visible, heading, tail = new_id(), "可见😀", "# 后章", "尾"
+    caption = new_id()
+    image = f"![{caption}]({name})"
+    close = f"</{tag}>"
+    hidden = f'<{tag} hidden>{secret}<img alt="{secret}" src="{name}">'
+    if explicit:
+        hidden += close
+    lead = f"{parent}{hidden}<{tag}>{visible}{close}{end}"
+    text = f"{lead}\n\n{heading}\n\n{tail} {image}"
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    preview = await prepare(desk, fx.request().model_dump())
+    unit, = preview["units"]
+    assert unit["text"] == text
+    raw = text.encode()
+    start = len(parent.encode())
+    assert unit["hidden_ranges"] == [
+        {"start": start, "end": start + len(hidden.encode())},
+    ]
+    node, = unit["image_alts"]
+    assert node["alt"] == caption
+    path = f"staged-documents/{preview['stage_id']}/assets/{node['asset_id']}"
+    assert (await desk.get(path)).content == asset
+    saved = await admit(desk, store, preview)
+    blocks = (await read(desk, saved))["blocks"]
+    first, title, last = blocks
+    assert first["text"] == lead
+    assert "image_nodes" not in first
+    assert first["hidden_ranges"] == unit["hidden_ranges"]
+    page = await read(desk, saved, around=last["block_id"], limit="1")
+    chapter, = page["chapters"]
+    assert (chapter["block_id"], chapter["title"]) == (title["block_id"], heading)
+    fixed, = last["image_nodes"]
+    assert fixed["anchor_id"]
+    manifest = build(store, owner, saved)
+    await verify(desk, saved, manifest)
+    assert [c.text.strip() for c in manifest.chunks] == [visible, heading, tail]
+    found, = manifest.figures
+    assert found.caption == caption
+    assert found.reason is None
+    for item in (node, fixed):
+        assert (item["start"], item["end"]) == (found.start, found.end)
+        assert raw[item["start"]:item["end"]].decode() == image
+    actual = await desk.get(
+        f"{url(saved)}/assets/{found.attachment}", params={"role": "attachment"},
+    )
+    assert actual.status_code == 200
+    assert actual.content == asset
 
 
 @pytest.mark.parametrize("attribute", [

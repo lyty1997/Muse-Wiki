@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -42,6 +45,103 @@ def unit(text: str) -> Unit:
 
 def parse(text: str, fmt: Literal["markdown", "code"] = "markdown") -> Reading:
     return parse_reading(unit(text), text.encode(), fmt)
+
+
+def test_implicit_hidden_subtrees_match_parse5() -> None:
+    """由独立的 HTML 树确定真实边界，避免使用同一份错误投影生成预期。"""
+    frontend = Path(__file__).resolve().parents[2] / "frontend"
+    node = shutil.which("node")
+    if not node or not (frontend / "node_modules/parse5").is_dir():
+        pytest.skip("独立 HTML 结构对照需要前端依赖")
+    cases = [
+        ("<ul><li hidden>甲😀", "</li>", "<li>乙</li></ul>"),
+        ("<ol><li hidden><ul><li>甲<li>乙</ul>丙", "</li>", "<li>丁</ol>"),
+        ("<ul hidden><li>甲", "</li>", "<li>乙</ul>丙"),
+        ("<dl><dt hidden>甲", "</dt>", "<dd>乙</dl>"),
+        ("<dl><dt>甲<dd hidden>乙", "</dd>", "</dl>丙"),
+        ("<div><p hidden>甲", "</p>", "<section>乙</section></div>"),
+        ("<ruby>字<rt hidden>甲", "</rt>", "<rp>乙</rp></ruby>"),
+        ("<select><option hidden>甲", "</option>", "<option>乙</select>"),
+        ("<select><optgroup hidden><option>甲", "</option></optgroup>",
+         "<optgroup><option>乙</select>"),
+        ("<table><caption hidden>甲", "</caption>", "<tr><td>乙</table>"),
+        ("<table><caption hidden>甲", "</caption>", "<col><tr><td>乙</table>"),
+        ("<table><colgroup hidden><col>", "</colgroup>", "<tr><td>甲</table>"),
+        ("<table><thead hidden><tr><th>甲", "</th></tr></thead>",
+         "<tbody><tr><td>乙</table>"),
+        ("<table><tbody hidden><tr><td>甲", "</td></tr></tbody>",
+         "<tfoot><tr><td>乙</table>"),
+        ("<table><tr hidden><td>甲", "</td></tr>", "<tr><td>乙</table>"),
+        ("<table><tr><td><p hidden>甲", "</p></td>", "<th>乙</table>"),
+        ("<table><tr><td hidden><table><tr><td>甲</table>乙", "</td>",
+         "<td>丙</table>"),
+        ("<div><p>甲</p><p hidden>乙", "</p>", "</div>丙"),
+    ]
+    pairs = [[a + b + c, a + c] for a, b, c in cases]
+    script = """
+import {json} from 'node:stream/consumers';
+import {parseFragment, serialize} from 'parse5';
+function inspect(source) {
+  const root = parseFragment(source, {sourceCodeLocationInfo: true});
+  const spans = [];
+  function visit(node) {
+    if (node.attrs?.some(a => a.name === 'hidden')) {
+      const {startOffset, endOffset} = node.sourceCodeLocation;
+      const bytes = i => Buffer.byteLength(source.slice(0, i));
+      spans.push([bytes(startOffset), bytes(endOffset)]);
+    } else node.childNodes?.forEach(visit);
+  }
+  visit(root);
+  return [serialize(root), spans];
+}
+const cases = await json(process.stdin);
+process.stdout.write(JSON.stringify(cases.map(pair => pair.map(inspect))));
+"""
+    result = subprocess.run(  # noqa: S603 — 合成输入单独通过标准输入交给本地解析器
+        [node, "--input-type=module", "-e", script], cwd=frontend, check=True,
+        text=True, input=json.dumps(pairs), capture_output=True, timeout=30,
+    )
+    for pair, parsed in zip(pairs, json.loads(result.stdout), strict=True):
+        assert parsed[0][0] == parsed[1][0], pair
+        for text, (_, expected) in zip(pair, parsed, strict=True):
+            _, hidden = reading_markup(text)
+            assert hidden == [tuple(span) for span in expected], text
+
+
+@pytest.mark.parametrize("body", ["正文", "&amp;正文", "&#x4E2D;文"])
+def test_implicit_body_begins_with_text(body: str) -> None:
+    head = "<head><title>标题</title> \t&#32;"
+    for ending in ("", "</head>"):
+        text = head + ending + body
+        _, [(start, end)] = reading_markup(text)
+        assert start == 0
+        assert text.encode()[end:].decode() == body
+
+
+@pytest.mark.parametrize("block", [
+    "# 后章", "后段", "- 列表", "~~~\nx\n~~~", "$$\nx\n$$",
+])
+def test_markdown_block_can_end_a_paragraph_only(block: str) -> None:
+    for tag in ("div", "p"):
+        start = f"<{tag} hidden>秘密😀\r\n\r\n"
+        body = start + block
+        text = body if tag == "p" else body + "\r\n\r\n</div>"
+        _, spans = reading_markup(text)
+        assert spans == [(0, len((start if tag == "p" else text).encode()))]
+
+
+def test_implicit_hidden_list_survives_nested_markdown_blocks() -> None:
+    inner = "![内](images/a.png)"
+    outer = "![外](images/a.png)"
+    hidden = f"<li hidden>首\n\n- {inner}\n- {inner}\n\n"
+    prefix = "<ul>"
+    text = f"{prefix}{hidden}<li>正文</ul>\n\n{outer}"
+    images, ranges = reading_markup(text)
+    start = len(prefix.encode())
+    assert ranges == [(start, start + len(hidden.encode()))]
+    assert [img.visible for row in images.values() for img in row] == [
+        False, False, True,
+    ]
 
 
 def test_isolated_document_visibility_and_references_under_contention() -> None:
