@@ -3094,6 +3094,25 @@ async def test_plain_refinement_can_remove_model_added_duplicate_table(
     assert result.output_path.read_text("utf-8").count(table) == 1
 
 
+@pytest.mark.parametrize("private", [False, True])
+async def test_refinement_keeps_visible_caption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool,
+) -> None:
+    """同一 HTML 块中的表题不能因行格未变就放行错误读数。"""
+    table = "<table><caption>112.8 mg<tr><td>甲<td hidden>乙</table>"
+    out = tmp_path / "out"
+    page = _make_page(out, "source", table)
+    pipeline, llm, sent, _ = _review_pipeline(
+        [page], monkeypatch, transform=lambda text: text.replace("112.8", "0"),
+    )
+    result = await pipeline.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+    )
+    assert sent
+    assert table in result.output_path.read_text("utf-8")
+    assert any(w.code == "pii_record_preservation_fallback" for w in result.warnings)
+
+
 async def test_refinement_cannot_remove_an_independent_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

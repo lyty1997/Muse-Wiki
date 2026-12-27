@@ -280,6 +280,17 @@ class TestPptxExport:
         shape, = slide.shapes
         assert [cell.text for cell in shape.table.iter_cells()] == [f"甲 {value}", "乙"]
 
+    def test_table_block_values(self, tmp_path: Path) -> None:
+        from pptx import Presentation
+
+        source = tmp_path / "document.md"
+        source.write_text("<table><tr><td><p>1</p><p>12.8 mg<td>1<b>12.8</b></table>")
+        out = tmp_path / "slides.pptx"
+        export_to_cache(PptxExporter(), source, tmp_path / "images", out)
+        slide, = Presentation(str(out)).slides
+        shape, = slide.shapes
+        assert [c.text for c in shape.table.iter_cells()] == ["1 12.8 mg", "112.8"]
+
     def test_implicit_quoted_cells_keep_text_and_image(self, tmp_path: Path) -> None:
         from pptx import Presentation
 

@@ -27,6 +27,7 @@ _FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
 _Section = tuple[str, int] | None
 _Asset = tuple[_Section, str, str | tuple[str, int, int, int]]
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_GRID = frozenset({"table", "tr", "td", "th"})
 
 
 class _VisibleProse(HTMLScope):
@@ -38,13 +39,14 @@ class _VisibleProse(HTMLScope):
         self.parts: list[str] = []
 
     @property
-    def in_cell(self) -> bool:
-        return ("td" in self.stack or "th" in self.stack) and "tr" in self.stack and (
-            "table" in self.stack
+    def in_table_record(self) -> bool:
+        return "table" in self.stack and (
+            "caption" in self.stack
+            or ("tr" in self.stack and ("td" in self.stack or "th" in self.stack))
         )
 
     def opened(self, tag: str, _attrs: list[tuple[str, str | None]], /) -> None:
-        if tag == "br" and not self.hidden and not self.in_cell:
+        if tag == "br" and not self.hidden and not self.in_table_record:
             self.parts.append(" ")
 
     def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
@@ -58,9 +60,9 @@ class _VisibleProse(HTMLScope):
 
     def handle_data(self, data: str) -> None:
         super().handle_data(data)
-        # 跨空行后 Markdown 可恢复段落解析。表内数据由行格记录核验，
+        # 跨空行后 Markdown 可恢复段落解析。表内数据由表题和行格记录核验，
         # 不可再作为独立正文，也不能替代表格外的同名段落。
-        if not self.hidden and not self.in_cell:
+        if not self.hidden and not self.in_table_record:
             self.parts.append(data)
 
     def text(self) -> str:
@@ -77,7 +79,7 @@ def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, in
     while index < len(tokens):
         token = tokens[index]
         parser.feed(_PARSER.renderer.render([token], _PARSER.options, env))
-        if token.type == "math_flow" and token.map and not parser.in_cell:
+        if token.type == "math_flow" and token.map and not parser.in_table_record:
             # 完整公式算一条记录。内部图片或标题写法不能再作为独立证据。
             raw = f"$$\n{token.content}$$"
             available = not parser.hidden
@@ -87,11 +89,11 @@ def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, in
             index += 1
             raw = tokens[index].content
             available = not parser.hidden
-            in_cell = parser.in_cell
+            in_table = parser.in_table_record
             parser.parts.clear()
             parser.feed(_PARSER.renderer.render([tokens[index]], _PARSER.options, env))
             visible = parser.text()
-            if visible or (output and not in_cell and not parser.in_cell):
+            if visible or (output and not in_table and not parser.in_table_record):
                 result.append((raw, visible, available, (tokens[index].map or [0])[0]))
         index += 1
     parser.close()
@@ -177,9 +179,7 @@ class _ReadingOrder(_VisibleProse):
             self.table = HTMLTableRecords()
             self.records.append((self.section, "table_start", ""))
         # 直接复用外层已经配对的开闭事件。隐藏内容不参与比较，行格仍须占位。
-        if self.table is not None and (
-            not self.hidden or tag in {"table", "tr", "td", "th"}
-        ):
+        if self.table is not None and (not self.hidden or tag in _GRID):
             self.table.opened(tag, attrs)
         if self.hidden:
             return
@@ -201,6 +201,8 @@ class _ReadingOrder(_VisibleProse):
         self.records.append((self.section, "image", location))
 
     def closing(self, tag: str, _explicit: bool, /) -> None:
+        if self.hidden and tag not in _GRID:
+            return
         if self.table is not None:
             self.table.closing(tag, _explicit)
             if self.table.depth == 0:

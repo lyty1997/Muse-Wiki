@@ -143,6 +143,20 @@ class TestXlsxExport:
         finally:
             book.close()
 
+    def test_table_block_values(self, tmp_path: Path) -> None:
+        import openpyxl
+
+        source = _build_doc(
+            tmp_path, "<table><tr><td><p>1</p><p>12.8 mg<td>1<b>12.8</b></table>",
+        )
+        out = tmp_path / "table.xlsx"
+        XlsxExporter().export(source, source.parent / "images", out)
+        book = openpyxl.load_workbook(out, data_only=True)
+        try:
+            assert list(book.active.values) == [("1 12.8 mg", 112.8)]
+        finally:
+            book.close()
+
     def test_implicit_quoted_cells_keep_types(self, tmp_path: Path) -> None:
         import openpyxl
 

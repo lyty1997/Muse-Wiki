@@ -52,7 +52,9 @@ from markdown_it import MarkdownIt
 
 from docrestore.output.markdown_refs import (
     HTMLTableRows,
+    TableText,
     configure_markdown,
+    html_image_attributes,
     rendered_inline_text,
     table_contents,
 )
@@ -73,13 +75,48 @@ _TABLE_PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 
 
 class HTMLTableRecords(HTMLTableRows):
-    """精修记录在共享网格上比较各格的文本与跨度。"""
+    """表题和行格共享开闭事件。表题归属当前表，不占单元格。"""
+
+    def __init__(self) -> None:
+        super().__init__(image_alt=False)
+        self.captions: list[tuple[int, str, str | None]] = []
+        self.caption: TableText | None = None
+
+    def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
+        super().opened(tag, attrs)
+        if tag == "img":
+            # 同图的替代文字不能承接被删的可见文字。分别保存图前一段和替代文字。
+            alt = html_image_attributes(attrs).get("alt") or ""
+            if self.caption is not None:
+                self.captions.append((len(self.nested), self.caption.text(), alt))
+                self.caption.parts.clear()
+            elif self.cell is not None:
+                self._nested_boundary(tag, (alt, ""))
+        elif tag == "caption":
+            self.caption = TableText()
+        elif self.caption is not None:
+            self.caption.handle_starttag(tag, attrs)
+
+    def handle_data(self, data: str) -> None:
+        super().handle_data(data)
+        if self.caption is not None:
+            self.caption.handle_data(data)
+
+    def closing(self, tag: str, explicit: bool, /) -> None:
+        if tag == "caption" and self.caption is not None:
+            if text := self.caption.text():
+                # 内表的开始事件在外格中唯一定位该表。外表的表题在首行之前。
+                self.captions.append((len(self.nested), text, None))
+            self.caption = None
+        elif self.caption is not None:
+            self.caption.handle_endtag(tag)
+        super().closing(tag, explicit)
 
     def signature(self) -> str:
-        """按单元格、行及跨度比较表格内容。"""
-        if self.nested:
+        """无表题和内表时仍与 Markdown 表格签名互通。"""
+        if self.captions or self.nested:
             return json.dumps(
-                {"rows": self.rows, "nested": self.nested},
+                {"captions": self.captions, "rows": self.rows, "nested": self.nested},
                 ensure_ascii=False, separators=(",", ":"),
             )
         return _record_signature(self.rows)
@@ -124,7 +161,7 @@ def table_signature_counts(markdown: str) -> Counter[str]:
         parser = HTMLTableRecords()
         parser.feed(html)
         parser.close()
-        if parser.rows:
+        if parser.rows or parser.captions:
             counts[parser.signature()] += 1
 
     rows: list[list[tuple[str, str, str]]] | None = None

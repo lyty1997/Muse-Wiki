@@ -22,6 +22,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 from markdown_it import MarkdownIt
+from markdown_it.common.html_blocks import block_names
 from markdown_it.renderer import RendererHTML
 from markdown_it.rules_block import StateBlock, html_block, reference
 from markdown_it.rules_block.fence import make_fence_rule
@@ -349,6 +350,20 @@ class VisibleHTMLText(HTMLParser):
         return " ".join("".join(self.parts).split())
 
 
+class TableText(VisibleHTMLText):
+    """表题与格值共用块间隔。行内格式不得拆开一个读数。"""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in block_names or tag == "pre":
+            self.parts.append(" ")
+        else:
+            super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in block_names or tag == "pre":
+            self.parts.append(" ")
+
+
 class HTMLTableRows(HTMLScope):
     """按实际开闭事件收集外表，保留行序、空单元格与原始跨度。"""
 
@@ -358,7 +373,7 @@ class HTMLTableRows(HTMLScope):
         self.depth = 0
         self.rows: list[list[tuple[str, str, str]]] = []
         self.row: list[tuple[str, str, str]] | None = None
-        self.cell: VisibleHTMLText | None = None
+        self.cell: TableText | None = None
         self.spans = ("1", "1")
         self.nested: list[tuple[int, int, str, str, str, str]] = []
         self._segment = 0
@@ -385,7 +400,7 @@ class HTMLTableRows(HTMLScope):
             spans = (values.get("rowspan") or "1", values.get("colspan") or "1")
             if self.depth == 1:
                 self.spans = spans
-                self.cell = VisibleHTMLText()
+                self.cell = TableText()
                 self._segment = 0
             else:
                 self._nested_boundary(tag, spans)
@@ -393,10 +408,16 @@ class HTMLTableRows(HTMLScope):
             self.row = []
         elif self.depth > 1 and tag in {"table", "tr"}:
             self._nested_boundary(tag)
-        elif self.cell is not None and (tag != "img" or self.image_alt):
-            self.cell.handle_starttag(tag, attrs)
+        elif self.cell is not None:
+            if tag == "img" and not self.image_alt:
+                # 输出格值不含图片时仍保留边界，不能拼接两侧的数字。
+                self.cell.handle_data(" ")
+            else:
+                self.cell.handle_starttag(tag, attrs)
 
     def closing(self, tag: str, _explicit: bool, /) -> None:
+        if self.cell is not None:
+            self.cell.handle_endtag(tag)
         if self.depth > 1 and tag in {"table", "tr", "th", "td"}:
             self._nested_boundary("/" + tag)
         if tag == "table":

@@ -87,6 +87,61 @@ def test_binary_export_tracks_delivered_images(tmp_path: Path, change: str) -> N
     assert photo.exists()
 
 
+def test_table_image_separates_values_in_office_download(tmp_path: Path) -> None:
+    import openpyxl
+    from pptx import Presentation
+
+    assets = tmp_path / "images"
+    assets.mkdir()
+    image = assets / "x.png"
+    Image.new("RGB", (16, 16), "blue").save(image)
+    (tmp_path / "document.md").write_text(
+        '<table><tr><td>1<img src="images/x.png" alt="±">12.8<td>1<b>12.8</b></table>'
+    )
+    data = _build_result_zip_bytes(tmp_path, [], export_formats=["pptx", "xlsx"])
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        slide, = Presentation(io.BytesIO(archive.read("document.pptx"))).slides
+        table, picture = slide.shapes
+        assert picture.image.blob == image.read_bytes()
+        assert [c.text for c in table.table.iter_cells()] == ["1 12.8", "112.8"]
+        book = openpyxl.load_workbook(io.BytesIO(archive.read("document.xlsx")))
+        try:
+            assert list(book.active.values) == [("1 12.8", 112.8)]
+        finally:
+            book.close()
+
+
+def test_positioned_table_block_values(tmp_path: Path) -> None:
+    """只有版面记录含表时，旧文稿缓存也不能交付已拼错的读数。"""
+    from pptx import Presentation
+    from docrestore.output.ppt_layout import (
+        PptLayout, PptLayoutPage, PptLayoutRegion, write_ppt_layout,
+    )
+
+    body = b"# Synthetic slide"
+    (tmp_path / "document.md").write_bytes(body)
+    region = PptLayoutRegion(
+        (0, 0, 960, 540), "table", "<table><tr><td><p>1</p><p>12.8 mg</p></table>",
+    )
+    page = PptLayoutPage("a.jpg", (960, 540), [region])
+    layout = write_ppt_layout(tmp_path, PptLayout((12192000, 6858000), [page]))
+    old = hashlib.sha256(
+        body + b"\0markdown-slides-v8\0\0legacy\0" + layout.name.encode()
+        + b"\0" + hashlib.sha256(layout.read_bytes()).digest()
+    ).hexdigest()[:16]
+    cache = tmp_path / EXPORT_CACHE_DIRNAME
+    cache.mkdir()
+    (cache / f"{old}.pptx").write_bytes(b"stale")
+    for run in range(2):
+        with patch.object(routes, "export_to_cache", wraps=export_to_cache) as write:
+            data = _build_result_zip_bytes(tmp_path, [], export_formats=["pptx"])
+            assert write.call_count == int(run == 0)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            slide, = Presentation(io.BytesIO(archive.read("document.pptx"))).slides
+            shape, = slide.shapes
+            assert shape.table.cell(0, 0).text == "1 12.8 mg"
+
+
 @pytest.mark.parametrize("cached", [False, True])
 def test_xlsx_preserves_exact_values_on_repeat_download(
     tmp_path: Path, *, cached: bool,
@@ -373,6 +428,22 @@ class TestExportsInZip:
         data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             assert archive.read("document.md") == body
+            assert archive.read(f"document.{fmt}").endswith(body)
+
+    @pytest.mark.parametrize("fmt", ["pptx", "xlsx"])
+    def test_table_block_values(self, tmp_path: Path, fmt: str) -> None:
+        body = b"<table><tr><td><p>1</p><p>12.8 mg</p></table>"
+        (tmp_path / "document.md").write_bytes(body)
+        tail = b"\0table-rows-v3\0"
+        if fmt == "pptx":
+            tail = b"\0markdown-slides-v8\0" + tail + b"\0legacy\0"
+        old = hashlib.sha256(body + tail).hexdigest()[:16]
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        prefix = "v4-" if fmt == "xlsx" else ""
+        (cache / f"{prefix}{old}.{fmt}").write_bytes(b"stale")
+        data = _build_result_zip_bytes(tmp_path, [], export_formats=[fmt])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
             assert archive.read(f"document.{fmt}").endswith(body)
 
     @pytest.mark.parametrize("fmt", ["pptx", "xlsx"])

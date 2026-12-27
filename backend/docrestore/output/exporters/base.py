@@ -138,8 +138,8 @@ def _companions(
 
 
 _TABLE_VERSIONS = {
-    "xlsx": b"\0table-rows-v3\0",
-    "pptx": b"\0table-rows-v3\0",
+    "xlsx": b"\0table-rows-v4\0",
+    "pptx": b"\0table-rows-v4\0",
     "pdf": b"\0complete-table-v1\0",
     "docx": b"\0complete-table-v1\0",
 }
@@ -157,7 +157,8 @@ def export_content_hash(doc_md: Path, fmt: str = "") -> str:
         digest.update(b"\0markdown-slides-v8\0")
     if fmt == "xlsx" and any(c.encode() in data for c in "\x85\u2028\u2029"):
         digest.update(b"\0markdown-lines-v1\0")
-    if fmt in _TABLE_VERSIONS and b"<table" in data.lower():
+    # 定位幻灯片可只从版面记录取表，正文不一定有对应标签。
+    if fmt == "pptx" or (fmt in _TABLE_VERSIONS and b"<table" in data.lower()):
         digest.update(_TABLE_VERSIONS[fmt])
     if fmt in ("pptx", "xlsx") and any(mark in data for mark in (b"$", rb"\(", rb"\[")):
         digest.update(b"\0math-literals-v1\0")

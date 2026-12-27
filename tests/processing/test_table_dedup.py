@@ -93,6 +93,87 @@ class TestSignature:
             template.format("112.8"), template.format("0"), None, protected=True,
         )
 
+    @pytest.mark.parametrize("end", ["", "</caption>"])
+    @pytest.mark.parametrize("gap", ["", "\n\n"])
+    def test_caption_belongs_to_its_table(self, end: str, gap: str) -> None:
+        title = f"<caption>{gap}<b>112.8</b> mg{end}"
+        source = f"<table>{title}<tr><td>甲<td hidden>乙</table>"
+        same = source.replace(title, "<caption>112.8 mg</caption>")
+        assert table_signature_counts(source) == table_signature_counts(same)
+        wrong = source.replace("112.8", "0")
+        assert table_signature_counts(source) != table_signature_counts(wrong)
+        for protected in (False, True):
+            for pages in (None, ["a"]):
+                assert _preserves_document(source, same, pages, protected=protected)
+                for changed in (
+                    wrong, source.replace(title, ""),
+                    source.replace("<caption>", "<caption hidden>"),
+                    "112.8 mg\n\n" + source.replace(title, ""),
+                ):
+                    assert not _preserves_document(
+                        source, changed, pages, protected=protected,
+                    )
+
+    @pytest.mark.parametrize("gap", ["", "\n\n"])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("owner", ["caption", "cell"])
+    def test_caption_and_cell_keep_image_roles(
+        self, gap: str, *, nested: bool, owner: str,
+    ) -> None:
+        content = f"{gap}{{}}"
+        if owner == "caption":
+            content = f"<caption>{content}</caption><tr><td>甲"
+        else:
+            content = f"<tr><td>{content}"
+        table = f"<table>{content}</table>"
+        if nested:
+            table = f"<table><tr><td>前{table}后</table>"
+        img = '<img src="images/a.png">'
+        alt = '<img alt="112.8 mg" src="images/a.png">'
+        source = table.format("112.8 mg" + img)
+        same = table.format("<b>112.8</b> mg" + img)
+        for protected in (False, True):
+            assert _preserves_document(source, same, None, protected=protected)
+            for changed in (table.format(alt), table.format(img + "112.8 mg")):
+                assert table_signature_counts(source) != table_signature_counts(changed)
+                assert not _preserves_document(
+                    source, changed, ["a"], protected=protected,
+                )
+        assert not _preserves_document(
+            table.format(alt), table.format(img), None, protected=True,
+        )
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("tag", ["p", "div"])
+    def test_table_block_values(self, tag: str, *, nested: bool) -> None:
+        layout = "<table><tr><td>{}</table>"
+        if nested:
+            layout = f"<table><tr><td>前{layout}后</table>"
+        source = layout.format(f"<{tag}>1</{tag}><{tag}>12.8 mg</{tag}>")
+        separate, joined = layout.format("1 12.8 mg"), layout.format("112.8 mg")
+        assert table_signature_counts(source) == table_signature_counts(separate)
+        assert table_signature_counts(source) != table_signature_counts(joined)
+        hidden = layout.format(f"1<{tag} hidden>0</{tag}>12.8 mg")
+        for protected in (False, True):
+            assert _preserves_document(source, separate, None, protected=protected)
+            assert not _preserves_document(source, joined, None, protected=protected)
+            assert _preserves_document(hidden, joined, None, protected=protected)
+
+    def test_caption_visibility_and_ownership(self) -> None:
+        a = "<table><caption>甲<span hidden>0</span><tr><td>1</table>"
+        b = "<table><caption>乙<tr><td>2</table>"
+        source = a + b
+        swap = a.replace("甲", "乙") + b.replace("乙", "甲")
+        assert table_signature_counts(source) != table_signature_counts(swap)
+        assert not _preserves_document(source, swap, None, protected=True)
+        hidden = source.replace("0", "9")
+        assert _preserves_document(source, hidden, None, protected=False)
+        assert table_signature_counts(source) != table_signature_counts(hidden)
+        grouped = a.replace("甲", "<p>1</p>2")
+        assert not _preserves_document(
+            grouped, a.replace("甲", "12"), None, protected=False,
+        )
+
     @pytest.mark.parametrize("literal", [
         "`@`", "~~~\n@\n~~~", "$$\n@\n$$", "$@$",
     ])
