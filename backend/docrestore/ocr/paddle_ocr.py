@@ -57,7 +57,6 @@ from docrestore.ocr.base import (
     OCR_RESULT_FILENAME,
     ProgressFn,
     WorkerBackedOCREngine,
-    private_ocr_writes_active,
 )
 from docrestore.ocr.column_filter import ColumnFilter
 from docrestore.ocr.crops import valid_crops, worker_crops
@@ -1265,25 +1264,16 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 output_dir,
                 use_doc_unwarping=self._config.paddle_use_doc_unwarping,
             )
-        except RuntimeError as e:
-            private = private_ocr_writes_active()
-            if ("响应超时" in str(e)
-                    and (not private or isinstance(e, OCRWorkerRecoveredTimeout))):
-                logger.warning(
-                    "OCR 超时，重启 worker 并重试: %s",
-                    self._log_value(image_path.name),
-                )
-                if not private:
-                    await self._restart_worker()
-                resp = await self._send_ocr_cmd(
-                    image_path,
-                    output_dir,
-                    use_doc_unwarping=(
-                        self._config.paddle_use_doc_unwarping
-                    ),
-                )
-            else:
-                raise
+        except OCRWorkerRecoveredTimeout:
+            logger.warning(
+                "OCR 超时，worker 已重启，重试: %s",
+                self._log_value(image_path.name),
+            )
+            resp = await self._send_ocr_cmd(
+                image_path,
+                output_dir,
+                use_doc_unwarping=self._config.paddle_use_doc_unwarping,
+            )
 
         if not resp.get("ok"):
             error = resp.get("error", "未知错误")

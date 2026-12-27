@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -179,6 +180,44 @@ async def _seed_session(
 
 class TestUpload:
     """上传流程测试"""
+
+    async def test_cancelled_open_settles_before_retry(
+        self, api_client: AsyncClient, upload_runtime: UploadRuntime,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """旧请求仍在工作线程打开文件时，同名重试必须排队。"""
+        import aiofiles.threadpool
+
+        sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
+        session = upload_runtime.sessions[sid]
+        url = f"/api/v1/uploads/{sid}/files"
+        started = threading.Event()
+        resume = threading.Event()
+        original = vars(aiofiles.threadpool)["sync_open"]
+
+        def delayed(path: Path, *args: object, **kwargs: object) -> object:
+            if not started.is_set():
+                started.set()
+                assert resume.wait(5)
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(aiofiles.threadpool, "sync_open", delayed)
+        first = asyncio.create_task(
+            api_client.post(url, files={"files": ("a.jpg", b"old")}),
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            first.cancel()
+            done, _ = await asyncio.wait([first], timeout=0.1)
+            assert not done
+            assert session.lock.locked()
+        finally:
+            resume.set()
+            await asyncio.gather(first, return_exceptions=True)
+        assert first.cancelled()
+        response = await api_client.post(url, files={"files": ("a.jpg", b"new")})
+        assert response.json()["uploaded"] == ["a.jpg"]
+        assert (session.upload_dir / "a.jpg").read_bytes() == b"new"
 
     @pytest.mark.asyncio
     async def test_create_session(self, api_client: AsyncClient) -> None:
@@ -533,8 +572,95 @@ class TestUpload:
                 assert str(f).startswith(str(session.upload_dir))
 
 
+@pytest.mark.parametrize("suffix", [".jpg", ".pdf", ".pptx"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_complete_rejects_unreachable_pages(
+    api_client: AsyncClient, upload_runtime: UploadRuntime, suffix: str, reverse: bool,
+) -> None:
+    """上传清单中的每一页都必须能进入任务，删除冲突文件后允许再次确认。"""
+    sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
+    url = f"/api/v1/uploads/{sid}"
+    paths = ["a" + suffix, "book/b" + suffix]
+    if reverse:
+        paths.reverse()
+    for path in paths:
+        resp = await api_client.post(url + "/files", files=[
+            ("files", (Path(path).name, path.encode())), ("paths", (None, path)),
+        ])
+        assert resp.json()["uploaded"] == [path]
+    assert (await api_client.post(url + "/complete")).status_code == 400
+    session = upload_runtime.sessions[sid]
+    assert not session.completed
+    nested = next(r for r in session.files.values() if "/" in r.relative_path)
+    assert (await api_client.delete(url + "/files/" + nested.file_id)).is_success
+    assert (await api_client.post(url + "/complete")).json()["file_count"] == 1
+
+
 class TestUploadSameNameConflict:
     """#21：同名文件冲突消解——不静默覆盖、不谎报成功、删其一不误伤另一。"""
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    async def test_file_and_directory_collision_preserves_accepted_file(
+        self, api_client: AsyncClient, reverse: bool,
+    ) -> None:
+        paths = ["leaf.jpg", "leaf.jpg/page.jpg"]
+        if reverse:
+            paths.reverse()
+        sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
+        url = f"/api/v1/uploads/{sid}/files"
+        for i, name in enumerate(paths):
+            response = await api_client.post(url, files=[
+                ("files", (Path(name).name, name.encode())), ("paths", (None, name)),
+            ])
+            assert response.json()["total_uploaded"] == 1
+            assert response.json()["failed"] == ([Path(name).name] if i else [])
+        saved = (await api_client.get(url)).json()["files"][0]
+        content = await api_client.get(url + "/" + saved["file_id"])
+        assert content.content == paths[0].encode()
+
+    @pytest.mark.asyncio
+    async def test_canonical_paths_keep_distinct_contents(
+        self, api_client: AsyncClient, upload_runtime: UploadRuntime,
+    ) -> None:
+        """目录别名和清洗后同名的文件必须各自保留。"""
+        sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
+        url = f"/api/v1/uploads/{sid}/files"
+        response = await api_client.post(url, files=[
+            ("files", ("a.jpg", b"first")),
+            ("files", ("a.jpg", b"second")),
+            ("files", ("📷.jpg", b"third")),
+            ("paths", (None, "book/a.jpg")),
+            ("paths", (None, "book/./a.jpg")),
+            ("paths", (None, "book/📷.jpg")),
+        ])
+        names = response.json()["uploaded"]
+        assert len(set(names)) == 3
+        directory = upload_runtime.sessions[sid].upload_dir
+        assert all(Path(name).suffix == ".jpg" for name in names)
+        assert [(directory / name).read_bytes() for name in names] == [
+            b"first", b"second", b"third",
+        ]
+        saved = upload_runtime.sessions[sid].files.values()
+        assert [f.relative_path for f in saved] == names
+
+    @pytest.mark.asyncio
+    async def test_conflicting_path_does_not_choose_session_kind(
+        self, api_client: AsyncClient,
+    ) -> None:
+        """文件名与落盘格式冲突时，不能让失败项决定后续任务类型。"""
+        sid = (await api_client.post("/api/v1/uploads")).json()["session_id"]
+        url = f"/api/v1/uploads/{sid}/files"
+        response = await api_client.post(url, files=[
+            ("files", ("photo.jpg", b"photo")),
+            ("files", ("pages.pdf", b"pages")),
+            ("paths", (None, "photo.pdf")),
+            ("paths", (None, "book.PDF")),
+        ])
+        assert response.json()["failed"] == ["photo.jpg"]
+        assert response.json()["uploaded"] == ["book.PDF"]
+        assert (await api_client.post(url, files={"files": ("a.png", b"img")})).json()[
+            "failed"
+        ] == ["a.png"]
 
     @pytest.mark.asyncio
     async def test_same_name_files_get_distinct_targets(
@@ -1104,9 +1230,11 @@ class TestCleanupExpiredSessions:
         assert session.upload_dir.exists()  # noqa: ASYNC240
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True])
     async def test_task_claim_after_snapshot_blocks_ttl_delete(
         self,
         upload_runtime: UploadRuntime,
+        nested: bool,
     ) -> None:
         """首轮空快照后在 reservation 内真实登记任务，二查必须保住输入。"""
         expired = datetime.now() - timedelta(
@@ -1136,20 +1264,26 @@ class TestCleanupExpiredSessions:
                 first_snapshot_taken.set()
             return await manager.collect_referenced_image_dirs()
 
-        async with reserve_upload_reference(
-            upload_runtime,
-            str(session.upload_dir),
-        ):
+        directory = session.upload_dir
+        if nested:
+            directory = directory / "book"
+            directory.mkdir()
+            (session.upload_dir / "a.jpg").rename(directory / "a.jpg")
+        async with reserve_upload_reference(upload_runtime, str(directory)):
+            assert session.lock.locked()
             cleanup_task = asyncio.create_task(
                 cleanup_expired_sessions(upload_runtime, referenced),
             )
             await asyncio.wait_for(first_snapshot_taken.wait(), timeout=1)
-            task = manager.create_task(str(session.upload_dir))
+            task = manager.create_task(str(directory))
 
         await cleanup_task
 
         assert provider_calls == 2
         assert manager.get_task(task.task_id) is task
+        await cleanup_expired_sessions(upload_runtime, referenced)
+        await cleanup_all_sessions(upload_runtime, {str(directory)})
+        assert (directory / "a.jpg").read_bytes() == b"x"
         assert session.session_id in upload_runtime.sessions
         assert session.upload_dir.exists()  # noqa: ASYNC240
         await manager.shutdown()

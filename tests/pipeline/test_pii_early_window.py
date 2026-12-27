@@ -3133,6 +3133,45 @@ async def test_final_refine_preserves_literal_spacing_and_chunk_boundaries(
     assert refiner.final_refine.await_count == chunks
 
 
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+async def test_merged_table_survives_final_refine(
+    tmp_path: Path, *, private: bool, cached: bool,
+) -> None:
+    """真实重叠归并的页标分隔了表头和表体，交付删标后它们仍是一张表。"""
+    from docrestore.output.renderer import strip_page_markers
+
+    config = LLMConfig(model="stub", enable_final_refine=True, final_refine_min_chars=1)
+    pipeline = Pipeline(PipelineConfig(llm=config))
+    merger = IncrementalMerger(pipeline.config.dedup)
+    rows = "| 1 | 2 |\n| 3 | 4 |"
+    header = "| A | B |\n|---|---|"
+    for name, body in [("a.jpg", f"{header}\n{rows}"), ("b.jpg", f"{rows}\n| 5 | 6 |")]:
+        merger.add_page(PageOCR(tmp_path / name, (20, 20), body))
+    source = merger.get_markdown()
+    names = {"a.jpg", "b.jpg"}
+    assert strip_page_markers(source, names).strip() == f"{header}\n{rows}\n| 5 | 6 |"
+    changed = RefinedResult(markdown=source.replace("4 |", "99 |"))
+    cache = LLMCache(tmp_path / "cache", enabled=cached)
+    if cached:
+        cache.put_final(
+            model=config.model, api_base=config.api_base, markdown=source,
+            result=changed,
+        )
+    refiner = AsyncMock()
+    refiner.final_refine = AsyncMock(return_value=changed)
+    guard = PIIGuard(PIIConfig(enable=True, ner_backend="none")) if private else None
+    policy = CloudEgressPolicy(guard=guard, pii_enabled=private, document_mode=True)
+    with egress_scope(policy):
+        result, _ = await pipeline._final_refine(
+            refiner, MergedDocument(markdown=source), tmp_path, _report, cache,
+            config, page_names=names,
+        )
+    assert refiner.final_refine.await_count == int(not cached)
+    assert result.markdown == source
+    assert policy.record_preservation_failed
+
+
 @pytest.mark.parametrize("drop", [False, True])
 async def test_final_refine_compares_complete_table_across_page_chunks(
     tmp_path: Path, *, drop: bool,

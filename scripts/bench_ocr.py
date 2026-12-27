@@ -62,7 +62,6 @@ import asyncio
 import csv
 import json
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -240,7 +239,9 @@ def _start_gpu_sampler(
             "--gpu-id", gpu_id,
             "--interval-ms", str(interval_ms),
             "--output", str(out_csv),
+            "--watch-stdin",
         ],
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         # 独立进程组，避免被主进程的 signal handler 连带杀掉
@@ -249,15 +250,17 @@ def _start_gpu_sampler(
 
 
 def _stop_gpu_sampler(proc: subprocess.Popen[bytes]) -> None:
-    """优雅停止 gpu_sampler：SIGTERM → wait 5s → SIGKILL 兜底。"""
-    if proc.poll() is not None:
-        return
-    proc.send_signal(signal.SIGTERM)
+    """正常结束与父进程意外退出均关闭独占写端，让采样器自行回收子进程。"""
+    if proc.stdin is not None:
+        proc.stdin.close()
     try:
-        proc.wait(timeout=5)
+        code = proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+        raise RuntimeError("GPU 采样器未按时退出，不能确认采样完整") from None
+    if code:
+        raise RuntimeError(f"GPU 采样器失败，退出码 {code}")
 
 
 async def _bench(

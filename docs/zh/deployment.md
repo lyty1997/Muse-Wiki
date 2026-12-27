@@ -598,6 +598,17 @@ python scripts/run_e2e.py \
   --ocr-model deepseek/ocr-2
 ```
 
+两个脚本均按 [Pipeline 的分册结果](backend/pipeline.md) 判断成败。空结果、任一分册失败或
+处理异常均以非零状态退出。`run_e2e.py` 只预览本次成功分册的内存正文（可含页锚点），
+不回读失败分册的旧文件。预览可能包含用户内容，按原件权限保护终端输出。
+
+用 `python scripts/bench_pipeline_parallel.py -i 输入目录 -o 输出目录` 对照串行与并行。
+输出目录须位于输入树外。每次在 `run-*/{mode}/task_{i}/` 独立计时并写入 `profile.json`，
+同一模式共享 OCR 锁和 LLM 限流。PDF / PPTX 会写出渲染页，计时前为每个任务临时复制原件，
+请预留相应空间。旧的 `summary.json` 移到本次运行目录的 `previous-summary.json`。
+仅全部模式、分册和计时记录有效时发布新的根目录 `summary.json`，其中 `run_dir` 对应本次目录。
+并发启动多个基准命令时请分别指定不同的输出目录。
+
 ## 6. 生产部署
 
 > 本节的 systemd + Nginx 配置是既有源码/服务器部署方式。面向独立发行 prefix 的生产入口、固定数据根、

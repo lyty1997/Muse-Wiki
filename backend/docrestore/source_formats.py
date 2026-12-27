@@ -6,7 +6,7 @@
 import hashlib
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"})
 
@@ -37,11 +37,15 @@ def validate_single_page_images(images: list[Path]) -> None:
     for path in images:
         if len(path.name.splitlines()) != 1 or "-->" in path.name:
             raise ValueError("页标文件名含换行或注释结束符，请更名后重试")
-        if path.suffix.lower() not in {".tif", ".tiff"}:
-            continue
         try:
             with Image.open(path) as image:
                 if getattr(image, "n_frames", 1) != 1:
-                    raise ValueError("单个 TIFF 含多页，请先拆为逐页图片以保留全部页面")
+                    raise ValueError(
+                        f"单个 {image.format} 含多页，请先拆为逐页图片以保留全部页面",
+                    )
+        except UnidentifiedImageError as exc:
+            # 其他解码器支持的单页照片仍由原解码路径校验，TIFF 必须能核验页数。
+            if path.suffix.lower() in {".tif", ".tiff"}:
+                raise ValueError("无法读取 TIFF 页数，请检查输入图片") from exc
         except OSError as exc:
-            raise ValueError("无法读取 TIFF 页数，请检查输入图片") from exc
+            raise ValueError("无法读取图片页数，请检查输入图片") from exc

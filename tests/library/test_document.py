@@ -465,6 +465,7 @@ async def test_pdf_deepseek_cache_tracks_rendered_bytes(
         (folder / "result.mmd").write_text(body)
         return {
             "ok": True, "raw_text": body, "image_size": [100, 100],
+            "finish_reason": "stop",
             "image_path": str(path), "ocr_dir": str(folder), "input_sha256": body,
         }
 

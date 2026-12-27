@@ -456,6 +456,7 @@ def _write_deb(
     package_root = root / f"{name}-{version}"
     control_root = package_root / "DEBIAN"
     control_root.mkdir(parents=True)
+    control_root.chmod(0o755)  # dpkg-deb 要求控制目录具备确定的读和遍历权限。
     (control_root / "control").write_text(
         (
             f"Package: {name}\n"

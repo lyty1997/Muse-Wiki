@@ -15,6 +15,7 @@ import { fileKind } from "../features/task/fileKind";
 import { useTranslation } from "../i18n";
 
 interface UploadPreviewPanelProps {
+  readonly disabled?: boolean;
   readonly files: readonly UploadFileItem[];
   readonly deletingFileIds: readonly string[];
   readonly onDelete: (fileId: string) => void;
@@ -34,7 +35,7 @@ function groupFiles(
 
   for (const file of files) {
     const slashIndex = file.relative_path.lastIndexOf("/");
-    const key = slashIndex === -1 ? "ROOT" : file.relative_path.slice(0, slashIndex);
+    const key = slashIndex === -1 ? "" : file.relative_path.slice(0, slashIndex);
     const current = groups.get(key) ?? [];
     current.push(file);
     groups.set(key, current);
@@ -44,7 +45,7 @@ function groupFiles(
     .toSorted(([left], [right]) => left.localeCompare(right))
     .map(([key, groupedFiles]) => ({
       key,
-      title: key === "ROOT" ? ungroupedLabel : key,
+      title: key === "" ? ungroupedLabel : key,
       files: [...groupedFiles].toSorted((left, right) =>
         left.relative_path.localeCompare(right.relative_path),
       ),
@@ -52,12 +53,14 @@ function groupFiles(
 }
 
 export function UploadPreviewPanel({
+  disabled = false,
   files,
   deletingFileIds,
   onDelete,
 }: UploadPreviewPanelProps): React.JSX.Element {
   const { t } = useTranslation();
-  const [lightboxSrc, setLightboxSrc] = useState<string | undefined>();
+  const [previewId, setPreviewId] = useState<string | undefined>();
+  const preview = files.find(file => file.file_id === previewId);
   const [panelExpanded, setPanelExpanded] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
 
@@ -144,7 +147,7 @@ export function UploadPreviewPanel({
                             type="button"
                             className="upload-preview-thumb-btn"
                             onClick={() => {
-                              setLightboxSrc(fileUrl);
+                              setPreviewId(file.file_id);
                             }}
                           >
                             <img
@@ -161,7 +164,7 @@ export function UploadPreviewPanel({
                           <button
                             type="button"
                             className="upload-preview-delete"
-                            disabled={deleting}
+                            disabled={disabled || deleting}
                             onClick={() => {
                               onDelete(file.file_id);
                             }}
@@ -179,19 +182,19 @@ export function UploadPreviewPanel({
         })}
       </div>}
 
-      {lightboxSrc !== undefined && (
+      {preview !== undefined && (
         <div
           className="image-lightbox"
           onClick={() => {
-            setLightboxSrc(undefined);
+            setPreviewId(undefined);
           }}
           role="button"
           tabIndex={0}
           onKeyDown={(event) => {
-            if (event.key === "Escape") setLightboxSrc(undefined);
+            if (event.key === "Escape") setPreviewId(undefined);
           }}
         >
-          <img src={lightboxSrc} alt={t("sourceImages.lightboxAlt")} />
+          <img src={getUploadFileUrl(preview.session_id, preview.file_id)} alt={t("sourceImages.lightboxAlt")} />
         </div>
       )}
     </div>

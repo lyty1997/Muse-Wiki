@@ -149,6 +149,8 @@ class BaseLLMRefiner:
 - `fill_gap()`：
   - 使用 `build_gap_fill_prompt()` 让 LLM 从 re-OCR 文本中“抽取缺失片段”
   - 若模型返回 `GAP_FILL_EMPTY_MARKER = "无法补充"`，则返回空字符串表示无法填充
+  - 本地和云端适配器只接受正常完成且能逐字定位在本页、下一页或两页接缝的片段。
+    不截取数字或英文词的一部分。未通过时保留缺口，在质量报告记录待复核原因。
 - `final_refine()`：
   - 使用 `build_final_refine_prompt()` 对整篇文档去重（跨段重复、页眉水印等）
 

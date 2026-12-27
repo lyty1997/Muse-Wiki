@@ -46,6 +46,18 @@ class ProbeContractsTest {
 
   @Test
   fun `contradictory probe result fails closed`() {
+    ProbeStatus.entries.filter { it != ProbeStatus.FAILED }.forEach { status ->
+      assertThrows(IllegalArgumentException::class.java) {
+        ProbeResult(
+          capability = PlatformCapability.NSD,
+          status = status,
+          code = ProbeCode.CLEANUP_FAILED,
+          apiLevel = 36,
+          targetSdk = 36,
+          cleanup = ProbeCleanup.COMPLETE,
+        )
+      }
+    }
     assertThrows(IllegalArgumentException::class.java) {
       ProbeResult(
         capability = PlatformCapability.NSD,

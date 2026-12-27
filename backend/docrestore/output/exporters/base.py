@@ -46,7 +46,7 @@ from typing import Protocol, runtime_checkable
 from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
 from docrestore.output.markdown_refs import markdown_blocks
 from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
-from docrestore.output.renderer import published_images
+from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME, published_images
 
 try:
     import resource as _resource
@@ -129,6 +129,8 @@ def _companions(
         paths = [directory / name for name in sorted(published)]
     if fmt == "pptx":
         paths.append(directory / PPT_LAYOUT_FILENAME)
+        if (directory / PPT_LAYOUT_FILENAME).is_file():
+            paths.append(directory / ANCHORED_DOCUMENT_FILENAME)
     root = directory.resolve()
     for path in paths:
         if path.is_file() and path.resolve() == root / path.relative_to(directory):
@@ -144,7 +146,7 @@ def export_content_hash(doc_md: Path, fmt: str = "") -> str:
     if fmt in ("pdf", "docx") and b"$$" in data:
         digest.update(b"\0display-math-v2\0")
     if fmt == "pptx":
-        digest.update(b"\0markdown-slides-v5\0")
+        digest.update(b"\0markdown-slides-v7\0")
     if fmt == "xlsx" and any(c.encode() in data for c in "\x85\u2028\u2029"):
         digest.update(b"\0markdown-lines-v1\0")
     if fmt in ("pdf", "docx", "xlsx") and b"<table" in data.lower():
@@ -213,9 +215,9 @@ def _export_source(
 
 
 def export_cache_path(doc_dir: Path, suffix: str, content_hash: str) -> Path:
-    """按格式和内容复用缓存。XLSX 旧版缺脱敏提示或未识别含空白的结束标签。"""
+    """按格式和内容复用缓存。XLSX 旧版可能改写长编号、截短单元格。"""
     if suffix == "xlsx":
-        content_hash = f"v3-{content_hash}"
+        content_hash = f"v4-{content_hash}"
     return doc_dir / EXPORT_CACHE_DIRNAME / f"{content_hash}.{suffix}"
 
 

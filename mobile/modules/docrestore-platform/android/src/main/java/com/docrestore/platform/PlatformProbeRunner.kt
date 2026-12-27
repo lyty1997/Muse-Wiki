@@ -379,16 +379,12 @@ internal class PlatformProbeRunner(
     val capability = PlatformCapability.NSD
     val manager = context.getSystemService(NsdManager::class.java)
       ?: return result(capability, ProbeStatus.UNSUPPORTED, ProbeCode.API_UNAVAILABLE)
-    val started = AtomicBoolean(false)
     val startLatch = CountDownLatch(1)
     val stopLatch = CountDownLatch(1)
     val startFailure = AtomicReference<ProbeCode?>(null)
     val stopFailure = AtomicBoolean(false)
-    var discoveryRequested = false
-    var startTimedOut = false
     val listener = object : NsdManager.DiscoveryListener {
       override fun onDiscoveryStarted(serviceType: String) {
-        started.set(true)
         startLatch.countDown()
       }
 
@@ -411,62 +407,44 @@ internal class PlatformProbeRunner(
       override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
     }
 
-    val bodyResult = try {
-      manager.discoverServices(
-        DOCRESTORE_SERVICE_TYPE,
-        NsdManager.PROTOCOL_DNS_SD,
-        listener,
-      )
-      discoveryRequested = true
-      if (!startLatch.await(NSD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-        startTimedOut = true
-        result(capability, ProbeStatus.FAILED, ProbeCode.TIMEOUT)
-      } else if (startFailure.get() != null) {
-        result(capability, ProbeStatus.FAILED, startFailure.get()!!)
-      } else {
-        result(
-          capability,
-          ProbeStatus.SUPPORTED,
-          ProbeCode.OK,
-          ProbeCleanup.COMPLETE,
+    return observationResult(capability, observeRegisteredProbe(
+      register = {
+        manager.discoverServices(
+          DOCRESTORE_SERVICE_TYPE,
+          NsdManager.PROTOCOL_DNS_SD,
+          listener,
         )
-      }
-    } catch (_: SecurityException) {
-      result(
-        capability,
-        ProbeStatus.NEEDS_PERMISSION,
-        ProbeCode.PERMISSION_REQUIRED,
-        ProbeCleanup.COMPLETE,
-      )
-    } catch (_: Exception) {
-      result(
-        capability,
-        ProbeStatus.FAILED,
-        ProbeCode.OPERATION_REJECTED,
-        ProbeCleanup.COMPLETE,
-      )
-    }
-
-    if (started.get() || (discoveryRequested && startTimedOut)) {
-      try {
-        manager.stopServiceDiscovery(listener)
-        if (!stopLatch.await(NSD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-          stopFailure.set(true)
+      },
+      observe = {
+        if (!startLatch.await(NSD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+          ProbeCode.TIMEOUT
+        } else {
+          startFailure.get() ?: ProbeCode.OK
         }
-      } catch (_: Exception) {
-        stopFailure.set(true)
-      }
+      },
+      unregister = {
+        if (startFailure.get() != null) {
+          true
+        } else {
+          manager.stopServiceDiscovery(listener)
+          stopLatch.await(NSD_TIMEOUT_SECONDS, TimeUnit.SECONDS) && !stopFailure.get()
+        }
+      },
+    ))
+  }
+
+  private fun observationResult(
+    capability: PlatformCapability,
+    outcome: Pair<ProbeCode, ProbeCleanup>,
+  ): ProbeResult {
+    val (code, cleanup) = outcome
+    val status = when (code) {
+      ProbeCode.OK -> ProbeStatus.SUPPORTED
+      ProbeCode.PERMISSION_REQUIRED -> ProbeStatus.NEEDS_PERMISSION
+      ProbeCode.NO_WIFI_NETWORK -> ProbeStatus.BLOCKED
+      else -> ProbeStatus.FAILED
     }
-    return if (stopFailure.get()) {
-      result(
-        capability,
-        ProbeStatus.FAILED,
-        ProbeCode.CLEANUP_FAILED,
-        ProbeCleanup.FAILED,
-      )
-    } else {
-      bodyResult
-    }
+    return result(capability, status, code, cleanup)
   }
 
   private fun probeQrDecode(): ProbeResult {
@@ -578,62 +556,23 @@ internal class PlatformProbeRunner(
     val request = NetworkRequest.Builder()
       .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
       .build()
-    var registered = false
-    val bodyResult = try {
-      manager.registerNetworkCallback(request, callback)
-      registered = true
-      if (!available.await(WIFI_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-        result(
-          capability,
-          ProbeStatus.BLOCKED,
-          ProbeCode.NO_WIFI_NETWORK,
-          ProbeCleanup.COMPLETE,
-        )
-      } else {
-        requireNotNull(network.get()).socketFactory.createSocket().use { socket ->
-          check(!socket.isConnected)
+    return observationResult(capability, observeRegisteredProbe(
+      register = { manager.registerNetworkCallback(request, callback) },
+      observe = {
+        if (!available.await(WIFI_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+          ProbeCode.NO_WIFI_NETWORK
+        } else {
+          requireNotNull(network.get()).socketFactory.createSocket().use { socket ->
+            check(!socket.isConnected)
+          }
+          ProbeCode.OK
         }
-        result(
-          capability,
-          ProbeStatus.SUPPORTED,
-          ProbeCode.OK,
-          ProbeCleanup.COMPLETE,
-        )
-      }
-    } catch (_: SecurityException) {
-      result(
-        capability,
-        ProbeStatus.NEEDS_PERMISSION,
-        ProbeCode.PERMISSION_REQUIRED,
-        ProbeCleanup.COMPLETE,
-      )
-    } catch (_: Exception) {
-      result(
-        capability,
-        ProbeStatus.FAILED,
-        ProbeCode.OPERATION_REJECTED,
-        ProbeCleanup.COMPLETE,
-      )
-    }
-
-    val cleanupComplete = try {
-      if (registered) {
+      },
+      unregister = {
         manager.unregisterNetworkCallback(callback)
-      }
-      true
-    } catch (_: Exception) {
-      false
-    }
-    return if (cleanupComplete) {
-      bodyResult
-    } else {
-      result(
-        capability,
-        ProbeStatus.FAILED,
-        ProbeCode.CLEANUP_FAILED,
-        ProbeCleanup.FAILED,
-      )
-    }
+        true
+      },
+    ))
   }
 
   private fun probeNotifications(): ProbeResult {

@@ -13,8 +13,10 @@ import os
 import re
 import shutil
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
@@ -190,13 +192,17 @@ def _sha(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def _snapshot(images: list[Path], directory: Path) -> dict[Path, str]:
+def _snapshot(
+    images: list[Path], directory: Path, cancelled: threading.Event,
+) -> dict[Path, str]:
     """复制任务已选择的页，兼容 stage 软链且不修改来源。"""
     if not images or len({p.name for p in images}) != len(images):
         raise ValueError("画布 OCR 的来源页为空或文件名重复")
     directory.mkdir(mode=0o700)
     hashes: dict[Path, str] = {}
     for image in images:
+        if cancelled.is_set():
+            raise CancelledError
         if not is_page_filename(image.name) or not image.is_file():
             raise ValueError("画布 OCR 的来源文件非法")
         target = directory / image.name
@@ -638,10 +644,10 @@ async def prepare_canvas(
     run = root / uuid.uuid4().hex
     run.mkdir(mode=0o700)
     source, preocr, review = run / "source", run / "preocr", run / "review"
-    snapshot = asyncio.to_thread(_snapshot, images, source)
-    hashes = (
-        await finish_before_cancel(snapshot)
-        if private_ocr_workspace() is not None else await snapshot
+    cancelled = threading.Event()
+    hashes = await finish_before_cancel(
+        asyncio.to_thread(_snapshot, images, source, cancelled),
+        on_cancel=cancelled.set,
     )
     from docrestore.pipeline.page_cache import page_cache_roots
 

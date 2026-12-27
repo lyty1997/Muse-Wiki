@@ -28,6 +28,7 @@ import io
 import json
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
@@ -38,7 +39,9 @@ from docrestore.api.errors import APIErrorCode, ApiBusinessError
 from docrestore.api.routes import _build_result_zip_bytes, _parse_export_formats
 from docrestore.output.exporters import EXPORT_CACHE_DIRNAME
 from docrestore.output.doc_meta_sidecar import INCOMPLETE_ENTITY_NOTICE
-from docrestore.output.exporters.base import ExportFailed, ExportToolUnavailable
+from docrestore.output.exporters.base import (
+    ExportFailed, ExportToolUnavailable, export_content_hash, export_to_cache,
+)
 
 #: 输入 markdown 的关键标题行（断言从此派生，不写死数据集关键词）
 _HEADING = "# 季度营收汇总"
@@ -85,6 +88,70 @@ def test_binary_export_tracks_delivered_images(tmp_path: Path, change: str) -> N
 
 
 @pytest.mark.parametrize("cached", [False, True])
+def test_xlsx_preserves_exact_values_on_repeat_download(
+    tmp_path: Path, *, cached: bool,
+) -> None:
+    """回读实际归档。旧缓存和新生成结果都应保留原始编号、小数和字面量。"""
+    import openpyxl
+
+    fields = ["123456789012345678", "0.123456789012345678", "007", "=1+2", "#N/A"]
+    cells = "".join(f"<td>{field}</td>" for field in fields)
+    body = f"<table><tr>{cells}<td>1280</td><td>1.5</td></tr></table>"
+    source = tmp_path / "document.md"
+    source.write_text(body)
+    if cached:
+        cache = tmp_path / EXPORT_CACHE_DIRNAME
+        cache.mkdir()
+        legacy = openpyxl.Workbook()
+        legacy.active["A1"] = float(fields[0])
+        legacy.save(cache / f"v3-{export_content_hash(source, 'xlsx')}.xlsx")
+        legacy.close()
+    for run in range(2):
+        with patch.object(routes, "export_to_cache", wraps=export_to_cache) as write:
+            data = _build_result_zip_bytes(
+                tmp_path, [], export_formats=["xlsx", "json"],
+            )
+            assert write.call_count == int(run == 0)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert archive.read("document.md") == body.encode()
+            document = json.loads(archive.read("document.json"))["document"]
+            assert document["markdown"] == body
+            book = openpyxl.load_workbook(
+                io.BytesIO(archive.read("document.xlsx")), data_only=True,
+            )
+        try:
+            assert list(book.active.values) == [(*fields, 1280, 1.5)]
+        finally:
+            book.close()
+
+
+@pytest.mark.parametrize("table", [False, True])
+def test_xlsx_cell_limit_fails_before_cache_publication(
+    tmp_path: Path, *, table: bool,
+) -> None:
+    import openpyxl
+
+    source = tmp_path / "document.md"
+    template = "<table><tr><td>{}</td></tr></table>" if table else "{}"
+    text = "甲" * 32767
+    source.write_text(template.format(text + "乙"))
+    with pytest.raises(ApiBusinessError) as exc:
+        _build_result_zip_bytes(tmp_path, [], export_formats=["xlsx"])
+    assert exc.value.code is APIErrorCode.EXPORT_FAILED
+    assert exc.value.status_code == 500
+    assert not list((tmp_path / EXPORT_CACHE_DIRNAME).iterdir())
+    assert source.read_text() == template.format(text + "乙")
+    source.write_text(template.format(text))
+    data = _build_result_zip_bytes(tmp_path, [], export_formats=["xlsx"])
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        book = openpyxl.load_workbook(io.BytesIO(archive.read("document.xlsx")))
+    try:
+        assert book.active["A1"].value == text
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("cached", [False, True])
 def test_xlsx_keeps_inline_separators_in_one_row(
     tmp_path: Path, *, cached: bool,
 ) -> None:
@@ -98,7 +165,7 @@ def test_xlsx_keeps_inline_separators_in_one_row(
         cache.mkdir()
         old = openpyxl.Workbook()
         old.active["A1"] = record.splitlines()[0]
-        old.save(cache / f"v3-{hashlib.sha256(body).hexdigest()[:16]}.xlsx")
+        old.save(cache / f"v4-{hashlib.sha256(body).hexdigest()[:16]}.xlsx")
         old.close()
     data = _build_result_zip_bytes(tmp_path, [], export_formats=["xlsx"])
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -314,7 +381,7 @@ class TestExportsInZip:
     ) -> None:
         body = ("\ufeff\n\n" + INCOMPLETE_ENTITY_NOTICE + "\n\nBody.").encode()
         (tmp_path / "document.md").write_bytes(body)
-        prefix, tail = ("v3-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
+        prefix, tail = ("v4-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
         old = hashlib.sha256(body + tail).hexdigest()[:16]
         cache = tmp_path / EXPORT_CACHE_DIRNAME
         cache.mkdir()
@@ -329,7 +396,7 @@ class TestExportsInZip:
     ) -> None:
         body = rb"Value $\text{<table><tr><td>A</td></tr></table>}$"
         (tmp_path / "document.md").write_bytes(body)
-        prefix, tail = ("v3-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
+        prefix, tail = ("v4-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
         old = hashlib.sha256(body + tail).hexdigest()[:16]
         cache = tmp_path / EXPORT_CACHE_DIRNAME
         cache.mkdir()
@@ -360,7 +427,7 @@ class TestExportsInZip:
             else b"<table><tr><td>A</td></tr></table>\n~~~html\n<img>\n~~~"
         )
         (tmp_path / "document.md").write_bytes(body)
-        prefix, tail = ("v3-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
+        prefix, tail = ("v4-", b"") if fmt == "xlsx" else ("", b"\0legacy\0")
         old = hashlib.sha256(body + tail).hexdigest()[:16]
         cache = tmp_path / EXPORT_CACHE_DIRNAME
         cache.mkdir()

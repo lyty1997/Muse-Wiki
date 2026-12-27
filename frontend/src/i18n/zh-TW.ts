@@ -604,7 +604,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "fileUploader.uploading": "正在上傳... {uploaded} / {total}",
   "fileUploader.cancelUpload": "取消上傳",
   "fileUploader.uploadComplete": "上傳完成：{count} 個檔案",
-  "fileUploader.skippedFiles": "跳過 {count} 個不支援的檔案",
+  "fileUploader.skippedFiles": "有 {count} 個檔案未上傳成功",
   "fileUploader.useUploaded": "使用已上傳檔案",
   "fileUploader.confirmed": "已確認",
   "fileUploader.reselect": "重新選擇",
@@ -627,8 +627,8 @@ export const zhTW: Record<TranslationKey, string> = {
 
   // ── 上傳預覽 ──
   "uploadPreview.title": "上傳預覽",
-  "uploadPreview.photoCount": "{count} 張照片",
-  "uploadPreview.groupCount": "{count} 張",
+  "uploadPreview.photoCount": "{count} 個檔案",
+  "uploadPreview.groupCount": "{count} 個檔案",
   "uploadPreview.ungrouped": "未分組",
   "uploadPreview.noImages": "目前沒有可用檔案",
   "uploadPreview.deleting": "刪除中...",
@@ -710,6 +710,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "errors.api.upload_session_not_found": "上傳會話不存在",
   "errors.api.upload_session_completed": "會話已完成，無法繼續操作",
   "errors.api.upload_session_no_files": "會話中無檔案",
+  "errors.api.upload_layout_conflict": "請將 PDF 或 PPTX 放在頂層，照片請勿同時放在父目錄和子目錄中。",
   "errors.api.upload_file_not_found": "上傳檔案不存在",
   "errors.api.cleanup_statuses_empty": "statuses 不能為空",
   "errors.api.cleanup_statuses_invalid":
@@ -758,7 +759,8 @@ export const zhTW: Record<TranslationKey, string> = {
   "errors.task.resultFetchFailed": "結果拉取失敗，請稍後重試",
   "errors.task.createFailed": "建立任務失敗",
   "errors.upload.confirmFailed": "確認上傳失敗",
-  "errors.upload.deleteFailed": "刪除圖片失敗",
+  "errors.upload.deleteFailed": "刪除檔案失敗",
+  "errors.upload.receiptMismatch": "上傳回執與目前的工作階段或檔案清單不符，請重新選擇檔案。",
   "errors.upload.noneSucceeded": "沒有檔案上傳成功",
   "errors.upload.batchFailed":
     "第 {batch}/{total} 批失敗（已成功 {uploaded}/{count}）：\n{cause}",

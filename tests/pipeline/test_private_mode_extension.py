@@ -32,7 +32,10 @@ from docrestore.pipeline.config import (
 from docrestore.pipeline.pipeline import Pipeline, _check_code_metadata_text
 from docrestore.pipeline import private_canvas
 from docrestore.pipeline.scheduler import PipelineScheduler
-from docrestore.pipeline.task_manager import Task, TaskManager, TaskStatus
+from docrestore.pipeline.task_manager import (
+    OutputDirectoryBusyError, Task, TaskManager, TaskStatus,
+)
+from docrestore.persistence.database import TaskDatabase
 from docrestore.api import routes
 from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
@@ -136,9 +139,54 @@ def test_code_comment_positions_survive_markup_and_out_of_order_masks(
     assert "MIT License" not in seen[0]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+async def test_cancel_during_profile_keeps_writer_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, nested: bool,
+) -> None:
+    from docrestore.pipeline.profiler import MemoryProfiler
+
+    images = tmp_path / "images"
+    for directory in ([images / "a", images / "b"] if nested else [images]):
+        directory.mkdir(parents=True)
+        Image.new("RGB", (16, 16), "white").save(directory / "p.png")
+    pipe = Pipeline(PipelineConfig(profiling_enable=True, llm=LLMConfig(model="")))
+    started, release = threading.Event(), threading.Event()
+
+    def export(*_args: object) -> None:
+        started.set()
+        assert release.wait(5)
+
+    async def unconfirmed(*args: object, **kwargs: object) -> None:
+        raise ProcessTerminationError(123)
+
+    monkeypatch.setattr(MemoryProfiler, "export_json", export)
+    monkeypatch.setattr(pipe, "process_many", unconfirmed)
+    manager = TaskManager(pipe, storage=LocalFileSystemStorage({
+        StorageArea.OUTPUTS: tmp_path / "output",
+        StorageArea.UPLOADS: tmp_path / "upload",
+    }))
+    task = manager.create_task(str(images))
+    bg = asyncio.create_task(manager.run_task(task.task_id))
+    manager.register_running_task(task.task_id, bg)
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        cancel = asyncio.create_task(manager.cancel_task(task.task_id))
+        await asyncio.sleep(0)
+        release.set()
+        await cancel
+        assert task.error == ProcessTerminationError.code
+        with pytest.raises(OutputDirectoryBusyError):
+            manager.create_task(str(images), task.output_dir)
+    finally:
+        release.set()
+        await manager.shutdown()
+
+
+@pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("mode", ["single", "multi", "warmup"])
-async def test_manager_reports_private_worker_termination_failure_on_cancel(
+async def test_manager_reports_worker_termination_failure_on_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, api_client: AsyncClient,
+    *, private: bool,
 ) -> None:
     """子文档、冷启动及任务取消都应交付真实收尾错误。"""
     images = tmp_path / "images"
@@ -162,7 +210,7 @@ async def test_manager_reports_private_worker_termination_failure_on_cancel(
     })
     manager = TaskManager(pipeline=pipe, storage=storage)
     monkeypatch.setattr(routes, "_get_manager", lambda: manager)
-    task = manager.create_task(str(images), pii=PIIConfig(enable=True))
+    task = manager.create_task(str(images), pii=PIIConfig(enable=private))
     bg = asyncio.create_task(manager.run_task(task.task_id))
     manager.register_running_task(task.task_id, bg)
     try:
@@ -172,6 +220,11 @@ async def test_manager_reports_private_worker_termination_failure_on_cancel(
         assert ProcessTerminationError.code in response.text
         assert task.status is TaskStatus.FAILED
         assert task.error == ProcessTerminationError.code
+        if not private:
+            with pytest.raises(OutputDirectoryBusyError):
+                manager.create_task(str(images), task.output_dir)
+            assert await manager.delete_task(task.task_id)
+            assert isinstance(await manager.resume_task(task.task_id), str)
     finally:
         await manager.shutdown()
 
@@ -686,10 +739,12 @@ async def test_task_manager_cancel_does_not_wait_for_held_gpu_lock(
     assert not started_before_release
 
 
+@pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("engine_kind", ["paddle", "deepseek"])
 @pytest.mark.parametrize("command", ["ocr", "ocr_batch"])
-async def test_private_ocr_waits_for_started_worker_write(
+async def test_ocr_waits_for_started_worker_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine_kind: str, command: str,
+    *, private: bool,
 ) -> None:
     """任务取消两次时，已发出的 worker 写入仍须先结束。"""
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
@@ -710,7 +765,7 @@ async def test_private_ocr_waits_for_started_worker_write(
         return await asyncio.to_thread(worker_write)
 
     monkeypatch.setattr(engine, "_send_command_unprotected", send)
-    with private_ocr_write_scope(True):
+    with private_ocr_write_scope(private):
         task = asyncio.create_task(engine._send_command({"cmd": command}))
     try:
         assert await asyncio.to_thread(started.wait, 5)
@@ -725,6 +780,94 @@ async def test_private_ocr_waits_for_started_worker_write(
         await task
     assert finished.wait(5)
     assert not returned_while_writing
+
+
+@pytest.mark.parametrize("sequence", [False, True])
+async def test_cancel_holds_public_output_until_worker_and_db_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, sequence: bool,
+) -> None:
+    """实进程模拟旧版或新版 worker，读回终态，确认晚写文件能由原任务完整回收。"""
+    images = tmp_path / "images"
+    images.mkdir()
+    Image.new("RGB", (80, 40), "white").save(images / "page.png")
+    script = (
+        "import json, pathlib, sys, time\n"
+        "root = pathlib.Path(sys.argv[1])\n"
+        "req = json.loads(sys.stdin.readline())\n"
+        "(root / 'started').touch()\n"
+        "while not (root / 'release').exists(): time.sleep(0.01)\n"
+        "out = pathlib.Path(req['output_dir'])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'late').write_text('finished')\n"
+        "response = {'ok': True}\n"
+        "if sys.argv[2] == '1': response['seq'] = req['seq']\n"
+        "print(json.dumps(response), flush=True)\n"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-u", "-c", script, str(tmp_path), str(int(sequence)),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    worker = PaddleOCREngine(OCRConfig())
+    monkeypatch.setattr(
+        worker, "_process", SupervisedProcess(proc, isolate_group=False),
+    )
+
+    class Engine(_BasicLineEngine):
+        async def ocr(self, image_path: Path, output_dir: Path) -> PageOCR:
+            await worker._send_ocr_cmd(image_path, output_dir)
+            return await super().ocr(image_path, output_dir)
+
+    pipe = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
+    pipe.set_ocr_engine(Engine())
+    storage = LocalFileSystemStorage({
+        StorageArea.OUTPUTS: tmp_path / "outputs",
+        StorageArea.UPLOADS: tmp_path / "uploads",
+    })
+    db = TaskDatabase(str(tmp_path / "history.db"))
+    manager = TaskManager(pipe, db=db, storage=storage)
+    cancelling = None
+    try:
+        await db.initialize()
+        task = manager.create_task(str(images), code=CodeRestoreConfig(enable=True))
+        running = asyncio.create_task(manager.run_task(task.task_id))
+        manager.register_running_task(task.task_id, running)
+        async with asyncio.timeout(5):
+            while not (tmp_path / "started").exists():  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        cancelling = asyncio.create_task(manager.cancel_task(task.task_id))
+        await asyncio.wait({cancelling}, timeout=0.1)
+        assert running.cancelling()
+        assert not cancelling.done()
+        running.cancel()
+        assert await manager.delete_task(task.task_id)
+        assert isinstance(await manager.resume_task(task.task_id), str)
+        with pytest.raises(OutputDirectoryBusyError):
+            manager.create_task(task.image_dir, task.output_dir)
+        row = await db.get_task(task.task_id)
+        assert row is not None
+        assert row.status == "processing"
+        (tmp_path / "release").touch()
+        assert await asyncio.wait_for(cancelling, 5) == ""
+        assert not worker._pending_resync
+        output = Path(task.output_dir)
+        late, = output.rglob("late")
+        assert late.read_text() == "finished"
+        row = await db.get_task(task.task_id)
+        assert row is not None
+        assert row.status == "failed"
+        assert row.error == "用户取消"
+        assert await manager.delete_task(task.task_id) == ""
+        assert not output.exists()
+        assert await db.get_task(task.task_id) is None
+    finally:
+        (tmp_path / "release").touch(exist_ok=True)
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        if cancelling is not None:
+            await asyncio.gather(cancelling, return_exceptions=True)
+        await manager.shutdown()
+        await db.close()
 
 
 async def test_private_ocr_drains_real_worker_response_before_cleanup(
@@ -1269,28 +1412,31 @@ async def test_canvas_registration_failure_releases_confirmed_dead_writer(
 
 
 @pytest.mark.parametrize("private", [False, True])
-async def test_canvas_snapshot_cancel_waits_only_for_private_write(
+async def test_canvas_snapshot_cancel_waits_for_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool,
 ) -> None:
-    """私有画布快照线程结束前不得清理目录；普通任务保持及时取消。"""
+    """普通和私有画布快照线程结束前均不得清理目录。"""
     from docrestore.pipeline import canvas_ocr
 
     images = tmp_path / "images"
     images.mkdir()
-    Image.new("RGB", (80, 40), "white").save(images / "page.png")
+    for name in ("first.png", "second.png"):
+        Image.new("RGB", (80, 40), "white").save(images / name)
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    copy = shutil.copyfile
+    copied: list[str] = []
 
-    def snapshot(files: list[Path], destination: Path) -> dict[Path, str]:
+    def paused_copy(source: Path, destination: Path) -> None:
         started.set()
-        release.wait(5)
-        destination.mkdir(parents=True, exist_ok=True)
-        (destination / "late").write_text("synthetic", encoding="utf-8")
+        assert release.wait(5)
+        copy(source, destination)
+        assert destination.read_bytes() == source.read_bytes()
+        copied.append(source.name)
         finished.set()
-        return {files[0]: "fixture"}
 
     monkeypatch.setattr(private_canvas, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(canvas_ocr, "validate_canvas_request", lambda _: None)
-    monkeypatch.setattr(canvas_ocr, "_snapshot", snapshot)
+    monkeypatch.setattr(shutil, "copyfile", paused_copy)
     config = PipelineConfig(
         debug=False, llm=LLMConfig(model=""),
         ocr=OCRConfig(paddle_python=sys.executable),
@@ -1307,12 +1453,13 @@ async def test_canvas_snapshot_cancel_waits_only_for_private_write(
         await asyncio.sleep(0.02)
         task.cancel()
         done, _ = await asyncio.wait({task}, timeout=0.15)
-        assert (task not in done) is private
+        assert task not in done
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert await asyncio.to_thread(finished.wait, 5)
+    assert copied == ["first.png"]
     if private:
         assert not list(tmp_path.glob("docrestore-private-*/run-*"))
 
@@ -1486,8 +1633,9 @@ async def test_incomplete_code_reports_are_isolated_per_document(
         assert complete_name in complete
 
 
-async def test_private_ocr_does_not_retry_after_worker_restart_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("private", [False, True])
+async def test_ocr_does_not_retry_after_worker_restart_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool,
 ) -> None:
     """重建阶段的超时不等于已恢复的 OCR 超时，不能再使用失效 worker。"""
     engine = PaddleOCREngine(OCRConfig())
@@ -1501,15 +1649,16 @@ async def test_private_ocr_does_not_retry_after_worker_restart_failed(
 
     monkeypatch.setattr(engine, "_send_ocr_cmd", send)
     with (
-        private_ocr_write_scope(True),
+        private_ocr_write_scope(private),
         pytest.raises(RuntimeError, match="初始化响应超时"),
     ):
         await engine.ocr(tmp_path / "page.png", tmp_path / "work")
     assert calls == 1
 
 
-async def test_private_ocr_retries_after_worker_was_restarted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("private", [False, True])
+async def test_ocr_retries_after_worker_was_restarted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool,
 ) -> None:
     """受管重启成功后保留已有的一次 OCR 重试。"""
     engine = PaddleOCREngine(OCRConfig(paddle_pipeline="basic"))
@@ -1530,7 +1679,7 @@ async def test_private_ocr_retries_after_worker_was_restarted(
     monkeypatch.setattr(engine, "_process", object())
     monkeypatch.setattr(engine, "_send_command_unprotected", send)
     monkeypatch.setattr(engine, "_restart_worker", restart)
-    with private_ocr_write_scope(True):
+    with private_ocr_write_scope(private):
         page = await engine.ocr(tmp_path / "page.png", tmp_path / "work")
     assert page.raw_text == "int value = 1;"
     assert calls == 2
@@ -1903,10 +2052,10 @@ async def test_private_pdf_ingest_checks_real_rendered_pages(
 
 
 @pytest.mark.parametrize("private", [False, True])
-async def test_pdf_render_cancel_waits_only_for_private_writes(
+async def test_pdf_render_cancel_waits_for_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool,
 ) -> None:
-    """普通任务及时返回，私有任务在写者退出后才交还控制权。"""
+    """输入目录内的派生图发布也须在取消返回前结束。"""
     from docrestore.pipeline.render.pdf import PdfRenderResult
 
     (tmp_path / "source.pdf").write_bytes(b"synthetic PDF")
@@ -1934,7 +2083,35 @@ async def test_pdf_render_cancel_waits_only_for_private_writes(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert await asyncio.to_thread(finished.wait, 5)
-    assert returned is not private
+    assert not returned
+
+
+async def test_cancel_does_not_wait_for_another_pdf_to_finish_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """排队的渲染线程收到取消后，须在前一个文档仍持锁时自行退出。"""
+    from docrestore.pipeline.render import pdf
+
+    started = threading.Event()
+    source = tmp_path / "source.pdf"
+    source.write_bytes(b"synthetic")
+    render = pdf.render_pdf_to_dir
+
+    def queued(*args: Any, **kwargs: Any) -> pdf.PdfRenderResult:
+        started.set()
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr("docrestore.pipeline.render.render_pdf_to_dir", queued)
+    pipe = Pipeline(PipelineConfig())
+    with pdf._PDFIUM_LOCK:
+        task = asyncio.create_task(pipe._expand_pdfs(tmp_path))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=1)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task in done
+    assert list(tmp_path.iterdir()) == [source]
 
 
 async def test_private_pptx_direct_ingest_fails_before_creating_outputs(

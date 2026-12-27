@@ -116,6 +116,7 @@ class TestCloudLLMRefinerFillGap:
         mock_response = MagicMock()
         mock_choice = MagicMock()
         mock_choice.message.content = "这是缺失的段落内容"
+        mock_choice.finish_reason = "stop"
         mock_response.choices = [mock_choice]
 
         with patch(
@@ -123,7 +124,7 @@ class TestCloudLLMRefinerFillGap:
             new_callable=AsyncMock,
             return_value=mock_response,
         ):
-            result = await refiner.fill_gap(gap, "当前页OCR")
+            result = await refiner.fill_gap(gap, "当前页OCR\n这是缺失的段落内容")
 
         assert result == "这是缺失的段落内容"
 
@@ -137,6 +138,7 @@ class TestCloudLLMRefinerFillGap:
         mock_response = MagicMock()
         mock_choice = MagicMock()
         mock_choice.message.content = GAP_FILL_EMPTY_MARKER
+        mock_choice.finish_reason = "stop"
         mock_response.choices = [mock_choice]
 
         with patch(
@@ -158,6 +160,7 @@ class TestCloudLLMRefinerFillGap:
         mock_response = MagicMock()
         mock_choice = MagicMock()
         mock_choice.message.content = ""
+        mock_choice.finish_reason = "stop"
         mock_response.choices = [mock_choice]
 
         with patch(

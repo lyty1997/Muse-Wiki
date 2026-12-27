@@ -24,7 +24,7 @@ Hash = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 
 class Collection(Contract):
     id: Id
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=2**63 - 1)
 
 
 class Choice(Contract):

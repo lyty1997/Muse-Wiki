@@ -24,7 +24,7 @@
 `document.md` 里的表格**一律是 HTML ``<table>``**（LLM prompt 默认保留 HTML 原样，
 `table_dedup.py` 也按 ``<tr>/<td>`` 去重）。HTML 表本身携带行列与 ``colspan/rowspan``——
 它就是结构化 IR，无需 pipeline 旁路。本导出器在**下载环节**解析每个 ``<table>`` →
-单元格矩阵 + 合并区，openpyxl **每表一 sheet**；纯数字单元格转数值；合并区
+单元格矩阵 + 合并区，openpyxl **每表一 sheet**；可保真的数字单元格转数值；合并区
 ``merge_cells``。文档无表 → 退化为单 ``Document`` sheet（每非空 markdown 行一行，
 产物非空便于派生断言）。
 
@@ -38,7 +38,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 from docrestore.output.doc_meta_sidecar import (
     INCOMPLETE_ENTITY_NOTICE, has_entity_check_notice,
@@ -52,12 +52,17 @@ from docrestore.output.exporters.html_table import build_grid as _build_grid
 from docrestore.output.exporters.html_table import parse_tables as _parse_tables
 from docrestore.output.markdown_refs import markdown_lines
 
+if TYPE_CHECKING:
+    from openpyxl.worksheet.worksheet import Worksheet
+
 logger = logging.getLogger(__name__)
 
-#: 纯整数（禁前导 0，避免电话/编号被转成数字丢前导 0）
-_INT_RE = re.compile(r"-?[1-9]\d*|0")
-#: 纯小数
-_FLOAT_RE = re.compile(r"-?\d+\.\d+")
+# 仅识别普通十进制写法，保留带前导零的编号和非 ASCII 字形。
+_INT_RE = re.compile(r"-?[1-9][0-9]*|0")
+_FLOAT_RE = re.compile(r"-?(?:[1-9][0-9]*|0)\.[0-9]+")
+_MAX_DIGITS = 15
+_MIN_POSITIVE = 2.2251e-308
+_MAX_CELL_CHARS = 32767
 #: 退化文本 sheet 的最大行数（挡超大文档失控写盘）
 _MAX_TEXT_ROWS = 5000
 
@@ -66,12 +71,25 @@ CellValue: TypeAlias = str | int | float
 
 
 def _coerce_cell(text: str) -> CellValue:
-    """纯数字单元格 → 数值（``"100"``→100），否则保留字符串。"""
+    """先核对 Excel 精度，再做数值转换，避免长编号舍入或极小读数变零。"""
     if _INT_RE.fullmatch(text):
-        return int(text)
+        return int(text) if len(text.removeprefix("-")) <= _MAX_DIGITS else text
     if _FLOAT_RE.fullmatch(text):
-        return float(text)
+        digits = text.removeprefix("-").replace(".", "").lstrip("0")
+        if len(digits) <= _MAX_DIGITS:
+            value = float(text)
+            if not digits or abs(value) >= _MIN_POSITIVE:
+                return value
     return text
+
+
+def _write_cell(sheet: Worksheet, row: int, column: int, value: CellValue) -> None:
+    """在 openpyxl 截短长文本、推断公式或错误值之前确定交付类型与容量。"""
+    if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
+        raise ValueError(f"第 {row} 行第 {column} 列超过单元格上限 {_MAX_CELL_CHARS}")
+    cell = sheet.cell(row=row, column=column, value=value)
+    if isinstance(value, str):
+        cell.data_type = "s"
 
 
 class XlsxExporter:
@@ -122,37 +140,31 @@ class XlsxExporter:
             raise ExportFailed(self.tool, self.suffix, str(exc)[:500]) from exc
 
 
-def _fill_table_sheet(sheet: object, rows: list[list[RawCell]]) -> None:
+def _fill_table_sheet(sheet: Worksheet, rows: list[list[RawCell]]) -> None:
     """把一张表写入 openpyxl sheet（含数值转换与合并区）。"""
     cells, merges = _build_grid(rows)
     for (r, c), text in cells.items():
-        sheet.cell(row=r + 1, column=c + 1, value=_coerce_cell(text))  # type: ignore[attr-defined]
+        _write_cell(sheet, r + 1, c + 1, _coerce_cell(text))
     for r1, c1, r2, c2 in merges:
-        sheet.merge_cells(  # type: ignore[attr-defined]
+        sheet.merge_cells(
             start_row=r1 + 1, start_column=c1 + 1,
             end_row=r2 + 1, end_column=c2 + 1,
         )
 
 
-def _fill_text_sheet(sheet: object, markdown: str) -> None:
+def _fill_text_sheet(sheet: Worksheet, markdown: str) -> None:
     """无表退化：每非空 markdown 行写入 A 列一行（产物非空）。"""
     row = 1
-    truncated = False
     for line in markdown_lines(markdown):
         stripped = line.strip()
         if not stripped:
             continue
-        sheet.cell(row=row, column=1, value=stripped)  # type: ignore[attr-defined]
-        row += 1
         if row > _MAX_TEXT_ROWS:
-            truncated = True
+            logger.warning(
+                "xlsx 无表退化 sheet 正文超 %d 行已截断，余下行未导出", _MAX_TEXT_ROWS,
+            )
+            notice = f"（已截断：正文超过 {_MAX_TEXT_ROWS} 行，余下行未导出）"
+            _write_cell(sheet, row, 1, notice)
             break
-    if truncated:
-        # 不再静默截断：记 warning + 在末尾追加可见标记，避免"看着完整其实缺尾"。
-        logger.warning(
-            "xlsx 无表退化 sheet 正文超 %d 行已截断，余下行未导出", _MAX_TEXT_ROWS,
-        )
-        sheet.cell(  # type: ignore[attr-defined]
-            row=row, column=1,
-            value=f"（已截断：正文超过 {_MAX_TEXT_ROWS} 行，余下行未导出）",
-        )
+        _write_cell(sheet, row, 1, stripped)
+        row += 1

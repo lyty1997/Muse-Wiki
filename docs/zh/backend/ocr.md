@@ -283,8 +283,13 @@ PP-StructureV3 / PaddleOCR-VL 的 layout、文本检测和识别实际运行在
 worker 返回的正文摘要、区域及逐张裁图摘要核对缓存，保留该页的尺寸和结束状态。
 worker 对送入 [Pillow 解码的字节流](https://pillow.readthedocs.io/en/stable/reference/Image.html#PIL.Image.open)
 计算输入摘要。主进程核对请求前、worker 读取、推理完成后三处摘要。批量响应逐项核对输入路径、
-输出目录和总数，顺序或来源不一致时不签发该批缓存。缺少输入摘要的旧 worker 须与主进程一起升级。
-同一标签里的多张图逐张编号。裁剪失败保留编号空位，不能借用历史同名图或让后图前移。
+输出目录和总数。待处理页全部通过三处输入摘要预检后才逐页提交，提交时仍复查当前页。
+预检不一致时不签发该批缓存。逐页原子替换不提供跨文件事务。
+首遍、侧栏重跑和补缺都要求 [vLLM 的结束原因](https://docs.vllm.ai/en/v0.9.0/api/vllm/sequence.html)
+为 `stop`，以最后一帧的唯一候选为准。长度上限、取消或缺少完成证据均报错，不根据尾部标点推断。
+worker 成功响应显式返回 `finish_reason`，旧 worker 须与主进程一起升级，旧缓存指纹失效。
+同一标签里的多张图逐框编号。首遍、补缺和侧栏过滤重建共用框位解析，裁剪失败和畸形框保留
+编号空位，不能借用历史同名图或让后图前移。补缺仅返回引用，不写首遍图片目录。
 只读核验过的同一份正文字节，不加载其他引擎留下的行框。缺少清单、输入、正文或裁图改变时重新识别。
 推理完成后复核输入，
 再[原子替换](https://docs.python.org/3/library/os.html#os.replace)清单。
@@ -296,6 +301,9 @@ worker 对送入 [Pillow 解码的字节流](https://pillow.readthedocs.io/en/st
 当成本轮 bbox，并被新的几何引用重新签名。因此 basic 使用独立的原子缓存清单，不与 structure/VL 的
 geometry schema 混用：
 
+- 单图预测必须恰好返回一份结果。[行框、文字和置信度](https://www.paddleocr.ai/latest/en/version3.x/pipeline_usage/OCR.html)
+  须为等长列表。逐行验证输入图范围内的正面积整数框、字符串和 0 至 1 之间的有限分数。
+  三个空列表表示合法空页。缺项、错位、非法行或结果数量异常均报错，不写入正文和清单。
 - 清单至少绑定实际 OCR 输入 SHA-256、`result.mmd` SHA-256、`text_lines.jsonl` SHA-256（或明确记录
   本轮不存在该文件），以及影响 basic 推理结果的配置指纹；输入路径相同不代表内容相同。
 - 加载缓存时重新计算上述文件哈希；清单缺失、版本过旧、字段损坏、文件存在状态不一致、哈希或配置指纹
@@ -311,6 +319,10 @@ Pipeline 的 OCR producer 会按 `OCRConfig.ocr_batch_size` 分块调用 `engine
 工程取舍：
 - 这是**刚刚好**的抽象：把硬件选择集中在 OCR 层入口，避免在 API、前端和 Pipeline 到处散落显存阈值。
 - 不是过度工程：没有做复杂 benchmark 自学习或远程硬件数据库；阈值来自当前模型与项目实测，必要时可通过 `manual`/强制 profile 逃生。
+
+基准工具在独立进程组启动 GPU 采样器，父端独占标准输入管道写端。正常结束或父进程
+异常退出均使读端收到 EOF。采样器先通知自己启动的 `nvidia-smi` 退出，超时后强制回收，
+随后关闭 CSV。独立调用采样器时仍以显式停止信号为准。此契约不改变模型冷启动测量口径。
 - 不是欠工程：正式 Pipeline 已消费 batch 配置，低显存机器不会继续按 12GB VL 默认硬顶。
 
 ### 5.2 DeepSeekOCR2Engine（ocr/deepseek_ocr2.py）
@@ -546,7 +558,7 @@ class PaddleOCREngine:
   只对解析后可见的图片改名。按[成稿规则](../../../backend/docrestore/output/markdown_refs.py)
   保护公式内示例和代码，金额之间的正文插图仍需核实。客户端和主进程分别在隔离环境中
   解析同一批样例，核对公式原文、图片顺序与实际字节。structure/VL 握手指纹加入图片引用
-  规则版本，旧缓存不再复用。basic 不处理这些图片，沿用原指纹。
+  规则版本，旧缓存不再复用。basic 的指纹独立加入行级校验版本。
   从独立 HTML 表格结束的下一行起恢复 Markdown 语法。客户端与成稿解析器核对表后
   围栏里的图片示例及实际图片引用，避免对示例改名并漏掉真实插图。
   过滤前数量与位置一致时，版面记录以可选的布尔字段 `crop_filtered` 标出图标位置。

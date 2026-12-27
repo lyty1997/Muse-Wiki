@@ -621,7 +621,7 @@ export const zhCN = {
   "fileUploader.uploading": "正在上传... {uploaded} / {total}",
   "fileUploader.cancelUpload": "取消上传",
   "fileUploader.uploadComplete": "上传完成：{count} 个文件",
-  "fileUploader.skippedFiles": "跳过 {count} 个不支持的文件",
+  "fileUploader.skippedFiles": "有 {count} 个文件未上传成功",
   "fileUploader.useUploaded": "使用已上传文件",
   "fileUploader.confirmed": "已确认",
   "fileUploader.reselect": "重新选择",
@@ -644,8 +644,8 @@ export const zhCN = {
 
   // ── 上传预览 ──
   "uploadPreview.title": "上传预览",
-  "uploadPreview.photoCount": "{count} 张照片",
-  "uploadPreview.groupCount": "{count} 张",
+  "uploadPreview.photoCount": "{count} 个文件",
+  "uploadPreview.groupCount": "{count} 个文件",
   "uploadPreview.ungrouped": "未分组",
   "uploadPreview.noImages": "当前没有可用文件",
   "uploadPreview.deleting": "删除中...",
@@ -706,6 +706,7 @@ export const zhCN = {
   "errors.api.upload_session_not_found": "上传会话不存在",
   "errors.api.upload_session_completed": "会话已完成，不可继续操作",
   "errors.api.upload_session_no_files": "会话中无文件",
+  "errors.api.upload_layout_conflict": "请把 PDF 或 PPTX 放在顶层，照片不要同时放在父目录和子目录中。",
   "errors.api.upload_file_not_found": "上传文件不存在",
   "errors.api.cleanup_statuses_empty": "statuses 不能为空",
   "errors.api.cleanup_statuses_invalid":
@@ -754,7 +755,8 @@ export const zhCN = {
   "errors.task.resultFetchFailed": "结果拉取失败，请稍后重试",
   "errors.task.createFailed": "创建任务失败",
   "errors.upload.confirmFailed": "确认上传失败",
-  "errors.upload.deleteFailed": "删除图片失败",
+  "errors.upload.deleteFailed": "删除文件失败",
+  "errors.upload.receiptMismatch": "上传回执与当前会话或文件清单不符，请重新选择文件。",
   "errors.upload.noneSucceeded": "没有文件上传成功",
   "errors.upload.batchFailed":
     "第 {batch}/{total} 批失败（已成功 {uploaded}/{count}）：\n{cause}",

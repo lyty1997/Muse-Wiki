@@ -40,7 +40,7 @@ async def test_engine_passes_reocr_filter_options() -> None:
     ))
     engine._resync_if_needed = AsyncMock()  # type: ignore[method-assign]
     engine._send_command = AsyncMock(  # type: ignore[method-assign]
-        return_value={"ok": True, "raw_text": "正文"},
+        return_value={"ok": True, "raw_text": "正文", "finish_reason": "stop"},
     )
     assert await engine.reocr_page(Path("page.png")) == "正文"
     engine._send_command.assert_awaited_once_with({

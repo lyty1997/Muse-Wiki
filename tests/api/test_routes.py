@@ -38,6 +38,23 @@ class TestRoutes:
     """API 路由功能测试"""
 
     @pytest.mark.asyncio
+    async def test_create_reports_effective_mode(
+        self, api_client: AsyncClient, work_dir: Path,
+    ) -> None:
+        """创建回包和后续查询从同一任务读取实际处理配置。"""
+        response = await api_client.post("/api/v1/tasks", json={
+            "image_dir": str(work_dir / "input"),
+            "output_dir": str(work_dir / "output"),
+            "code": {"enable": True}, "llm": {"enable_refine": False},
+        })
+        assert response.status_code == 200
+        created = response.json()
+        fetched = await api_client.get(f"/api/v1/tasks/{created['task_id']}")
+        for task in (created, fetched.json()):
+            assert task["mode"] == "code"
+            assert task["enable_refine"] is False
+
+    @pytest.mark.asyncio
     async def test_create_and_get_task(
         self,
         api_client: AsyncClient,

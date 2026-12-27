@@ -456,6 +456,69 @@ def test_geometry_fingerprint_handshake_includes_runtime_versions(
     assert worker._geometry_cache_fingerprint == expected
 
 
+@pytest.mark.parametrize("case", [
+    "zero", "multiple", "missing", "unpaired", "extra_score", "missing_text",
+    "short", "fraction", "inverted", "outside", "nan", "high", "bool",
+    "empty", "normal",
+])
+def test_basic_checks_prediction_before_publishing(tmp_path: Path, case: str) -> None:
+    """真实写盘和控制端回读，空页对照缺失的预测与畸形行。"""
+    from PIL import Image
+    from docrestore.ocr.paddle_ocr import PaddleOCREngine
+
+    source = tmp_path / "page.png"
+    Image.new("RGB", (32, 20)).save(source)
+    worker = _load_worker_module().Worker()
+    worker._device = "cpu"
+    worker._pipeline_kind = "basic"
+    worker._geometry_cache_fingerprint = fingerprint = "a" * 64
+    boxes = [[0, 0, 32, 9], [1, 10, 20, 20]]
+    texts = [source.name, ""]
+    scores = [0.8, 0.0]
+    rows: dict[str, object] = {
+        "rec_boxes": boxes, "rec_texts": texts, "rec_scores": scores,
+    }
+    changes: dict[str, dict[str, object]] = {
+        "unpaired": {"rec_boxes": boxes[:1]},
+        "extra_score": {"rec_scores": [*scores, 0.5]},
+        "missing_text": {"rec_texts": [texts[0], None]},
+        "short": {"rec_boxes": [boxes[0][:-1], boxes[1]]},
+        "fraction": {"rec_boxes": [[0.5, 0, 32, 9], boxes[1]]},
+        "inverted": {"rec_boxes": [boxes[0], [1, 10, 0, 20]]},
+        "outside": {"rec_boxes": [[0, 0, 33, 9], boxes[1]]},
+        "nan": {"rec_scores": [float("nan"), scores[1]]},
+        "high": {"rec_scores": [scores[0], 1.1]},
+        "bool": {"rec_scores": [True, scores[1]]},
+    }
+    rows.update(changes.get(case, {}))
+    if case == "missing":
+        rows.clear()
+    elif case == "empty":
+        boxes.clear()
+        texts.clear()
+        scores.clear()
+    count = {"zero": 0, "multiple": 2}.get(case, 1)
+    prediction = types.SimpleNamespace(json={"res": rows})
+    worker._pipeline = types.SimpleNamespace(
+        predict=lambda _: iter([prediction] * count),
+    )
+    result = worker.handle_ocr(str(source), str(tmp_path))
+    directory = tmp_path / "page_OCR"
+    cached = PaddleOCREngine._load_basic_cache_sync(directory, fingerprint, source)
+    if case in {"empty", "normal"}:
+        assert result["ok"] is True
+        assert cached is not None
+        assert [line.text for line in cached.text_lines] == texts
+        assert [list(line.bbox) for line in cached.text_lines] == boxes
+        assert [line.score for line in cached.text_lines] == scores
+        assert cached.raw_text == result["raw_text"]
+    else:
+        assert result["ok"] is False
+        assert cached is None
+        for filename in ("result.mmd", "text_lines.jsonl", "basic_cache.json"):
+            assert not (directory / filename).exists()
+
+
 def test_cpu_ocr_skips_cuda_cache_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -479,7 +542,7 @@ def test_cpu_ocr_skips_cuda_cache_cleanup(
     worker._pipeline = FakePipeline()
     worker._pipeline_kind = "basic"
     monkeypatch.setattr(worker, "_clear_gpu_cache", fake_clear_gpu_cache)
-    monkeypatch.setattr(worker, "_extract_text_lines", lambda result: [])
+    monkeypatch.setattr(worker, "_extract_text_lines", lambda result, size: [])
     monkeypatch.setattr(worker, "_get_image_size", lambda path: (10, 20))
 
     image_path = tmp_path / "page.jpg"
@@ -609,7 +672,7 @@ def test_worker_preserves_literal_image_examples_in_math(
 def test_worker_does_not_reuse_crops_with_old_markdown_rules(
     monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
-    """旧正文可能已经把公式示例改成了真实裁图名，basic 没有这个处理步骤。"""
+    """旧版可能错误改名，basic 旧版还可能在预测缺失或错位后签发缓存。"""
     module = _load_worker_module()
     versions = {"paddleocr": "3.7.0", "paddlex": "3.7.2", "paddlepaddle": "3.3.0"}
     monkeypatch.setattr(module, "_runtime_ocr_versions", lambda: versions)
@@ -624,8 +687,7 @@ def test_worker_does_not_reuse_crops_with_old_markdown_rules(
             payload["image_references"] = version
         old = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         prior = hashlib.sha256(old.encode()).hexdigest()
-        reused = result["geometry_cache_fingerprint"] == prior
-        assert reused == (kind == "basic" and version is None)
+        assert result["geometry_cache_fingerprint"] != prior
 
 
 def test_filtered_icon_and_missing_image_cannot_claim_renumbered_crop() -> None:
@@ -690,7 +752,7 @@ def test_change_during_inference_cannot_sign_replacement(
 
     worker._pipeline = FakePipeline()
     worker._get_image_size = lambda path: (10, 20)
-    worker._extract_text_lines = lambda result: [
+    worker._extract_text_lines = lambda result, size: [
         {"bbox": [1, 1, 5, 5], "text": "first", "score": 0.8},
     ]
     response = worker.handle_ocr(str(source), str(tmp_path))
@@ -720,8 +782,9 @@ def test_basic_sidecar_write_failure_removes_new_result(
     monkeypatch.setattr(
         worker,
         "_extract_text_lines",
-        lambda result: [{"text": "本轮 basic 正文"}],
+        lambda result, size: [{"text": "本轮 basic 正文"}],
     )
+    monkeypatch.setattr(worker, "_get_image_size", lambda path: (10, 20))
     image_path = tmp_path / "page.jpg"
     image_path.write_bytes(b"fake")
     original_write_text = Path.write_text
@@ -780,7 +843,7 @@ def test_basic_manifest_commit_failure_leaves_no_reusable_marker(
     monkeypatch.setattr(
         worker,
         "_extract_text_lines",
-        lambda result: [{
+        lambda result, size: [{
             "bbox": [1, 2, 7, 6],
             "text": "本轮",
             "score": 0.9,
@@ -893,7 +956,9 @@ def test_symlink_output_root_is_allowed_when_child_stays_inside(
     class FakePipeline:
         def predict(self, image_path: str) -> list[object]:
             del image_path
-            return []
+            return [types.SimpleNamespace(json={"res": {
+                "rec_boxes": [], "rec_texts": [], "rec_scores": [],
+            }})]
 
     worker._pipeline = FakePipeline()
     monkeypatch.setattr(worker, "_get_image_size", lambda path: (10, 20))

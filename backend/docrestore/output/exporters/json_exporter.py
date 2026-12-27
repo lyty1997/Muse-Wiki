@@ -42,7 +42,7 @@ from docrestore.output.markdown_refs import (
     html_example_rows, markdown_blocks, page_marker_names, placed_images,
     registered_page_names, rendered_tables,
 )
-from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
+from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME, current_layout_data
 from docrestore.output.ppt_layout import from_dict as parse_ppt_layout
 from docrestore.output.ppt_layout import to_dict as ppt_layout_dict
 from docrestore.output.renderer import (
@@ -319,11 +319,11 @@ def _detect_mode(doc_dir: Path) -> Literal["doc", "ppt", "code"]:
 
 def _load_geometry(
     doc_dir: Path, mode: Literal["doc", "ppt"], references: PageReferences,
-    *, include_layout: bool,
+    *, include_layout: bool, body: str,
 ) -> tuple[dict[str, _PageGeo], object | None]:
     """从同一份版面生成块匹配索引与导出视图，两者共用页键。"""
-    filename = PPT_LAYOUT_FILENAME if mode == "ppt" else DOC_LAYOUT_FILENAME
-    raw = load_json_sidecar(doc_dir / filename)
+    raw = (current_layout_data(doc_dir, body) if mode == "ppt"
+           else load_json_sidecar(doc_dir / DOC_LAYOUT_FILENAME))
     layout = None if references.private else raw
     geo: dict[str, _PageGeo] = {}
     if mode == "ppt":
@@ -526,7 +526,7 @@ def build_document_json(
     blocks = _parse_blocks(source, images, starts=starts)
     include_geometry = detail == "full"
     geo, layout = _load_geometry(
-        doc_dir, mode, references, include_layout=include_geometry,
+        doc_dir, mode, references, include_layout=include_geometry, body=body,
     )
     block_dicts = [
         _block_to_dict(b, i, geo, include_geometry=include_geometry)

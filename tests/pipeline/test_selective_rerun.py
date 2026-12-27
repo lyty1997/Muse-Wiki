@@ -337,11 +337,13 @@ class _FakePipeline:
     def __init__(self, outputs: list[tuple[str, bool]]) -> None:
         self._outputs = list(outputs)
         self.call_hints: list[str] = []
+        self.page_names: object = None
 
     async def _do_final_refine(  # type: ignore[no-untyped-def]
         self, doc, output_dir, llm, report_fn, cache, llm_cfg,
-        *, retry_hint: str = "",
+        *, retry_hint: str = "", page_names: object = None,
     ):
+        self.page_names = page_names
         self.call_hints.append(retry_hint)
         md, trunc = self._outputs.pop(0)
         return _doc(md), trunc
@@ -382,9 +384,10 @@ async def test_signal4_duplicate_retry_improves() -> None:
         result_doc, _ = await Pipeline._maybe_retry_final_refine_on_dup_h2(
             Pipeline.__new__(Pipeline), doc, None, None,  # type: ignore[arg-type]
             lambda *_a, **_k: None, None, None, None,  # type: ignore[arg-type]
-            initial_truncated=False,
+            initial_truncated=False, page_names=["one.png", "two.png"],
         )
     assert result_doc.markdown == retry_md
+    assert fake.page_names == ["one.png", "two.png"]
     # 重试 hint 应该非空 + 提到重复的标题
     assert len(fake.call_hints) == 1
     assert "编译" in fake.call_hints[0]

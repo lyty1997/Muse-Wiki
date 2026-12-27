@@ -215,6 +215,25 @@ async def test_committed_before_outcome(
         restarted.close()
 
 
+@pytest.mark.parametrize("commit", [False, True])
+@pytest.mark.parametrize(("version", "status"), [(2**63 - 1, 409), (2**63, 422)])
+async def test_collection_version_range(
+    store: Store, desk: AsyncClient, version: int, status: int, *, commit: bool,
+) -> None:
+    """比较和确认都在 SQL 绑定前拒绝不可存储的版本，不产生永久记录。"""
+    item = await prepare(desk, pasted("集合版本边界"))
+    request = choice(store, item)
+    request["collections"] = [{"id": new_id(), "version": version}]
+    if commit:
+        refused = await submit(desk, item, approve(request))
+    else:
+        refused = await desk.post(stage_url(item) + "/comparison", json=request)
+    assert refused.status_code == status
+    if status == 409:
+        assert refused.json()["code"] == "COLLECTION_CHANGED"
+    assert_unadmitted(store)
+
+
 async def test_collection_membership_and_read_only(
     store: Store, desk: AsyncClient, owner: Principal, library_app: FastAPI,
 ) -> None:

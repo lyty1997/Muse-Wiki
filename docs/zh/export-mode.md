@@ -148,7 +148,8 @@ class Exporter(Protocol):
 
 - 每个 `doc_dir` 下建 `.exports/` 子目录，按导出输入摘要和扩展名复用。
 - PPTX 按新版引用标签规则重算幻灯片缓存，避免继续嵌入同名异图的旧结果。
-- XLSX 缓存文件名加 `v3-` 前缀，下载历史任务时重新生成未识别含空白结束标签的旧版工作簿。
+- XLSX 缓存文件名加 `v4-` 前缀，下载历史任务时按 §9.1 的单元格保真规则
+  重新生成工作簿，避免复用改写数字或截短正文的旧产物。
   带有脱敏未完成提示的表格工作簿仍以说明页开篇。
 - XLSX、PPTX 和 JSON 与资料库按首个非空段识别脱敏未完成提示，兼容 BOM、空行及前导空白。
   含这条提示的工作簿和幻灯片重新计算缓存键，避免复用没有说明页的旧导出。后文引用提示
@@ -290,14 +291,12 @@ KaTeX/Node：`export()` 探测 `has_math(html)`，无公式则纯 pandoc+weasypr
 
 导出在**下载环节**选 → 选择器落在**结果页下载区**，不进 `TaskForm`：
 
-- `TaskResult.tsx` / `TaskDetail.tsx` 下载按钮旁加一组格式勾选（`ZIP`(纯 md) / `Word` / `PDF`），
-  默认仅 ZIP。
+- [下载控件](../../frontend/src/components/DownloadControls.tsx)默认下载 Markdown 和已交付附件的 ZIP，
+  可额外勾选 Word、PDF、Excel 和 PowerPoint。
 - `api/client.ts::getDownloadUrl(taskId, formats?)`：`formats` 非空时拼 `?formats=docx,pdf`
   （`URLSearchParams` 构造，不手拼）。token 仍按现状附加。
-- 失败（503/400/500）：`<a download>` 直跳无法读 JSON 错误体 → 改为 `fetch` 拿 blob/错误，
-  命中 `ApiBusinessError` 走 `LocalizedError` 三语提示（复用 `error_i18n` 链路）。
-- i18n：新增 `taskResult.exportFormats` / `taskResult.exportDocx` / `taskResult.exportPdf`
-  等键，三语（en/zh-CN/zh-TW 类型同步，缺键编译报错）。
+- 当前控件使用浏览器原生 `<a download>`，格式标签使用三语翻译。下载失败时由服务端返回
+  400、500 或 503 和结构化错误，控件本身不解析 JSON 错误体。
 
 > 不在 `TaskForm` 加多选：导出与处理解耦，表单不背下载期状态（呼应 §3 决策）。
 
@@ -313,11 +312,18 @@ xlsx/pptx 同样是 `document.md` 的纯函数，与 docx/PDF 同架构、零 pi
 `colspan/rowspan`——**它就是结构化 IR**，无需 pipeline 旁路。
 
 - `xlsx.py` 用 `html.parser` 解析每个 `<table>` → 单元格矩阵 + 合并区（occupancy 算法处理跨行跨列）。
-- openpyxl：**每表一 sheet**（`Table 1/2/...`）；纯数字单元格转数值（`"100"`→100）；合并区 `merge_cells`。
+- openpyxl 每表一张工作表（`Table 1/2/...`），合并区使用 `merge_cells`。
+  依据 [Excel 数值精度与单元格限制](https://support.microsoft.com/en-us/excel/excel-specifications-and-limits)，
+  只将不超过 15 位有效数字、可按原值写回的普通十进制整数和小数转为数值。
+  带前导零的编号、超精度或超范围的数值按原文保存。文本中的等号与错误标记保留字面量。
+  表格和无表正文共用单格上限。超过 32,767 个字符时在
+  [openpyxl 截断文本](https://openpyxl.readthedocs.io/en/stable/_modules/openpyxl/cell/cell.html#Cell.check_string)
+  之前终止本次 XLSX 导出，下载返回 `EXPORT_FAILED`，保留 Markdown，且不发布不完整的工作簿。
 - 部分遮盖稿的工作簿打开时先显示“脱敏提示”，数据表仍从 A1 开始。工作表顺序见
   [openpyxl 工作簿文档](https://openpyxl.readthedocs.io/en/stable/tutorial.html#create-a-workbook)。
 - **无表退化**：文档无 `<table>` 时，落单 sheet `Document`，每非空 markdown 行一行（产物非空，便于派生断言）。
   沿用归并与幻灯片的行边界，行内的 Unicode 分隔符保留在同一个单元格。含这类字符的旧工作簿重新生成。
+  无表时最多写入 5,000 个非空行。确有后续非空行时，才在末尾追加截断提示并记录告警。
 - 依赖 `openpyxl`（纯 Python，无系统库）：**懒导入** fail-closed（`ExportToolUnavailable("openpyxl")`），
   与 weasyprint 同范式（注册表启动导入 `xlsx.py`，顶层不 import openpyxl）。
 

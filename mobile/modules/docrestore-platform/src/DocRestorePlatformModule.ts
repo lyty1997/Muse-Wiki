@@ -35,5 +35,9 @@ export async function runPlatformProbe(
   const payload: unknown = await nativeModule.runPlatformProbe(
     validatedCapability,
   );
-  return probeResultSchema.parse(payload);
+  const result = probeResultSchema.parse(payload);
+  if (result.capability !== validatedCapability) {
+    throw new Error('原生探针回包与请求能力不一致');
+  }
+  return result;
 }

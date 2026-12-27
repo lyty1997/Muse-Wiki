@@ -1568,7 +1568,9 @@ def _finalize_geometry_cache_fingerprint(
         "config_fingerprint": config_fingerprint,
         "runtime_versions": runtime_versions,
     }
-    if pipeline != "basic":
+    if pipeline == "basic":
+        payload["basic_lines"] = 1
+    else:
         payload["image_references"] = 3
     canonical = json.dumps(
         payload,
@@ -2020,19 +2022,19 @@ class Worker:
             geometry_result: object | None = None
             geometry_coordinates: list[dict[str, object]] = []
             quality_evidence: dict[str, object] | None = None
-            quality_result_count = 0
+            result_count = 0
             quality_evidence_error = "Paddle 结果缺少逐行质量证据"
 
             for res in output:
+                result_count += 1
                 if pipeline_kind == "basic":
-                    # PP-OCRv6 行级输出：res.json 含 rec_boxes + rec_texts +
-                    # rec_scores 一一对应。无 markdown，写空 raw_text 由主进程
-                    # 自行处理。
-                    text_lines = self._extract_text_lines(res)
+                    if result_count != 1:
+                        raise ValueError("basic 单图预测返回多份结果")
+                    coordinate_image_size = self._get_image_size(img_path)
+                    text_lines = self._extract_text_lines(res, coordinate_image_size)
                     continue
 
                 # vl 分支：写 markdown + 提取 layout 块级 coords（保留旧路径）
-                quality_result_count += 1
                 res.save_to_markdown(save_path=str(ocr_dir))
                 candidate_coordinates: list[dict[str, object]] = []
                 coordinates_extracted = False
@@ -2073,6 +2075,8 @@ class Worker:
                     or _input_version(img_path) != version):
                 raise ValueError("OCR 输入在推理期间发生变化")
             if pipeline_kind == "basic":
+                if result_count != 1:
+                    raise ValueError("basic 单图预测缺少结果")
                 # 与 vl 分支统一用 "result.mmd"：paddle_ocr.py 的 OCR 缓存
                 # 检查 (`if result_mmd.exists()`) 和 cleaner 的读取路径都靠
                 # 这个固定文件名。曾经误写成 `{stem}.md` 导致 cache 永远 miss
@@ -2135,11 +2139,7 @@ class Worker:
 
             # structure/VL 的 bbox 属于 UVDoc output_img；basic 未启用 UVDoc，
             # 保持原协议，继续使用输入图尺寸。
-            image_size = (
-                coordinate_image_size
-                if pipeline_kind != "basic" and coordinate_image_size is not None
-                else self._get_image_size(img_path)
-            )
+            image_size = coordinate_image_size or self._get_image_size(img_path)
             if pipeline_kind == "basic":
                 # result.mmd 与 text_lines.jsonl 都完整落盘后，最后原子提交
                 # basic manifest。提交失败不污染本轮内存结果，但下次必定 miss。
@@ -2178,7 +2178,7 @@ class Worker:
                     else ""
                 )
                 if include_quality_evidence:
-                    if quality_result_count != 1:
+                    if result_count != 1:
                         # 单张输入必须恰好返回一个结果；否则逐行证据与最终
                         # 合并 Markdown 无法建立一一对应关系。
                         quality_evidence = None
@@ -2288,51 +2288,38 @@ class Worker:
         return coordinates
 
     @staticmethod
-    def _extract_text_lines(res: object) -> list[dict[str, object]]:
+    def _extract_text_lines(
+        res: object, image_size: tuple[int, int],
+    ) -> list[dict[str, object]]:
         """从 PP-OCRv6 basic 结果对象提取行级 (bbox, text, score)。
 
         ``res.json`` 结构：``{"res": {"rec_boxes": [[x1,y1,x2,y2], ...],
         "rec_texts": [...], "rec_scores": [...]}}``。
         """
         out: list[dict[str, object]] = []
-        try:
-            data = res.json  # type: ignore[attr-defined]
-        except Exception:
-            return out
-        if not isinstance(data, dict):
-            return out
-        inner = data.get("res", data)
+        data = getattr(res, "json", None)
+        inner = data.get("res", data) if isinstance(data, dict) else None
         if not isinstance(inner, dict):
-            return out
-        rec_boxes = inner.get("rec_boxes") or []
-        rec_texts = inner.get("rec_texts") or []
-        rec_scores = inner.get("rec_scores") or []
-        if not isinstance(rec_boxes, list):
-            return out
-        for i, box in enumerate(rec_boxes):
-            if not isinstance(box, (list, tuple)) or len(box) < 4:
-                continue
-            try:
-                x1, y1, x2, y2 = (int(v) for v in box[:4])
-            except (TypeError, ValueError):
-                continue
-            text = (
-                str(rec_texts[i])
-                if i < len(rec_texts) and rec_texts[i] is not None
-                else ""
-            )
-            score = (
-                float(rec_scores[i])
-                if i < len(rec_scores) and rec_scores[i] is not None
-                else 0.0
-            )
-            out.append(
-                {
-                    "bbox": [x1, y1, x2, y2],
-                    "text": text,
-                    "score": score,
-                }
-            )
+            raise ValueError("basic 预测缺少行级结果")
+        boxes = inner.get("rec_boxes")
+        texts = inner.get("rec_texts")
+        scores = inner.get("rec_scores")
+        if (not isinstance(boxes, list) or not isinstance(texts, list)
+                or not isinstance(scores, list)
+                or not len(boxes) == len(texts) == len(scores)):
+            raise ValueError("basic 行框、文本和分数必须是等长列表")
+        width, height = image_size
+        for i, (box, text, score) in enumerate(zip(boxes, texts, scores, strict=True)):
+            if (not isinstance(box, list) or len(box) != 4
+                    or any(type(value) is not int for value in box)
+                    or not 0 <= box[0] < box[2] <= width
+                    or not 0 <= box[1] < box[3] <= height):
+                raise ValueError(f"basic 第 {i + 1} 行的坐标无效")
+            if not isinstance(text, str):
+                raise ValueError(f"basic 第 {i + 1} 行缺少文本")
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError(f"basic 第 {i + 1} 行的分数无效")
+            out.append({"bbox": box, "text": text, "score": float(score)})
         return out
 
     @staticmethod

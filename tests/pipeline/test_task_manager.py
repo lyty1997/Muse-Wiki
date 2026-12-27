@@ -65,6 +65,7 @@ from docrestore.pipeline.task_manager import (
 )
 from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
+from docrestore.supervisor.base import ProcessTerminationError
 
 
 def _make_manager(
@@ -696,6 +697,42 @@ class TestFinalizeRace:
 
 class TestTaskOutputStorage:
     """run_task 的完整输出工作区与失败收回语义。"""
+
+    @pytest.mark.parametrize("exit_path", ["complete", "cancel", "error"])
+    async def test_unconfirmed_leaf_stays_protected_during_absorb(
+        self, tmp_path: Path, exit_path: str, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """分册汇总已带回写者异常，工作区收回故障或取消不能抹掉它。"""
+        storage = _BlockingAbsorbStorage(tmp_path)
+        pipeline = MagicMock()
+        pipeline.config = PipelineConfig(debug=False)
+        manager = TaskManager(pipeline=pipeline, storage=storage)
+        task = manager.create_task(str(tmp_path / "in"))
+        root = Path(task.output_dir)
+        pipeline.process_tree = AsyncMock(return_value=[
+            PipelineResult(root / "a/document.md", "a", doc_dir="a"),
+            PipelineResult(root / "b/document.md", "", doc_dir="b",
+                           error=ProcessTerminationError.code),
+        ])
+        if exit_path == "error":
+            monkeypatch.setattr(
+                storage, "absorb", AsyncMock(side_effect=OSError("收回失败")),
+            )
+        running = asyncio.create_task(manager.run_task(task.task_id))
+        manager.register_running_task(task.task_id, running)
+        try:
+            if exit_path == "cancel":
+                await asyncio.wait_for(storage.absorb_started.wait(), 3)
+                running.cancel()
+        finally:
+            storage.release_absorb.set()
+            await running
+        assert task.status is TaskStatus.FAILED
+        assert task.error == ProcessTerminationError.code
+        if exit_path == "complete":
+            assert task.results[0].markdown == "a"
+        with pytest.raises(OutputDirectoryBusyError):
+            manager.create_task(task.image_dir, task.output_dir)
 
     @pytest.mark.parametrize(
         ("code", "ppt"),

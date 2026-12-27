@@ -64,8 +64,8 @@ from docrestore.output.exporters.html_table import (
     parse_one_table,
 )
 from docrestore.output.markdown_refs import (
-    configure_markdown, html_example_rows, image_spans, local_image_reference,
-    markdown_lines, rendered_tables,
+    PageSyntax, configure_markdown, html_example_rows, image_spans,
+    local_image_reference, markdown_lines, rendered_tables,
 )
 from docrestore.output.doc_meta_sidecar import (
     INCOMPLETE_ENTITY_NOTICE, entity_check_notice_end,
@@ -76,6 +76,7 @@ from docrestore.output.ppt_layout import (
     load_ppt_layout,
     region_box_emu,
 )
+from docrestore.output.renderer import ANCHORED_DOCUMENT_FILENAME, aligned_page_starts
 from docrestore.privacy.sanitization import stable_failure_summary
 
 logger = logging.getLogger(__name__)
@@ -148,7 +149,10 @@ class _Heading:
     text: str
 
 
-def _split_pages(markdown: str, env: dict[str, object] | None = None) -> list[str]:
+def _split_pages(
+    markdown: str, env: dict[str, object] | None = None, *,
+    starts: list[int] | None = None,
+) -> list[str]:
     """按真正的顶层水平线、其次 H1 切页；代码中的同形行属于其源码。"""
     lines = markdown_lines(markdown, keepends=True)
     examples = html_example_rows(markdown)
@@ -166,6 +170,11 @@ def _split_pages(markdown: str, env: dict[str, object] | None = None) -> list[st
             if prefix.strip(" \t\ufeff"):
                 lines[start] = prefix + "\n"
     cuts = [t.map for t in blocks if t.type == "hr" and t.level == 0 and t.map]
+    if starts is not None:
+        # 物理页边界已在定义行清空前固定。水平线只承担排版作用。
+        for begin, end in cuts:
+            lines[begin:end] = ["\n"] * (end - begin)
+        return _physical_pages(lines, starts)
     pages = ["".join(lines[start:end]).strip("\r\n")
              for start, end in zip([0, *(c[1] for c in cuts)],
                                    [*(c[0] for c in cuts), len(lines)], strict=True)]
@@ -177,6 +186,22 @@ def _split_pages(markdown: str, env: dict[str, object] | None = None) -> list[st
     bounds = [0, *headings[1:], len(lines)]
     return [page for a, b in zip(bounds, bounds[1:], strict=False)
             if (page := "".join(lines[a:b]).strip("\r\n")).strip()]
+
+
+def _physical_pages(lines: list[str], starts: list[int]) -> list[str]:
+    """按原页移除组装分隔线。跨页字面块中的分隔线不会被解析为 hr。"""
+    syntax = PageSyntax()
+    pages = []
+    for i, start in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
+        if i + 1 < len(starts):
+            while end > start and not lines[end - 1].strip():
+                end -= 1
+            if end > start and lines[end - 1].rstrip("\r\n") == "---":
+                end -= 1
+        text = "".join(lines[start:end]).strip("\r\n")
+        pages.append(syntax.advance(text) + text)
+    return pages
 
 
 def _prose_lines(prose: str, *, raw_html: bool) -> list[str]:
@@ -680,6 +705,24 @@ def _build_block_flow(markdown: str, doc_dir: Path) -> Any:
     return prs
 
 
+def _physical_starts(markdown: str, doc_dir: Path, layout: PptLayout) -> list[int]:
+    """定位页无有效区域时，只按能核回成稿且与版面逐页同名的页标读正文。"""
+    if len(layout.pages) == 1:
+        return [0]
+    preview = (doc_dir / ANCHORED_DOCUMENT_FILENAME).read_text(encoding="utf-8")
+    end = entity_check_notice_end(preview)
+    if end is not None:
+        preview = preview[end:].lstrip("\r\n")
+    names = [page.filename for page in layout.pages]
+    starts = aligned_page_starts(markdown, preview, names)
+    if [name for _, name in starts] != names or not starts or starts[0][0] != 0:
+        raise ValueError("PPT 预览页与版面不一致")
+    rows = {pos: row for row, pos in enumerate(
+        accumulate(map(len, markdown_lines(markdown, keepends=True)), initial=0),
+    )}
+    return [rows[pos] for pos, _ in starts]
+
+
 def _build_positioned(markdown: str, doc_dir: Path, layout: PptLayout) -> Any:
     """版面定位渲染：画布按 sidecar 尺寸，逐页按 bbox 摆区域；某页无可用区域 →
     该页退竖排（按 document.md 对应页），返回 Presentation。任一异常向上抛，由
@@ -688,13 +731,16 @@ def _build_positioned(markdown: str, doc_dir: Path, layout: PptLayout) -> Any:
     prs, markdown = _new_presentation(cw, ch, markdown)
     blank = prs.slide_layouts[6]
     env: dict[str, object] = {}
-    block_pages = _split_pages(markdown, env)  # 供空页回退
+    block_pages: list[str] | None = None
     for i, page in enumerate(layout.pages):
         slide = prs.slides.add_slide(blank)
         rendered = _render_positioned_page(
             slide, page, layout.slide_size_emu, doc_dir,
         )
-        if rendered == 0 and i < len(block_pages):  # 该页无可用区域 → 退竖排
+        if rendered == 0:
+            if block_pages is None:
+                starts = _physical_starts(markdown, doc_dir, layout)
+                block_pages = _split_pages(markdown, env, starts=starts)
             title, blocks = _parse_page(block_pages[i], env)
             _render_slide(slide, title, blocks, doc_dir)
     if not layout.pages:

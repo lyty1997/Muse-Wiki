@@ -114,7 +114,9 @@ class CodeRestoreConfigRequest(BaseModel):
     """AGE-8 IDE 代码模式配置（请求级覆盖）"""
 
     enable: bool | None = None
-    output_files_dir: str | None = None
+    output_files_dir: str | None = Field(
+        default=None, description="历史兼容字段，代码文件固定输出到 files/。",
+    )
     secondary_column_ocr: bool | None = None
     secondary_column_ocr_scale: int | None = None
     secondary_column_ocr_padding_px: int | None = None

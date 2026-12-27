@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+import { runPlatformProbe } from '../modules/docrestore-platform/src/DocRestorePlatformModule';
 
 import {
   platformCapabilitySchema,
@@ -9,7 +11,30 @@ import {
   probeResultSchema,
 } from '../modules/docrestore-platform/src/contracts';
 
+const probe = vi.hoisted(() => vi.fn());
+
+vi.mock('expo', () => ({
+  requireNativeModule: () => ({ runPlatformProbe: probe }),
+}));
+
 describe('native probe contract', () => {
+  it('binds concurrent replies to the requested capabilities', async () => {
+    const payload = {
+      schemaVersion: 1,
+      capability: 'nsd',
+      status: 'supported',
+      code: 'ok',
+      apiLevel: 36,
+      targetSdk: 36,
+      cleanup: 'complete',
+    };
+    probe.mockResolvedValue(payload);
+    await Promise.all([
+      expect(runPlatformProbe('nsd')).resolves.toEqual(payload),
+      expect(runPlatformProbe('wifi_network')).rejects.toThrow('请求能力'),
+    ]);
+  });
+
   it('accepts the complete frozen capability set', () => {
     expect(platformCapabilitySchema.options).toHaveLength(12);
     expect(platformCapabilitySchema.options).toContain('tls13_mtls');
@@ -62,6 +87,14 @@ describe('native probe contract', () => {
       targetSdk: 36,
     };
 
+    expect(() =>
+      probeResultSchema.parse({
+        ...baseResult,
+        status: 'blocked',
+        code: 'cleanup_failed',
+        cleanup: 'complete',
+      }),
+    ).toThrow();
     expect(() =>
       probeResultSchema.parse({
         ...baseResult,

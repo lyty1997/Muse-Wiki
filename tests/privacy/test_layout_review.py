@@ -34,7 +34,8 @@ def test_review_requires_private_directory_and_rejects_overwrite(
     tmp_path: Path,
 ) -> None:
     directory = tmp_path / "review"
-    directory.mkdir(mode=0o755)
+    directory.mkdir()
+    directory.chmod(0o755)  # 覆盖调用者的 umask，明确构造权限过宽的反例。
     path = directory / "items.json"
     with pytest.raises(LayoutReviewError):
         LayoutReviewSession("plan", path)

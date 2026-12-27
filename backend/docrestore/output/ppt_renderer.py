@@ -31,10 +31,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from docrestore.models import MergedDocument, PageOCR, Region
-from docrestore.output.markdown_refs import PageImageLabels
 from docrestore.output.renderer import PageReferences, Renderer
 from docrestore.pipeline.config import OutputConfig
-from docrestore.processing.dedup import rewrite_image_refs_to_ocr_dir
+from docrestore.processing.dedup import PageImageBinding
 
 #: 页间分隔：markdown 分隔线（前后空行由 Renderer 统一清理）
 _PAGE_SEPARATOR = "\n\n---\n\n"
@@ -70,16 +69,17 @@ async def render_ppt_document(
         )
         raise ValueError(msg)
     sections: list[str] = []
-    labels = PageImageLabels()
+    binding = PageImageBinding()
+    references = references or PageReferences(private=False)
     all_regions: list[Region] = []
     for i, page in enumerate(pages):
-        name = references.register(page)[0] if references else page.image_path.name
+        name, directory = references.register(page)
         marker = f"<!-- page: {name} -->"
-        body = (
-            bodies[i] if bodies is not None
-            else rewrite_image_refs_to_ocr_dir(page)
-        ).strip()
-        sections.append(f"{marker}\n{labels.bind(body)}")
+        body = binding.bind(
+            page, directory, prepared=bodies[i] if bodies is not None else None,
+        )
+        # 行首缩进决定代码语义，前导空行也参与来源行定位。
+        sections.append(f"{marker}\n{body}")
         all_regions.extend(page.regions)
 
     document = MergedDocument(

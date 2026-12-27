@@ -88,7 +88,8 @@ def _lookup(
         return source, None
     try:
         record = _PageCache.model_validate_json(marker.read_bytes(), strict=True)
-        if record.input_sha256 == source and record.fingerprint == fingerprint:
+        if (record.has_eos and record.input_sha256 == source
+                and record.fingerprint == fingerprint):
             body = result.read_bytes()
             if (body.strip()
                     and hashlib.sha256(body).hexdigest() == record.result_sha256
@@ -111,11 +112,22 @@ def _lookup(
     return source, None
 
 
-def _commit_cache(page: PageOCR, source: str | None, fingerprint: str) -> None:
-    """只为本轮推理的输入和响应签发记录，不能把旧磁盘正文登记为本轮结果。"""
+def _verified_input(page: PageOCR, source: str | None) -> str:
+    """核对请求前、worker 解码时及本次检查时的输入摘要。"""
     if (source is None or page.ocr_input_sha256 != source
             or source != _input_digest(page.image_path)):
         raise RuntimeError("DeepSeek OCR 输入在识别期间不可用或发生变化")
+    return source
+
+
+def _require_completion(item: dict[str, object]) -> None:
+    if item.get("finish_reason") != "stop" or item.get("has_eos", True) is not True:
+        raise RuntimeError("DeepSeek OCR 响应缺少正常结束证据")
+
+
+def _commit_cache(page: PageOCR, source: str | None, fingerprint: str) -> None:
+    """只为本轮推理的输入和响应签发记录，不能把旧磁盘正文登记为本轮结果。"""
+    source = _verified_input(page, source)
     directory = page.output_dir
     if directory is None or directory.is_symlink() or not page.raw_text.strip():
         return
@@ -309,6 +321,8 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
         config = self._build_init_cmd()
         config.update(
             worker_input="sha256",
+            completion="stop",
+            grounding="one-block-per-tag",
             enable_column_filter=self._config.enable_column_filter,
             column_filter_min_sidebar=self._config.column_filter_min_sidebar,
         )
@@ -403,10 +417,6 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
                 pending, output_dir, batch_size,
                 on_progress, completed, total,
             )
-            for path, page in processed.items():
-                await finish_before_cancel(asyncio.to_thread(
-                    _commit_cache, page, sources[path], fingerprint,
-                ))
             results.update(processed)
 
         # 不静默丢页：每张输入图都必须有结果，否则返回的页列比输入短、下游索引
@@ -422,6 +432,13 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
                 ),
             )
             raise RuntimeError(msg)
+        # 任一页来源错误都要在第一份清单提交前暴露。逐页提交时仍复查输入。
+        for path in pending:
+            await asyncio.to_thread(_verified_input, results[path], sources[path])
+        for path in pending:
+            await finish_before_cancel(asyncio.to_thread(
+                _commit_cache, results[path], sources[path], fingerprint,
+            ))
         return [results[p] for p in image_paths]
 
     async def _send_ocr_batch_with_oom_retry(
@@ -583,7 +600,11 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
 
         if expected_sha256 is not None and resp.get("input_sha256") != expected_sha256:
             raise OCRInputMismatch("缺口重识别与首遍输入不一致")
-        return str(resp.get("raw_text", ""))
+        _require_completion(resp)
+        text = resp.get("raw_text")
+        if not isinstance(text, str):
+            raise TypeError("重识别结果必须为文本")
+        return text
 
     def _parse_single_result(
         self,
@@ -605,7 +626,7 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
             int(image_size_raw[0]),
             int(image_size_raw[1]),
         )
-        has_eos = bool(item.get("has_eos", True))
+        _require_completion(item)
         regions = self._parse_regions(item.get("regions", []), ocr_dir)
 
         return PageOCR(
@@ -616,7 +637,7 @@ class DeepSeekOCR2Engine(WorkerBackedOCREngine):
             crop_sha256=worker_crops(item.get("crop_sha256")),
             output_dir=ocr_dir,
             ocr_input_sha256=source,
-            has_eos=has_eos,
+            has_eos=True,
         )
 
     @staticmethod

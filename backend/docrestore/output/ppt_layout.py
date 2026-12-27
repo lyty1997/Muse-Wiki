@@ -28,10 +28,12 @@ PPT 版面定位导出（Epic D Phase-2b）的位置真相源：``_ppt_pipeline`
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from docrestore.models import LayoutRegion
+from docrestore.output.doc_meta_sidecar import entity_check_notice_end
 from docrestore.output.sidecar_common import (
     as_int_pair,
     as_int_quad,
@@ -298,12 +300,42 @@ def from_dict(data: object) -> PptLayout | None:
 # ── 磁盘 I/O（同步；async 调用方用 asyncio.to_thread 包裹）─────
 
 
+def layout_source_hash(body: str) -> str:
+    """独立检查提示按单独一页输出，区域只定位其后的正文。"""
+    end = entity_check_notice_end(body)
+    if end is not None:
+        body = body[end:].lstrip("\r\n")
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def current_layout_data(
+    directory: Path, body: str | None = None,
+) -> dict[str, object] | None:
+    """旧版未绑定稿保留兼容性。已绑定稿只允许同一版正文使用该几何。"""
+    data = load_json_sidecar(directory / PPT_LAYOUT_FILENAME)
+    if not isinstance(data, dict):
+        return None
+    if "document_sha256" in data:
+        if body is None:
+            try:
+                body = (directory / "document.md").read_bytes().decode()
+            except (OSError, UnicodeError):
+                return None
+        if data.pop("document_sha256") != layout_source_hash(body):
+            return None
+    return data
+
+
 def write_ppt_layout(output_dir: Path, layout: PptLayout) -> Path:
     """把 ``PptLayout`` 写到 ``output_dir/.ppt_layout.json``，返回路径。"""
-    return write_json_sidecar(output_dir / PPT_LAYOUT_FILENAME, to_dict(layout))
+    data = to_dict(layout)
+    body = output_dir / "document.md"
+    if body.is_file():
+        data["document_sha256"] = layout_source_hash(body.read_bytes().decode())
+    return write_json_sidecar(output_dir / PPT_LAYOUT_FILENAME, data)
 
 
 def load_ppt_layout(output_dir: Path) -> PptLayout | None:
     """读 ``output_dir/.ppt_layout.json`` → ``PptLayout``；缺失/损坏 → None。"""
-    data = load_json_sidecar(output_dir / PPT_LAYOUT_FILENAME)
+    data = current_layout_data(output_dir)
     return None if data is None else from_dict(data)

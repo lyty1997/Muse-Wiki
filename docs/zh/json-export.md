@@ -77,6 +77,7 @@ SPDX-License-Identifier: Apache-2.0
    保留内部空行并归起始页，后续正文用最新页界。公式中的插图或表格写法属于公式，
    不加入图片清单或生成表格块。无页标记时没有直接页归属，仍可能有几何匹配结果。
 2. **几何层** ← 按模式选 `.layout.json`（doc）或 `.ppt_layout.json`（ppt）：逐页 bbox + label + raw文字/content + image_ref + image_size。
+   PPT 已登记的正文摘要与本稿不符时仍保留 PPT 模式，省略旧版面及其块几何。内部摘要不随 JSON 导出。
 3. **语义层** ← `.doc_meta.json`（§7）：gaps + redaction_summary + warnings。
 
 每个内容块按 §6 匹配几何。`pages` 从几何层逐页汇总，`assets` 取正文引用。

@@ -347,6 +347,63 @@ async def test_legacy_edit_with_no_remaining_markers_keeps_exact_download(
     assert sidecar.read_text() == result.output_path.read_text() == edited
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_ppt_layout_tracks_published_body(
+    tmp_path: Path, *, legacy: bool,
+) -> None:
+    """交付与保存共用目录，失败和原样保存仍可定位，改稿后不能再读旧区域。"""
+    from docrestore.output.ppt_layout import (
+        PptLayout, PptLayoutPage, PptLayoutRegion, to_dict, write_ppt_layout,
+    )
+
+    presentation = pytest.importorskip("pptx").Presentation
+    fx = fixture_task(tmp_path)
+    fx.task.ppt = PowerPointRestoreConfig(enable=True)
+    root, tid = fx.sample.result.parent, fx.task.task_id
+    first, second = "版本甲", "版本乙\n\n---\n\n第二页"
+    assert await fx.manager.update_result_markdown(tid, 0, first) is None
+    layout = PptLayout((9144000, 6858000), [PptLayoutPage(
+        "slide.png", (800, 600),
+        [PptLayoutRegion((0, 0, 800, 200), "paragraph_title", first)],
+    )])
+    path = write_ppt_layout(root, layout)
+    if legacy:
+        path.write_text(json.dumps(to_dict(layout)))
+
+    async def exported(text: str, pages: int) -> None:
+        with patch.object(routes, "_get_manager", return_value=fx.manager):
+            reply = await routes.download_task_result(tid, formats="pptx,json")
+        with zipfile.ZipFile(io.BytesIO(bytes(reply.body))) as archive:
+            payload = json.loads(archive.read("document.json"))
+            assert payload["document"]["markdown"].strip() == text
+            assert payload["mode"] == "ppt"
+            slides = presentation(io.BytesIO(archive.read("document.pptx"))).slides
+            contents = [
+                "\n".join(s.text for s in slide.shapes if s.has_text_frame)
+                for slide in slides
+            ]
+            assert len(contents) == pages
+            for title, actual in zip(text.split("\n\n---\n\n"), contents, strict=True):
+                assert title in actual
+            assert ("layout" in payload) is (pages == 1)
+
+    await exported(first, 1)
+    assert await fx.manager.update_result_markdown(tid, 0, first) is None
+    with (
+        patch.object(
+            fx.manager.storage, "put_with_sidecar", side_effect=FileExistsError,
+        ),
+        pytest.raises(FileExistsError),
+    ):
+        await fx.manager.update_result_markdown(tid, 0, second)
+    await exported(first, 1)
+    assert await fx.manager.update_result_markdown(tid, 0, second) is None
+    await exported(second, 2)
+    await exported(second, 2)
+    assert await fx.manager.update_result_markdown(tid, 0, first) is None
+    await exported(first, 1)
+
+
 async def test_edit_failure_preserves_published_pair(tmp_path: Path) -> None:
     fx = fixture_task(tmp_path)
     path = fx.sample.result

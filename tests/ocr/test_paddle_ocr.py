@@ -1244,7 +1244,7 @@ async def test_timeout_restart_emits_starting_then_ready(
         patch.object(engine, "_resync_if_needed", new=AsyncMock()),
         patch.object(engine, "shutdown", shutdown),
         patch.object(engine, "initialize", initialize),
-        patch.object(engine, "_send_ocr_cmd", send),
+        patch.object(engine, "_send_command_unprotected", send),
         patch.object(
             engine,
             "_sample_layout_colors",

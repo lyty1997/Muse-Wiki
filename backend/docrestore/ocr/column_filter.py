@@ -15,11 +15,12 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 import re
 from dataclasses import dataclass
+from itertools import groupby
 
+from docrestore.ocr.grounding import GROUNDING_TAG, grounding_boxes
 from docrestore.pipeline.config import ColumnFilterThresholds
 from docrestore.privacy.sanitization import opaque_text_metadata
 
@@ -46,13 +47,13 @@ class GroundingRegion:
     y2: int
     text: str  # grounding 后跟的文本内容
     raw_block: str  # 原始 grounding 块（含标签，用于重建）
+    tag_start: int | None = None  # 同一标签的原文位置，不能按标签内容去重
+    missing_box: bool = False
 
 
 # grounding 块正则：匹配 <|ref|>...<|/ref|><|det|>...<|/det|> 及其后续文本
 _GROUNDING_BLOCK_RE = re.compile(
-    r"(<\|ref\|>(.*?)<\|/ref\|>"
-    r"<\|det\|>(.*?)<\|/det\|>)"
-    r"\n(.*?)(?=\n<\|ref\||$)",
+    "(" + GROUNDING_TAG.pattern + r")(.*?)(?=<\|ref\||$)",
     re.DOTALL,
 )
 
@@ -97,9 +98,8 @@ class ColumnFilter:
             coords_str = m.group(3)
             text_after = m.group(4).strip()
 
-            try:
-                coords_list = ast.literal_eval(coords_str)
-            except (ValueError, SyntaxError):
+            coords_list = grounding_boxes(coords_str)
+            if None in coords_list:
                 logger.warning(
                     "grounding 坐标解析失败: %s",
                     (
@@ -108,7 +108,6 @@ class ColumnFilter:
                         else coords_str[:50]
                     ),
                 )
-                continue
 
             # 完整的原始块 = grounding 标签 + 换行 + 后续文本
             raw_block = (
@@ -118,14 +117,9 @@ class ColumnFilter:
             )
 
             for coords in coords_list:
-                if len(coords) != 4:
+                if coords is None and label != "image":
                     continue
-                x1, y1, x2, y2 = (
-                    int(coords[0]),
-                    int(coords[1]),
-                    int(coords[2]),
-                    int(coords[3]),
-                )
+                x1, y1, x2, y2 = coords or (0, 0, 0, 0)
                 regions.append(
                     GroundingRegion(
                         label=label,
@@ -135,6 +129,9 @@ class ColumnFilter:
                         y2=y2,
                         text=text_after,
                         raw_block=raw_block,
+                        tag_start=m.start(),
+                        # 无面积的图与畸形框同样缺少可用于侧栏归属的位置。
+                        missing_box=label == "image" and (x1 >= x2 or y1 >= y2),
                     )
                 )
 
@@ -150,7 +147,7 @@ class ColumnFilter:
         """
         return [
             r for r in regions
-            if r.y1 >= self._t.chrome_y_threshold
+            if not r.missing_box and r.y1 >= self._t.chrome_y_threshold
         ]
 
     @staticmethod
@@ -304,6 +301,9 @@ class ColumnFilter:
         t = self._t
         content: list[GroundingRegion] = []
         for r in regions:
+            if r.missing_box:
+                content.append(r)
+                continue
             # 左栏过滤
             if (
                 boundaries.left_boundary > 0
@@ -325,12 +325,21 @@ class ColumnFilter:
     ) -> str:
         """从正文区域重建 result_ori.mmd 格式的文本。
 
-        保留 grounding 标签格式，后续 _parse_grounding / _replace_grounding_tags
-        无需修改。
+        同一原始标签的框只重建一次，不按文字或坐标合并不同位置的标签。
         """
-        return "\n".join(
-            r.raw_block for r in content_regions
-        )
+        blocks: list[str] = []
+        for group, items in groupby(content_regions, key=lambda r: r.tag_start):
+            if group is None:
+                blocks.extend(r.raw_block for r in items)
+                continue
+            regions = list(items)
+            boxes = [
+                [] if r.missing_box else [r.x1, r.y1, r.x2, r.y2] for r in regions
+            ]
+            tag = f"<|ref|>{regions[0].label}<|/ref|><|det|>{boxes}<|/det|>"
+            caption = regions[0].text
+            blocks.append(f"{tag}\n{caption}" if caption else tag)
+        return "\n".join(blocks)
 
     def needs_reocr(
         self,

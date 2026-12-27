@@ -117,7 +117,7 @@ class TestLocalLLMRefinerFillGap:
             return_value=mock_resp,
         ):
             filled = await refiner.fill_gap(
-                gap, "当前页 OCR 文本",
+                gap, "当前页 OCR 文本\n补充的缺失内容段落。",
             )
 
         assert filled == "补充的缺失内容段落。"

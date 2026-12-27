@@ -12,6 +12,29 @@ import org.junit.Test
 
 class WorkManagerProbeLifecycleTest {
   @Test
+  fun `interrupted enqueue permits a blocking cancellation before restoring the flag`() {
+    try {
+      val outcome = runWorkManagerProbeLifecycle(
+        workName = WORK_NAME,
+        timeoutSeconds = 1,
+        enqueue = {
+          Thread.currentThread().interrupt()
+          CompletableFuture<Unit>()
+        },
+        cancel = {
+          Thread.sleep(1)
+          CompletableFuture.completedFuture(Unit)
+        },
+      )
+      assertEquals(WorkManagerEnqueueOutcome.REJECTED, outcome.enqueue)
+      assertEquals(WorkManagerCleanupOutcome.COMPLETE, outcome.cleanup)
+      assertTrue(Thread.currentThread().isInterrupted)
+    } finally {
+      Thread.interrupted()
+    }
+  }
+
+  @Test
   fun `successful enqueue is cancelled with the same unique name`() {
     val enqueuedNames = mutableListOf<String>()
     val cancelledNames = mutableListOf<String>()

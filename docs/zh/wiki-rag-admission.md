@@ -231,7 +231,8 @@ A1b 定义清单的共同判定，A2t、A2d、A2c 和 D2 在发布前调用。�
 
 **工作台请求。** `POST /staged-documents/{id}/comparison` 只比较待选清单。
 录入请求与之共用 `library_id`、`snapshot`、`policy_hash`、`policy_version`、`state_version`、
-必填的 `retained_ids` 和 `collections`（集合 ID、预期版本）。空集合新建未分类来源，追加时
+必填的 `retained_ids` 和 `collections`（集合 ID、预期版本）。集合版本为 1 到 2⁶³−1 的整数，
+超界请求在比较和录入时均返回 422，可存储但不匹配的版本返回 409。空集合新建未分类来源，追加时
 保留已有分类并添加明确选中的集合。`intent` 为 `new` 或 `append`，追加还要 `source_id` 与
 `expected_revision_id`。单击确认提交 `confirmed=true` 和服务端提示的同文摘要
 `acknowledged_hashes`，不默认代为确认。追加相同内容只复用当前版，另存始终独立创建。
@@ -429,6 +430,9 @@ python -m docrestore.library.maintenance restore --db-root /db --library-root /l
 工具独占实例，在数据库根内为本次恢复建立隔离副本。先核对完整备份和原服务检查点，
 再重放至独立终点，移除被删和只剩失效旧版的来源。新对象只按仍有效的引用逐项复制到
 `restored/<generation>/objects`，逐一验证固定块和锚点。未接入的全文和建议队列不重放。
+备份时仍在停读或清理的来源，以及恢复时重放的删除决定，均在正式副本中完成清理。
+删除回执保留已核实的共享份数，仅对尚未结算的对象按来源和摘要去重，补计副本中仍由
+其他正式来源持有的对象。同批停读的来源之间不互计，临时引用不计入副本。
 两次校验都在同一个事务视图内按修订、单元、位置和锚点序号顺序读取各表，逐组核对
 归属、连续性、字节范围、材料角色与摘要。缺组、余组或父子错位均须拒绝。校验不依赖
 新增索引，旧备份通过首轮核对后只在隔离副本补建反查索引，原备份字节保持不变。

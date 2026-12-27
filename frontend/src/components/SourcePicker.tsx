@@ -16,17 +16,20 @@
  *   · 选文件 → 调 /sources/server 创建符号链接目录，返回该目录作为 imageDir
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { browseDirs, getCropImageUrl, stageServerSources } from "../api/client";
 import type { DirEntry } from "../api/schemas";
-import { classifySelection, isPdfFilename, type SelectionKind } from "../features/task/fileKind";
+import { classifySelection, fileKind, type SelectionKind } from "../features/task/fileKind";
 import { useTranslation } from "../i18n";
 import { FileUploader } from "./FileUploader";
 
 type SourceTab = "local" | "server";
 
 interface SourcePickerProps {
+  /** 已确认来源与提交目录由任务表单统一持有。 */
+  readonly confirmedDir: string;
+  readonly onReset: () => void;
   /** 选定后回调，传入可直接用于 create_task 的 image_dir */
   readonly onComplete: (imageDir: string, kind: SelectionKind) => void;
   /** 外部传入的禁用开关（如任务提交中） */
@@ -43,6 +46,8 @@ function formatSize(bytes: number | null | undefined): string {
 const IMAGE_COUNT_CAP = 9999;
 
 export function SourcePicker({
+  confirmedDir,
+  onReset,
   onComplete,
   disabled,
 }: SourcePickerProps): React.JSX.Element {
@@ -58,39 +63,51 @@ export function SourcePicker({
   const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
   const [staging, setStaging] = useState(false);
   const [stageError, setStageError] = useState<string | undefined>();
-  const [confirmedDir, setConfirmedDir] = useState<string | undefined>();
+  const request = useRef(0);
   const [pathInput, setPathInput] = useState("");
   /* 最近点选的图片文件名：右侧渲染预览，让用户知道选的是哪张照片 */
   const [previewFile, setPreviewFile] = useState<string | undefined>();
 
+  useEffect(() => () => { request.current += 1; }, []);
+  const invalidateSelection = useCallback((): void => {
+    request.current += 1;
+    setStaging(false);
+    setStageError(undefined);
+    setSelectedFiles(new Set());
+    setPreviewFile(undefined);
+  }, []);
+
   const navigate = useCallback(
     async (path?: string): Promise<void> => {
+      invalidateSelection();
+      const navigation = request.current;
       setLoading(true);
       setBrowseError(undefined);
-      setSelectedFiles(new Set());
-      setPreviewFile(undefined);
       try {
         const resp = await browseDirs(path, true);
+        if (navigation !== request.current) return;
         setCurrentPath(resp.path);
         setParentPath(resp.parent ?? undefined);
         setEntries(resp.entries);
       } catch (error_: unknown) {
+        if (navigation !== request.current) return;
         setBrowseError(
           error_ instanceof Error ? error_.message : t("sourcePicker.browseError"),
         );
       } finally {
-        setLoading(false);
+        if (navigation === request.current) setLoading(false);
       }
     },
-    [t],
+    [invalidateSelection, t],
   );
 
   /* 首次进入服务器 Tab 时才加载，避免 local 用户也发请求 */
+  const browseRoot = useEffectEvent((): void => { void navigate(); });
   useEffect(() => {
-    if (tab === "server" && currentPath === "" && confirmedDir === undefined) {
-      void navigate();
+    if (tab === "server" && currentPath === "" && confirmedDir === "") {
+      browseRoot();
     }
-  }, [tab, currentPath, confirmedDir, navigate]);
+  }, [tab, currentPath, confirmedDir]);
 
   const toggleSelect = (name: string): void => {
     // 无论勾选还是取消，都把刚操作的图渲染到预览栏（所见即所点）
@@ -106,18 +123,14 @@ export function SourcePicker({
     });
   };
 
-  const confirmSource = useCallback((dir: string, kind: SelectionKind): void => {
-    setConfirmedDir(dir);
-    onComplete(dir, kind);
-  }, [onComplete]);
-
   const handleUseThisDir = (): void => {
     const files = entries.filter((entry) => !entry.is_dir).map((entry) => entry.name);
-    confirmSource(currentPath, classifySelection(files));
+    onComplete(currentPath, classifySelection(files));
   };
 
   const handleUseSelectedFiles = async (): Promise<void> => {
-    if (selectedFiles.size === 0) return;
+    if (selectedFiles.size === 0 || staging || loading) return;
+    const registration = ++request.current;
     const paths = [...selectedFiles].map(
       (name) => `${currentPath}/${name}`,
     );
@@ -125,13 +138,15 @@ export function SourcePicker({
     setStageError(undefined);
     try {
       const resp = await stageServerSources(paths);
-      confirmSource(resp.image_dir, classifySelection([...selectedFiles]));
+      if (registration !== request.current) return;
+      onComplete(resp.image_dir, classifySelection([...selectedFiles]));
     } catch (error_: unknown) {
+      if (registration !== request.current) return;
       setStageError(
         error_ instanceof Error ? error_.message : t("sourcePicker.stageError"),
       );
     } finally {
-      setStaging(false);
+      if (registration === request.current) setStaging(false);
     }
   };
 
@@ -142,13 +157,12 @@ export function SourcePicker({
   };
 
   const handleReset = (): void => {
-    setConfirmedDir(undefined);
-    setSelectedFiles(new Set());
-    setStageError(undefined);
+    invalidateSelection();
+    onReset();
   };
 
   /* 已确认态：显示已选结果 + 重置按钮 */
-  if (confirmedDir !== undefined) {
+  if (confirmedDir !== "") {
     return (
       <div className="source-picker source-picker-confirmed">
         <p className="source-picker-confirm-text">
@@ -176,6 +190,9 @@ export function SourcePicker({
           aria-selected={tab === "local"}
           className={`source-tab-btn${tab === "local" ? " active" : ""}`}
           onClick={() => {
+            if (tab === "local") return;
+            invalidateSelection();
+            setLoading(false);
             setTab("local");
           }}
           disabled={disabled}
@@ -200,7 +217,7 @@ export function SourcePicker({
       {tab === "local" && (
         <div className="source-tab-panel">
           <FileUploader
-            onComplete={confirmSource}
+            onComplete={onComplete}
             disabled={disabled}
           />
         </div>
@@ -231,13 +248,13 @@ export function SourcePicker({
                 }
               }}
               placeholder={t("sourcePicker.pathPlaceholder")}
-              disabled={disabled || loading}
+              disabled={disabled || loading || staging}
             />
             <button
               type="button"
               className="btn-source-jump"
               onClick={handleJumpPath}
-              disabled={disabled || loading || pathInput.trim() === ""}
+              disabled={disabled || loading || staging || pathInput.trim() === ""}
             >
               {t("sourcePicker.goPath")}
             </button>
@@ -261,7 +278,7 @@ export function SourcePicker({
                     onClick={() => {
                       void navigate(parentPath);
                     }}
-                    disabled={disabled}
+                    disabled={disabled || staging}
                   >
                     {t("sourcePicker.parentDir")}
                   </button>
@@ -282,7 +299,7 @@ export function SourcePicker({
                       onClick={() => {
                         void navigate(`${currentPath}/${entry.name}`);
                       }}
-                      disabled={disabled}
+                      disabled={disabled || staging}
                     >
                       <span className="server-entry-name">
                         {`📁 ${entry.name}/`}
@@ -313,13 +330,13 @@ export function SourcePicker({
                         onChange={() => {
                           toggleSelect(entry.name);
                         }}
-                        disabled={disabled}
+                        disabled={disabled || staging}
                         aria-label={t("sourcePicker.fileCheckboxAria", {
                           name: entry.name,
                         })}
                       />
                       <span className="server-entry-name">
-                        {`${isPdfFilename(entry.name) ? "📄" : "🖼"} ${entry.name}`}
+                        {`${fileKind(entry.name) === "image" ? "🖼" : "📄"} ${entry.name}`}
                       </span>
                       {entry.size_bytes !== null && entry.size_bytes !== undefined && (
                         <span className="server-entry-size">
@@ -335,18 +352,18 @@ export function SourcePicker({
             )}
           </div>
 
-          {/* 点选文件的实时预览：图片渲缩略图；PDF 不能 <img>，用图标占位 */}
+          {/* 只有图片可从原图接口预览。 */}
           {previewFile !== undefined && (
             <div className="server-picker-preview">
-              {isPdfFilename(previewFile) ? (
-                <span className="server-picker-preview-pdf" aria-hidden="true">
-                  📄
-                </span>
-              ) : (
+              {fileKind(previewFile) === "image" ? (
                 <img
                   src={getCropImageUrl(currentPath, previewFile)}
                   alt={previewFile}
                 />
+              ) : (
+                <span className="server-picker-preview-pdf" aria-hidden="true">
+                  📄
+                </span>
               )}
               <span className="server-picker-preview-name">{previewFile}</span>
             </div>
@@ -362,7 +379,7 @@ export function SourcePicker({
               type="button"
               className="btn-source-use-dir"
               onClick={handleUseThisDir}
-              disabled={disabled || loading || currentPath === ""}
+              disabled={disabled || loading || staging || browseError !== undefined || currentPath === ""}
             >
               {t("sourcePicker.useThisDir")}
             </button>

@@ -588,7 +588,10 @@ def render_pdf_to_dir(
         if cancelled is not None and cancelled.is_set():
             raise CancelledError
 
-    with _PDFIUM_LOCK:
+    # 排队期间也要观察调用方取消，不能等前一份长文档渲染完才退出。
+    while not _PDFIUM_LOCK.acquire(timeout=0.05):
+        check_cancelled()
+    try:
         result = _render_pdf(
             pdf_path, out_dir, cfg, name_prefix, page_word,
             preserve_inputs, check_cancelled,
@@ -599,6 +602,8 @@ def render_pdf_to_dir(
             if _input_layout(root, alternate_dir, name_prefix.removesuffix("_")):
                 _record_legacy_layout(alternate_dir, name_prefix, page_word, result)
         return result
+    finally:
+        _PDFIUM_LOCK.release()
 
 
 def _render_pdf(

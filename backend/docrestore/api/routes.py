@@ -1843,10 +1843,7 @@ async def _create_task_with_reserved_source(
         bg.cancel()
         raise
     logger.info("后台任务已启动，准备返回响应")
-    return TaskResponse(
-        task_id=task.task_id,
-        status=task.status.value,
-    )
+    return _build_task_response(task.task_id)
 
 
 @router.get("/tasks/{task_id}", response_model=TaskResponse)

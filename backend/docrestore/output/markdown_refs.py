@@ -603,7 +603,9 @@ class _SourceRows:
         self.starts = [0, *(m.end() for m in _NEWLINE.finditer(text))]
         self.cursor = 0
 
-    def definitions(self, blocks: list[Token]) -> Iterator[tuple[int, re.Match[str]]]:
+    def definitions(
+        self, blocks: list[Token],
+    ) -> Iterator[tuple[int, str, re.Match[str]]]:
         """标签从语法确定的列开始，原文还包含行首 BOM、容器前缀和 CRLF。"""
         for token in blocks:
             if token.type == "definition" and token.map:
@@ -614,7 +616,7 @@ class _SourceRows:
                 match = _DEFINITION_LABEL.match(self.text, start)
                 if match is None:
                     raise ValueError("无法定位插图引用定义")
-                yield row, match
+                yield row, token.meta["id"], match
 
     def align(self, row: int, line: str, cell: bool) -> int | None:
         if row >= len(self.rows) or not (fragment := line.strip()):
@@ -779,10 +781,180 @@ def literal_ranges(
             cursor = end
 
 
-def definition_delimiters(text: str) -> Iterator[int]:
-    """返回实际引用定义的 ]: 起点，避免把同一行前面的脚注标号当作定义。"""
-    for _, label in _SourceRows(text).definitions(_READING.parse(text)):
-        yield label.end() - 1
+# 和实际复制使用同一组源引用，保护路径和定界符，保留可编辑的替代文字。
+_CROP_PATH = r"(?P<raw>images/\d+\.(?P<ext>\w+))"
+_MD_TARGET = r"(?P<target>(?:(?P<stem>[^/)\r\n<>]+)_OCR/)?" + _CROP_PATH + r")"
+# 原文换行后仍有引用块前缀。这里只定位候选，实际目标由 Markdown 解析器核定。
+_GAP = r"[ \t\f]*+(?:[\r\n][ \t\f>]*+)*+"
+_REFERENCE_IMAGE_RE = re.compile(
+    r"\]:" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|$)",
+)
+_HTML_IMAGE_RE = re.compile(
+    r"(?<![\w:-])src" + _GAP + "=" + _GAP + r"""(?P<quote>["'])?"""
+    + r"(?(quote)" + _GAP + ")"
+    + r"(?P<target>(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
+    + _CROP_PATH + r")(?(quote)" + _GAP + r"(?P=quote)|(?=[\s/>]|$))", re.IGNORECASE,
+)
+_OCR_LINK_TARGET = re.compile(
+    r"\]\(" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|\))\)?",
+)
+
+
+def _reference_crops(text: str, start: int = 0) -> Iterator[tuple[str, re.Match[str]]]:
+    """目录名可含空格和方括号，只在真正的定义起点匹配，避免吞掉后续目标。"""
+    if _REFERENCE_IMAGE_RE.search(text, start) is None:
+        return
+    for _, label, token in _SourceRows(text).definitions(_READING.parse(text)):
+        pos = token.end() - 1
+        if pos >= start and (match := _REFERENCE_IMAGE_RE.match(text, pos)):
+            yield label, match
+
+
+def crop_candidates(
+    text: str, start: int = 0, *, definitions: Iterable[re.Match[str]] | None = None,
+) -> Iterator[re.Match[str]]:
+    """原始请求和渲染共用目标边界。校验请求时还需检查尚未确认的回复。"""
+    if definitions is None:
+        definitions = (m for _, m in _reference_crops(text, start))
+    return merge(
+        _OCR_LINK_TARGET.finditer(text, start), _HTML_IMAGE_RE.finditer(text, start),
+        definitions, key=lambda m: m.start(),
+    )
+
+
+class PageProjection:
+    """整篇语法在去页标的正文上判定。改写图片和隐私检查区间仍以原稿为准。"""
+
+    def __init__(self, text: str, names: Collection[str]) -> None:
+        self.starts: list[tuple[int, str]] = []
+        self._cuts: list[int] = []
+        self._shifts = [0]
+        parts = []
+        cursor = offset = 0
+        for marker in iter_page_markers(text, names):
+            parts.append(text[cursor:marker.start()])
+            offset += marker.start() - cursor
+            self.starts.append((offset, marker[1]))
+            newline = _NEWLINE.match(text, marker.end())
+            cursor = newline.end() if newline else marker.end()
+            self._cuts.append(offset)
+            self._shifts.append(cursor - offset)
+        parts.append(text[cursor:])
+        self.body = "".join(parts)
+
+    def original(self, pos: int) -> int:
+        return pos + self._shifts[bisect_right(self._cuts, pos)]
+
+
+class PageSyntax:
+    """在页与页之间延续仍吞入分页空行的块，避免把本页的闭合行当作起始行。"""
+
+    def __init__(self) -> None:
+        self._prefix = ""
+
+    def advance(self, text: str) -> str:
+        """沿用同一 Markdown 块解析器，只携带未闭合叶块的起始行。"""
+        prefix = self._prefix
+        source = prefix + text.removeprefix("\ufeff") + "\n\n"
+        lines = markdown_lines(source, keepends=True)
+        self._prefix = ""
+        for token in reversed(_READING.parse(source)):
+            if token.map and token.nesting == 0:
+                if token.map[1] == len(lines):
+                    self._prefix = lines[token.map[0]]
+                break
+        return prefix
+
+
+@dataclass(frozen=True)
+class CropTarget:
+    match: re.Match[str]
+    directory: str | None
+    label: str
+    start: int
+    end: int
+    left: int
+    right: int
+
+
+class CrossPageCrops:
+    """登记来源时保留原文目标位置。只有成稿语法能判定该处是插图、定义还是示例。"""
+
+    def __init__(self) -> None:
+        self._pages: dict[str, str] = {}
+        self._sources: dict[tuple[re.Pattern[str], str], list[tuple[str, int]]] = {}
+
+    def register(self, body: str, directory: str, *names: str) -> None:
+        self._pages.update((name, directory) for name in names)
+        if "images/" not in body.lower():
+            return
+        rows = _SourceRows(body)
+        # 不用单页解析器排除候选。闭合上页围栏的那一行，独立看也是合法起始行。
+        definitions = _REFERENCE_IMAGE_RE.finditer(body)
+        candidates = crop_candidates(body, definitions=definitions)
+        for match in candidates:
+            if match["stem"] is None:
+                row = bisect_right(rows.starts, match.start("target")) - 1
+                self._sources.setdefault((match.re, match["raw"]), []).append(
+                    (directory, row),
+                )
+
+    def matches(
+        self, text: str, page_names: Collection[str] = (),
+    ) -> Iterator[CropTarget]:
+        """按成稿实际用图筛选，在原文位置核对定义键和目标，普通链接不参与。"""
+        view = PageProjection(text, page_names or self._pages.keys())
+        labels = {m: label for label, m in _reference_crops(view.body)}
+        candidates = crop_candidates(view.body, definitions=labels)
+        rows = _SourceRows(view.body).starts if self._sources else []
+        starts = {self._pages[name]: bisect_right(rows, pos) - 1
+                  for pos, name in view.starts if name in self._pages}
+        for match in rendered_image_matches(view.body, candidates):
+            start, end = match.span("target")
+            label = labels.get(match, "")
+            sources = self._sources.get((match.re, match["target"]), [])
+            directory = None
+            if sources:
+                row = bisect_right(rows, start) - 1
+                # 重叠时两页可以对应同一行，归并保留较早来源的那份原文。
+                directory = next((
+                    key for key, local in sources
+                    if key in starts and starts[key] + local == row
+                ), None)
+                if directory is None:
+                    raise ValueError("无法确定跨页插图的来源行")
+            yield CropTarget(
+                match, directory, label,
+                view.original(start), view.original(end - 1) + 1,
+                view.original(match.start()), view.original(match.end() - 1) + 1,
+            )
+
+    def qualify(self, text: str) -> str:
+        """没有外部来源登记表的独立归并，返回时补全用到的定义目录。"""
+        if not self._sources:
+            return text
+        parts: list[str] = []
+        used = set()
+        cursor = 0
+        for target in self.matches(text):
+            if target.directory is not None:
+                if target.label:
+                    used.add(target.label)
+                parts.extend((text[cursor:target.start], target.directory + "/"))
+                cursor = target.start
+        parts.append(text[cursor:])
+        result = "".join(parts)
+        if not used:
+            return result
+        # 旧渲染调用只收到字符串，无法辨认结构内部的页标。若页标使示例里的
+        # 同名定义生效，给真正使用的定义和引用换名，保留示例和页标原文。
+        view = PageProjection(result, self._pages.keys())
+        legacy = PageProjection(result, ())
+        if view.body == legacy.body:
+            return result
+        labels = PageImageLabels()
+        labels.reserve(legacy.body, used)
+        return labels.bind(result, view=view)
 
 
 class PageImageLabels:
@@ -805,21 +977,37 @@ class PageImageLabels:
                 return alias
             number += 1
 
-    def bind(self, text: str) -> str:
+    def reserve(self, text: str, labels: set[str]) -> None:
+        """登记另一种页标视图中已生效的同名定义，只处理成稿实际使用的图片。"""
+        env: dict[str, object] = {}
+        _READING.parse(text, env)
+        definitions = env.get("references")
+        if isinstance(definitions, dict):
+            for label in labels.intersection(definitions):
+                ref = definitions[label]
+                self._targets[label] = ref["href"], ref["title"]
+
+    def bind(self, text: str, *, view: PageProjection | None = None) -> str:
         # 每次绑定的输入都是独立页面。插入页标、拼接页面后就失去了这个边界。
-        text = text.removeprefix("\ufeff")
+        original = text if view else text.removeprefix("\ufeff")
+        text = view.body if view else original
         if "]:" not in text:
-            return text
+            return original
         env: dict[str, object] = {}
         blocks = _READING.parse(text, env)
         definitions = env.get("references")
         if not isinstance(definitions, dict):
-            return text
+            return original
+        # 本页没有使用者的定义可能是跨页引用的唯一目标。前页独立解析时
+        # 登记的同名定义仍可能在整稿的围栏内，不能抢先把后页目标改名。
+        identifiers = {label: label for label in definitions}
+        used = {label for block in blocks if block.type == "inline"
+                for _, _, label in self._references(block, identifiers)}
         aliases: dict[str, str] = {}
         for label, ref in definitions.items():
             target = ref["href"], ref["title"]
             prior = self._targets.setdefault(label, target)
-            if prior == target or not any(
+            if label not in used or prior == target or not any(
                 local_image_reference(unquote(href), include_ocr=True)
                 for href in (prior[0], target[0])
             ):
@@ -828,11 +1016,11 @@ class PageImageLabels:
             aliases[label] = alias
             self._targets[alias] = target
         if not aliases:
-            return text
+            return original
 
         rows = _SourceRows(text)
         edits: list[tuple[int, int, str]] = []
-        labels = dict(rows.definitions(blocks))
+        labels = {row: match for row, _, match in rows.definitions(blocks)}
         for label, alias in aliases.items():
             row = definitions[label]["map"][0]
             match = labels[row]
@@ -841,9 +1029,11 @@ class PageImageLabels:
         parts: list[str] = []
         cursor = 0
         for start, stop, replacement in sorted(edits):
-            parts.extend((text[cursor:start], replacement))
+            if view:
+                start, stop = view.original(start), view.original(stop - 1) + 1
+            parts.extend((original[cursor:start], replacement))
             cursor = stop
-        parts.append(text[cursor:])
+        parts.append(original[cursor:])
         return "".join(parts)
 
     @staticmethod
@@ -992,8 +1182,12 @@ class ReadingDocument:
                 cell = block.type == "tr_open"
             elif block.type in ("code_block", "fence", "math_flow") and block.map:
                 first, end = block.map
-                spans.append((rows.starts[first], rows.starts[end - 1]
-                              + len(rows.rows[end - 1])))
+                # 令牌正文不含围栏和容器前缀，未闭合时仍包括最后一行。
+                first += int(block.type != "code_block")
+                for line, content in enumerate(block.content.split("\n"), first):
+                    if line < end and content.strip():
+                        line_start = rows.starts[line]
+                        spans.append((line_start, line_start + len(rows.rows[line])))
             elif block.type in ("inline", "html_block"):
                 _, locate = rows.positions(block, cell)
                 for start, end in _body_runs(block):

@@ -308,14 +308,16 @@ async def test_cropped_and_original_pages_keep_separate_ocr_and_figures(
 
 
 @pytest.mark.parametrize("mode", ["document", "ppt", "code"])
+@pytest.mark.parametrize("filename", ["scan.TIFF", "scan.jpg"])
 async def test_photo_task_rejects_multipage_tiff_before_recognition(
-    tmp_path: Path, mode: str,
+    tmp_path: Path, mode: str, filename: str,
 ) -> None:
     """单个来源键只代表一页，不能只呈现 TIFF 的第一页就发布整篇。"""
     source = tmp_path / "in"
     source.mkdir()
     pages = [np.full((40, 60, 3), n, np.uint8) for n in (30, 210)]
     assert cv2.imwritemulti(str(source / "scan.TIFF"), pages)
+    (source / "scan.TIFF").rename(source / filename)
     output = tmp_path / "out"
     pipeline = _build_pipeline()
     with pytest.raises(ValueError, match="多页"):

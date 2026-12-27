@@ -14,14 +14,72 @@ from httpx import AsyncClient
 from docrestore.api.library import Workspace, workspace
 from docrestore.library import grants, jobs, removals, sources
 from docrestore.library.contracts import LibraryError, Principal, new_id
+from docrestore.library.objects import Holder
 from docrestore.library.restore import restore
 from docrestore.library.schema import check_integrity, connect
 from docrestore.library.store import Store, load_head
 
 from .admit_support import admit, approve, choice, read, stage_url, submit, url
+from .conftest import make_app, make_desk
 from .crash_support import crash
 from .restore_support import lose_primary, medium
 from .stage_support import counts, pasted, prepare
+
+
+@pytest.mark.parametrize("point", [
+    "before", "stopped", "cleaning", "partial", "deleted",
+])
+async def test_restore_shared_counts(
+    tmp_path: Path, store: Store, owner: Principal, desk: AsyncClient, point: str,
+) -> None:
+    """两个停读来源共享旧稿，当前稿还由第三方持有。每稿正文和原件同字节。"""
+    old, kept = new_id(), new_id()
+    survivor = await admit(desk, store, await prepare(desk, pasted(kept)))
+    decisions: list[tuple[str, str, str]] = []
+    for _ in range(2):
+        first = await admit(desk, store, await prepare(desk, pasted(old)))
+        last = await admit(desk, store, await prepare(desk, pasted(kept)), first)
+        decisions.append((last["source_id"], last["revision_id"], new_id()))
+    media = medium(store, owner, tmp_path) if point == "before" else None
+    stopped = [removals.stop(store, owner, *args) for args in decisions]
+    if point == "cleaning":
+        with connect(store.path, write=True) as db:
+            for source, _, _ in decisions:
+                removals.detach(db, source)
+    if point == "partial":
+        # 临时引用使旧稿尚待核对，当前稿的共享份数已经结算。
+        store.objects.put(Holder("operation", new_id()), "original", old.encode())
+    if point in ("before", "partial", "deleted"):
+        removals.clean(store)
+        for args in decisions:
+            current = removals.delete(store, owner, *args)
+            assert current["shared_objects"] == 1
+            assert current["pending_objects"] == int(point == "partial")
+    if media is None:
+        media = medium(store, owner, tmp_path)
+    lose_primary(store, tmp_path)
+    report = restore(store.settings, media, publish=True)
+    assert report.sources == report.objects == 1
+    recovered = Store(store.settings)
+    await recovered.start()
+    try:
+        assert counts(recovered)["pending_objects"] == 0
+        async with make_desk(make_app(recovered, owner)) as client:
+            assert (await read(client, survivor))["blocks"][0]["text"] == kept
+            for args, expected in zip(decisions, stopped, strict=True):
+                source, revision, key = args
+                response = await client.delete(
+                    "sources/" + source, params={"expected_revision_id": revision},
+                    headers={"Idempotency-Key": key},
+                )
+                assert response.status_code == 200
+                view = response.json()
+                assert view["operation_id"] == expected["operation_id"]
+                assert view["shared_objects"] == 1
+                assert view == removals.delete(recovered, owner, *args)
+                assert (await client.get("sources/" + source)).status_code == 404
+    finally:
+        await recovered.shutdown()
 
 
 @pytest.mark.parametrize("point", [

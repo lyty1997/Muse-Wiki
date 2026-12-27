@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING
 from docrestore.llm.credentials import refill_api_key_from_env
 from docrestore.models import PipelineResult, PipelineWarning, TaskProgress
 from docrestore.output.exporters import clear_export_caches
+from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME, layout_source_hash
 from docrestore.output.renderer import (
     ANCHORED_DOCUMENT_FILENAME, aligned_preview, edited_body,
 )
@@ -154,6 +155,9 @@ class Task:
     # 新建任务没有请求级覆盖时，None 表示沿用服务默认，不能据残留文件猜测。
     mode_recorded: bool = False
     exporting: bool = field(default=False, repr=False)
+    # 仅存活于本次运行，恢复历史任务时由持久化终态和服务启动时的进程回收接管。
+    cancel_requested: bool = field(default=False, init=False, repr=False)
+    termination_unconfirmed: bool = field(default=False, init=False, repr=False)
     # 保留调用方路径，同时固定实际工作根。别名改指不能转移交付或回收责任。
     output_root: str | None = None
     legacy_roots: frozenset[str] | None = None
@@ -975,7 +979,7 @@ class TaskManager:
     ) -> None:
         """已持有工作区占用，先落实新旧归属，再允许转换写入。"""
         def check_active() -> None:
-            # 私有任务退出后才公布终态，须核对被取消的运行者，不能只看任务状态。
+            # 写者收尾后才公布终态，须核对被取消的运行者，不能只看任务状态。
             if (task.status is not TaskStatus.PROCESSING
                     or (runner is not None and runner.cancelling())):
                 raise asyncio.CancelledError
@@ -1048,8 +1052,9 @@ class TaskManager:
             # - 全成功 → COMPLETED
             failed_docs = [r for r in results if r.error]
             if failed_docs:
-                err_msg = self._summarize_failed_docs(
-                    failed_docs, total=len(results),
+                err_msg = (
+                    ProcessTerminationError.code if task.termination_unconfirmed
+                    else self._summarize_failed_docs(failed_docs, total=len(results))
                 )
                 logger.warning(
                     "任务 %s 部分失败: %s", task_id, err_msg,
@@ -1087,14 +1092,19 @@ class TaskManager:
             )
         except asyncio.CancelledError:
             logger.info("任务 %s 被取消（应用关闭或用户取消）", task_id)
-            # 串行化置终态：若 cancel_task 已抢先标"用户取消"则不覆盖（issue #12）
+            # 写者退出后可先通知用户，收回工作区后由运行者统一登记报告清单。
+            requested = task is not None and task.cancel_requested
+            reason = "用户取消" if requested else "任务取消"
+            if task is not None and task.termination_unconfirmed:
+                reason = ProcessTerminationError.code
             finalized = await self._finalize(
-                task_id, TaskStatus.FAILED, error="任务取消",
+                task_id, TaskStatus.FAILED, error=reason,
             )
             try:
-                if finalized:
+                if finalized or (task is not None and requested
+                                 and task.error == reason):
                     await finish_before_cancel(self._persist_status(
-                        task_id, "failed", error="任务取消",
+                        task_id, "failed", error=reason,
                     ))
             except Exception as cleanup_exc:  # noqa: BLE001 — 关闭阶段不阻断
                 if self._production_runtime:
@@ -1126,7 +1136,13 @@ class TaskManager:
                     logger.exception("任务 %s 启动前失败", task_id)
         finally:
             self._running_tasks.pop(task_id, None)
-            if output_held and output_prefix is not None:
+            # 私有写者由独立工作区登记保护。普通写者若无法确认终止，本实例
+            # 不得把可能仍被写入的目录交给删除、续跑或另一次转换。
+            unconfirmed = (
+                task is not None and task.termination_unconfirmed
+                and not (task.pii or self._pipeline.config.pii).enable
+            )
+            if output_held and output_prefix is not None and not unconfirmed:
                 async with self._lock:
                     self._active_output_prefixes.discard(output_prefix)
                     if task is not None:
@@ -1158,7 +1174,18 @@ class TaskManager:
                     code=task.code,
                     ppt=task.ppt,
                 )
-            except BaseException:
+                # 多册会将失败作为结果交回。须在下一次 await 前记住写者状态，
+                # 收回工作区时发生取消或异常也不能交出未确认的目录。
+                task.termination_unconfirmed = any(
+                    result.error == ProcessTerminationError.code for result in results
+                )
+                # 第三方实现可能捕获取消并返回，已接受的取消不得转为正常交付。
+                if task.cancel_requested:
+                    raise asyncio.CancelledError
+            except BaseException as exc:
+                if (isinstance(exc, asyncio.CancelledError) and task.cancel_requested
+                        and not task.termination_unconfirmed):
+                    await self._finalize(task_id, TaskStatus.FAILED, error="用户取消")
                 # Pipeline 异常/取消时也尽力收回已生成的部分产物；absorb 的
                 # 二次失败只留痕，不能覆盖真正的主异常或取消语义。
                 try:
@@ -1196,15 +1223,11 @@ class TaskManager:
         *,
         write_debug: bool = True,
     ) -> None:
-        """run_task 未预期异常收尾：串行化置 FAILED + 持久化 + 广播（issue #12）。
-
-        从 run_task 抽出以降低其圈复杂度；通过 ``_finalize`` 保证并发 cancel
-        已置终态时不覆盖。开发入口的 debug traceback 可落盘；production 只保留
-        稳定错误码与不可逆摘要。状态/广播仅在本次抢到终态时执行。
-        """
+        """异常时只发布一次失败终态，受管写者的终止失败优先于取消和收回错误。"""
         effective_pii = task.pii if task.pii is not None else self._pipeline.config.pii
         private = effective_pii.enable is True
-        if isinstance(exc, ProcessTerminationError):
+        if isinstance(exc, ProcessTerminationError) or task.termination_unconfirmed:
+            task.termination_unconfirmed = True
             error_summary = ProcessTerminationError.code
             logger.error("任务 %s 的 OCR 进程终止未确认", task_id)
         elif self._production_runtime:
@@ -1778,6 +1801,19 @@ class TaskManager:
         except OutputDirectoryBusyError:
             return result.error or "输出目录已被复用或当前正被占用，无法编辑此结果"
 
+    async def _bind_legacy_layout(self, output_key: str, previous: str) -> None:
+        """旧版面只在首次改稿前登记原文。双稿保存失败时仍匹配原版。"""
+        key = f"{output_key.rsplit('/', 1)[0]}/{PPT_LAYOUT_FILENAME}"
+        if not await self._storage.exists(key):
+            return
+        try:
+            data = json.loads(await self._storage.get_bytes(key))
+        except (UnicodeError, json.JSONDecodeError):
+            return  # 无效版面由导出器按块流处理。
+        if isinstance(data, dict) and "document_sha256" not in data:
+            data["document_sha256"] = layout_source_hash(previous)
+            await self._storage.put(key, json.dumps(data).encode())
+
     async def _save_edited_markdown(
         self, result: PipelineResult, markdown: str, output_key: str, anchored_key: str,
         *, private: bool,
@@ -1813,6 +1849,8 @@ class TaskManager:
             )
         except ValueError:
             return "登记页标重复，无法区分正文和定位标记"
+        if body != previous:
+            await self._bind_legacy_layout(output_key, previous)
         await self._storage.put_with_sidecar(
             output_key, body.encode(), anchored_key, markdown.encode(),
         )
@@ -1923,22 +1961,18 @@ class TaskManager:
         # 取消 asyncio.Task
         bg = self._running_tasks.get(task_id)
         if bg is not None:
+            task.cancel_requested = True
             if not bg.cancelling():
                 bg.cancel()
-            if (task.pii or self._pipeline.config.pii).enable is True:
-                # 私有任务确认写者状态后才可发布取消终态；并发取消等待同一任务。
-                with suppress(asyncio.CancelledError):
-                    await finish_before_cancel(bg)
+            # 两种模式均可能有在途写者。先等运行者确认终止，不能抢先掩盖真实失败。
+            with suppress(asyncio.CancelledError):
+                await finish_before_cancel(bg)
+            self._running_tasks.pop(task_id, None)
 
         # 串行化置终态：若 run_task 已抢先到终态则不覆盖（单一真相源，issue #12）
         finalized = await self._finalize(
             task_id, TaskStatus.FAILED, error="用户取消",
         )
-        if bg is not None:
-            # 普通任务可以先标取消，所有任务都须等报告清单确定再持久化。
-            with suppress(asyncio.CancelledError):
-                await finish_before_cancel(bg)
-            self._running_tasks.pop(task_id, None)
         if finalized:
             await finish_before_cancel(self._persist_status(
                 task_id, "failed", error="用户取消",

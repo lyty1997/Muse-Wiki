@@ -47,7 +47,7 @@ internal fun runWorkManagerProbeLifecycle(
     WorkManagerCleanupOutcome.NOT_APPLICABLE
   } else {
     try {
-      cancel(workName).get(timeoutSeconds, TimeUnit.SECONDS)
+      withProbeCleanup { cancel(workName).get(timeoutSeconds, TimeUnit.SECONDS) }
       WorkManagerCleanupOutcome.COMPLETE
     } catch (failure: Exception) {
       failure.isProbeDeadlineExceeded()

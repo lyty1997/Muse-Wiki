@@ -3054,7 +3054,7 @@ warm-page 与经受控方法得到的 cold-page 口径，并拆分 server ready�
 约一个轮询窗退回 TCP-only，因为模型身份校验属于正确性和供应链边界。当前 benchmark runner 尚未自动
 记录/控制这些条件，所以该测量口径问题仍未修复；在工具补齐前，不得用 W0 的单个初始化值设回归门禁。
 
-## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，未修复 2026-08-20）
+## benchmark 父进程被强杀后遗留独立 session GPU sampler（#50 演练发现，2026-12-27 已修复）
 
 **现象与风险**：`bench_ocr.py` 以 `start_new_session=True` 启动 `gpu_sampler.py`，正常异常路径会在
 `finally` 中执行 `SIGTERM -> wait -> SIGKILL`；但 benchmark 父进程若被 `SIGKILL`，Python `finally`
@@ -3066,10 +3066,14 @@ warm-page 与经受控方法得到的 cold-page 口径，并拆分 server ready�
 文件 inode 和父子关系确认这是 2026-07-31 遗留 sampler 后，按 sampler 自身契约发送 `SIGTERM`；
 sampler 将信号转发给 `nvidia-smi`，两者正常退出，证据树连续复核无变化后才重建备份。
 
-**后续约束**：当前只完成现场清理，未修改 benchmark 生命周期。后续应在性能工具设计中为 sampler
+**当时的处置边界**。现场清理未修改 benchmark 生命周期。当时要求在性能工具设计中为 sampler
 增加明确的父进程 liveness 契约，并以真实父进程强杀回归验证 sampler、`nvidia-smi` 和输出文件停止；
 终止前仍须复核保存的进程身份，不能仅凭可能复用的裸 PID 杀进程。离线备份继续保持 fail-loud，不能以
 忽略活动文件、复制过程中重试单文件或放宽 tree digest 作为兜底。
+
+**#275 复核**。采样进程以父进程独占的管道写端判断存活。父进程被强杀后，读端收到 EOF，
+采样进程收回它启动的采集器。[回归](../../tests/scripts/test_gpu_sampler.py)同时核对进程终态和文件停止增长。
+使用真实子进程与合成采集器，覆盖拒绝 TERM，未在 GPU 机器复测。
 
 ## Android debug 回环地址与 WorkManager 清理所有权缺口（已修复 2026-08-28）
 
@@ -3165,3 +3169,19 @@ job 后，又在 `test_host_sigkill_after_target_fork_kills_whole_group` 的另�
 **验证边界**：Ruff 与 strict mypy 通过；确定性空占位回归和两条同步 SIGKILL/进程组用例通过。本机
 Python 3.12 的 asyncio 子进程 watcher 仍有台账既有的 returncode 已到但 waiter 未唤醒噪声，因此异步
 watchdog 终态以独立 CI Python 3.11/3.12 门复核，不把本机整文件超时写成产品失败。
+
+## 中间结果与最终交付的归属不一致（#269，2026-12-27）
+
+- 上传目录按磁盘路径和下游递归发现规则验收。别名、分册层级和多帧图片在任务处理前核对。
+  在途写者清退前保留占用权，终止失败时不能以取消覆盖原错误。同样规则适用于采样和基准脚本。
+- OCR 回执必须逐页可核对，字段数量、结束原因与输入摘要一起决定能否复用。一条标签多个框
+  只贡献一次正文。补缺从相邻来源核回完整数字词元，不能接受截短的小数或指数。
+- 单页解释会把跨页围栏终点当作起点。先登记来源行，按成稿语法匹配图片，导出回读实际字节。
+  定位页退竖排时按已核回正文的物理页边界取内容，不能用删空、重切后的页序。
+  见[跨模块对照](../../tests/library/test_pipeline_revision.py)及[导出回归](../../tests/output/test_export_pptx.py)。
+- 固定版 C1 以代码及公式的正文行计算可索引内容，空围栏不贡献切片。集合版本在进入 SQLite
+  之前按可表示的整数上界校验。删源时先解除所有待删引用，再按仍存活的正式引用结算共享数。
+  旧版在停读后清理前已丢弃摘要的备份可能显示零，无法从介质逆推出真实计数，不能据此判断对象已丢失。
+- 迟到的上传、目录和删除回执必须仍属于当前会话。服务器 PPTX 与 PDF 共用文档占位。
+  Android 观察阶段收到的中断可能使后续回收等待立即失败，需在有界清理后恢复该中断。
+  本次 Android 只有 JVM、应用层和预构建证据，原生装配验收仍待完成。

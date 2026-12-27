@@ -1,8 +1,17 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * 文件上传 hook：管理上传会话、分批上传、进度追踪
  */
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   completeUpload,
@@ -17,8 +26,7 @@ import { fromUnknown, localized, type LocalizedError } from "../../i18n";
 /** 上传阶段 */
 type UploadStage = "idle" | "uploading" | "completed" | "error";
 
-/** hook 返回值 */
-interface UseFileUploadReturn {
+interface UploadState {
   /** 当前阶段 */
   stage: UploadStage;
   /** 已上传文件数 */
@@ -33,10 +41,14 @@ interface UseFileUploadReturn {
   uploadedFiles: UploadFileItem[];
   /** 正在删除的文件 ID */
   deletingFileIds: string[];
+  confirming: boolean;
   /** 最终确认后的 image_dir（用于创建任务） */
   imageDir: string | undefined;
   /** 错误信息（i18n key + 占位符）；组件用 ``renderLocalized`` 渲染 */
   error: LocalizedError | undefined;
+}
+
+interface UseFileUploadReturn extends UploadState {
   /** 开始上传（relativePaths 用于保留目录结构） */
   startUpload: (files: File[], relativePaths?: readonly string[]) => void;
   /** 确认使用当前上传结果 */
@@ -52,92 +64,115 @@ interface UseFileUploadReturn {
 /** 每批上传的文件数 */
 const BATCH_SIZE = 3;
 
-/** 内部封装：把单批失败的 ``LocalizedError`` 通过 throw 透传到外层 catch */
-class BatchUploadError extends Error {
+const EMPTY: UploadState = {
+  stage: "idle", uploadedCount: 0, totalCount: 0, failedFiles: [],
+  sessionId: undefined, uploadedFiles: [], deletingFileIds: [],
+  confirming: false, imageDir: undefined, error: undefined,
+};
+
+class UploadError extends Error {
   readonly localized: LocalizedError;
 
   constructor(localized: LocalizedError) {
     super(localized.fallback ?? localized.key);
-    this.name = "BatchUploadError";
+    this.name = "UploadError";
     this.localized = localized;
   }
 }
 
-export function useFileUpload(): UseFileUploadReturn {
-  const [stage, setStage] = useState<UploadStage>("idle");
-  const [uploadedCount, setUploadedCount] = useState(0);
-  const [totalCount, setTotalCount] = useState(0);
-  const [failedFiles, setFailedFiles] = useState<string[]>([]);
-  const [sessionId, setSessionId] = useState<string | undefined>();
-  const [uploadedFiles, setUploadedFiles] = useState<UploadFileItem[]>([]);
-  const [deletingFileIds, setDeletingFileIds] = useState<string[]>([]);
-  const [imageDir, setImageDir] = useState<string | undefined>();
-  const [error, setError] = useState<LocalizedError | undefined>();
-  const abortRef = useRef<AbortController | undefined>(undefined);
+function checkReceipt(matches: boolean): void {
+  if (!matches) throw new UploadError(localized("errors.upload.receiptMismatch"));
+}
 
-  const reset = useCallback((): void => {
-    abortRef.current?.abort();
-    abortRef.current = undefined;
-    setStage("idle");
-    setUploadedCount(0);
-    setTotalCount(0);
-    setFailedFiles([]);
-    setSessionId(undefined);
-    setUploadedFiles([]);
-    setDeletingFileIds([]);
-    setImageDir(undefined);
-    setError(undefined);
+export function useFileUpload(): UseFileUploadReturn {
+  // 每轮选择持有独立信号，直到重置或卸载。即使接口不接收信号，也能拒绝迟到的回执。
+  const [state, setState] = useState(EMPTY);
+  const snapshot = useRef(EMPTY);
+  const active = useRef<AbortController | undefined>(undefined);
+  const publish = useCallback((patch: Partial<UploadState>): void => {
+    // 事件和并发回执可能早于 React 下一次渲染，始终从最新快照合并。
+    snapshot.current = { ...snapshot.current, ...patch };
+    setState(snapshot.current);
   }, []);
 
-  const finalizeUpload = useCallback(async (): Promise<void> => {
-    if (sessionId === undefined || uploadedFiles.length === 0) return;
+  const invalidate = useCallback((): void => {
+    active.current?.abort();
+    active.current = undefined;
+  }, []);
+  useEffect(() => invalidate, [invalidate]);
 
-    setError(undefined);
+  const reset = useCallback((): void => {
+    invalidate();
+    publish(EMPTY);
+  }, [invalidate, publish]);
+
+  const { sessionId, uploadedFiles } = state;
+  const finalizeUpload = useCallback(async (): Promise<void> => {
+    const run = active.current;
+    const latest = snapshot.current;
+    if (run === undefined || sessionId === undefined || latest.sessionId !== sessionId ||
+        latest.uploadedFiles !== uploadedFiles || uploadedFiles.length === 0 ||
+        latest.confirming || latest.imageDir !== undefined || latest.deletingFileIds.length > 0) return;
+
+    publish({ confirming: true, error: undefined });
     try {
       const complete = await completeUpload(sessionId);
-      setImageDir(complete.image_dir);
+      if (run.signal.aborted) return;
+      checkReceipt(complete.session_id === sessionId && complete.file_count === uploadedFiles.length);
+      publish({ imageDir: complete.image_dir });
     } catch (error_: unknown) {
-      setError(fromUnknown(error_, "errors.upload.confirmFailed"));
+      if (!run.signal.aborted) {
+        publish({ error: error_ instanceof UploadError
+          ? error_.localized : fromUnknown(error_, "errors.upload.confirmFailed") });
+      }
+    } finally {
+      if (!run.signal.aborted) publish({ confirming: false });
     }
-  }, [sessionId, uploadedFiles]);
+  }, [publish, sessionId, uploadedFiles]);
 
   const deleteUploadedFile = useCallback(
     async (fileId: string): Promise<void> => {
-      if (sessionId === undefined) return;
-
-      setDeletingFileIds((prev) => [...prev, fileId]);
-      setError(undefined);
+      const run = active.current;
+      const latest = snapshot.current;
+      if (run === undefined || sessionId === undefined || latest.sessionId !== sessionId ||
+          latest.confirming || latest.imageDir !== undefined || latest.deletingFileIds.includes(fileId) ||
+          !latest.uploadedFiles.some(file => file.file_id === fileId)) return;
+      publish({ deletingFileIds: [...latest.deletingFileIds, fileId], error: undefined });
       try {
-        await deleteUploadSessionFile(sessionId, fileId);
-        const nextFiles = uploadedFiles.filter((file) => file.file_id !== fileId);
-        setUploadedFiles(nextFiles);
-        setUploadedCount(nextFiles.length);
-        if (nextFiles.length === 0) {
-          setImageDir(undefined);
-        }
+        const receipt = await deleteUploadSessionFile(sessionId, fileId);
+        if (run.signal.aborted) return;
+        checkReceipt(receipt.session_id === sessionId && receipt.file_id === fileId);
+        const files = snapshot.current.uploadedFiles.filter(file => file.file_id !== fileId);
+        publish({ uploadedFiles: files, uploadedCount: files.length });
       } catch (error_: unknown) {
-        setError(fromUnknown(error_, "errors.upload.deleteFailed"));
+        if (!run.signal.aborted) {
+          publish({ error: error_ instanceof UploadError
+            ? error_.localized : fromUnknown(error_, "errors.upload.deleteFailed") });
+        }
       } finally {
-        setDeletingFileIds((prev) => prev.filter((id) => id !== fileId));
+        if (!run.signal.aborted) {
+          publish({ deletingFileIds: snapshot.current.deletingFileIds.filter(id => id !== fileId) });
+        }
       }
     },
-    [sessionId, uploadedFiles],
+    [publish, sessionId],
   );
 
   const startUpload = useCallback(
     (files: File[], relativePaths?: readonly string[]): void => {
       if (files.length === 0) return;
 
-      reset();
+      invalidate();
       const controller = new AbortController();
-      abortRef.current = controller;
-      setStage("uploading");
-      setTotalCount(files.length);
+      const cancelled = (): boolean => controller.signal.aborted;
+      active.current = controller;
+      publish({ ...EMPTY, stage: "uploading", totalCount: files.length });
 
       void (async () => {
         try {
           const session = await createUploadSession();
-          setSessionId(session.session_id);
+          if (cancelled()) return;
+          publish({ sessionId: session.session_id });
 
           const allFailed: string[] = [];
           let uploaded = 0;
@@ -154,19 +189,17 @@ export function useFileUpload(): UseFileUploadReturn {
                 batchPaths,
                 controller.signal,
               );
+              if (cancelled()) return;
+              checkReceipt(resp.session_id === session.session_id);
               uploaded += resp.uploaded.length;
               allFailed.push(...resp.failed);
-              setUploadedCount(uploaded);
-              setFailedFiles([...allFailed]);
+              publish({ uploadedCount: uploaded, failedFiles: [...allFailed] });
             } catch (error_: unknown) {
-              /* 取消透传到外层 try 的 AbortError 分支 */
-              if (error_ instanceof DOMException && error_.name === "AbortError") {
-                throw error_;
-              }
-              /* 单批失败：包成 LocalizedError，外层 catch 直接 setError */
+              if (cancelled()) return;
+              if (error_ instanceof UploadError) throw error_;
               const cause = fromUnknown(error_, "errors.unknown");
               const causeMsg = cause.fallback ?? cause.key;
-              throw new BatchUploadError({
+              throw new UploadError({
                 key: "errors.upload.batchFailed",
                 params: {
                   batch: batchIdx,
@@ -183,56 +216,29 @@ export function useFileUpload(): UseFileUploadReturn {
           }
 
           if (uploaded === 0) {
-            setStage("error");
-            setError(localized("errors.upload.noneSucceeded"));
+            publish({ stage: "error", error: localized("errors.upload.noneSucceeded") });
             return;
           }
 
           const filesResp = await getUploadSessionFiles(session.session_id);
-          setUploadedFiles(filesResp.files);
-          setStage("completed");
+          if (cancelled()) return;
+          checkReceipt(filesResp.session_id === session.session_id &&
+            filesResp.files.every(file => file.session_id === session.session_id));
+          publish({ stage: "completed", uploadedFiles: filesResp.files, uploadedCount: filesResp.files.length });
         } catch (error_: unknown) {
-          /* 用户主动取消，静默回到 idle */
-          if (error_ instanceof DOMException && error_.name === "AbortError") {
-            return;
-          }
-          setStage("error");
-          if (error_ instanceof BatchUploadError) {
-            setError(error_.localized);
-          } else {
-            setError(fromUnknown(error_, "errors.upload.confirmFailed"));
-          }
-        } finally {
-          abortRef.current = undefined;
+          if (cancelled()) return;
+          publish({ stage: "error", error: error_ instanceof UploadError
+            ? error_.localized : fromUnknown(error_, "errors.upload.confirmFailed") });
         }
       })();
     },
-    [reset],
+    [invalidate, publish],
   );
 
-  const cancelUpload = useCallback((): void => {
-    abortRef.current?.abort();
-    abortRef.current = undefined;
-    setStage("idle");
-    setUploadedCount(0);
-    setTotalCount(0);
-    setFailedFiles([]);
-    setSessionId(undefined);
-    setError(undefined);
-  }, []);
-
   return {
-    stage,
-    uploadedCount,
-    totalCount,
-    failedFiles,
-    sessionId,
-    uploadedFiles,
-    deletingFileIds,
-    imageDir,
-    error,
+    ...state,
     startUpload,
-    cancelUpload,
+    cancelUpload: reset,
     finalizeUpload,
     deleteUploadedFile,
     reset,

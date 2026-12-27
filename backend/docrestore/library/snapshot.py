@@ -113,6 +113,27 @@ class Receipt(Contract):
     reused: bool
 
 
+def complete_erasures(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
+    """正式副本只保留有效修订的对象。按最终清单结算尚未核对的共享份数。"""
+    # 停读后、撤销引用前仍能从修订取到摘要。撤销后只剩待查项，已计入的不得重算。
+    # 只把计数写入副本，不把已撤销的文件摘要带入备份。
+    with closing(source.execute(
+        """SELECT source,digest FROM pending_objects
+        UNION
+        SELECT s.source,f.digest FROM restrictions s
+        CROSS JOIN revisions r ON r.source=s.source
+        CROSS JOIN refs f ON f.scope='revision' AND f.holder=r.id
+        WHERE s.state='stopped'"""
+    )) as pending:
+        target.executemany(
+            """UPDATE erasures SET shared=shared+1
+            WHERE source=? AND EXISTS (SELECT 1 FROM objects WHERE digest=?)""",
+            pending,
+        )
+    target.execute("DELETE FROM pending_objects")
+    target.execute("UPDATE restrictions SET state='deleted',error=NULL")
+
+
 def copy_formal(
     source: sqlite3.Connection, target: sqlite3.Connection, head: Head,
 ) -> None:
@@ -137,8 +158,7 @@ def copy_formal(
             target.executemany(
                 f"INSERT INTO {table} VALUES({columns})", rows,  # noqa: S608
             )
-    # 已停读的内容没有进入副本。不能把原库的清理任务带回。
-    target.execute("UPDATE restrictions SET state='deleted',error=NULL")
+    complete_erasures(source, target)
     check_integrity(target)
 
 

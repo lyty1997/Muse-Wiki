@@ -31,6 +31,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from types import ModuleType
@@ -54,6 +55,33 @@ from docrestore.pipeline.profiler import current_profiler
 
 logger = logging.getLogger(__name__)
 _timing_logger = logging.getLogger("docrestore.llm.timing")
+
+
+_GAP_NUMBER = re.compile(r"[+−-]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+−-]?\d+)?")
+_GAP_WORD = re.compile(r"[a-zA-Z0-9_]+")
+
+
+def _gap_excerpt(content: str, current: str, following: str | None) -> str:
+    """只取连续来源，匹配的两端不得切开数字、单位或英文标识符。"""
+    excerpt = content.strip()
+    if not excerpt or GAP_FILL_EMPTY_MARKER in excerpt:
+        return ""
+    source = current
+    if following is not None:
+        source = current.rstrip() + "\n" + following.lstrip()
+    if excerpt not in source:
+        return ""
+    # 在完整来源上确定数字与标识符边界，包括小数、千分位及科学计数法。
+    internal: set[int] = set()
+    for token in (_GAP_NUMBER, _GAP_WORD):
+        for match in token.finditer(source):
+            internal.update(range(match.start() + 1, match.end()))
+    start = source.find(excerpt)
+    while start != -1:
+        if start not in internal and start + len(excerpt) not in internal:
+            return excerpt
+        start = source.find(excerpt, start + 1)
+    return ""
 
 
 def _checked_client(kwargs: dict[str, object], provider: str) -> ModuleType:
@@ -389,12 +417,12 @@ class BaseLLMRefiner:
             msg = f"LLM 返回空 choices（model={self._config.model}）"
             raise RuntimeError(msg)
 
-        fill_content: str = response.choices[0].message.content or ""
-
-        if GAP_FILL_EMPTY_MARKER in fill_content.strip():
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) != "stop":
             return ""
-
-        return fill_content.strip()
+        return _gap_excerpt(
+            choice.message.content or "", current_page_text, next_page_text,
+        )
 
     async def final_refine(
         self,

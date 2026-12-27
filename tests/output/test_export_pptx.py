@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from docrestore.models import PageOCR
+from docrestore.models import MergedDocument, PageOCR
 from docrestore.output.exporters.base import ExportToolUnavailable, export_to_cache
 from docrestore.output.exporters.pptx import (
     _EMU_PER_PT,
@@ -54,10 +54,11 @@ from docrestore.output.ppt_layout import (
     region_box_emu,
     write_ppt_layout,
 )
+from docrestore.output.ppt_renderer import render_ppt_document
 from docrestore.output.renderer import (
-    PUBLIC_IMAGES_FILENAME, Renderer, write_image_manifest,
+    PUBLIC_IMAGES_FILENAME, PageReferences, Renderer, write_image_manifest,
 )
-from docrestore.pipeline.config import DedupConfig
+from docrestore.pipeline.config import DedupConfig, OutputConfig
 from docrestore.processing.dedup import IncrementalMerger, PageDeduplicator
 
 
@@ -263,6 +264,98 @@ class TestPptxFailClosed:
 @pptx_required
 class TestPptxExport:
     """真导出（需 python-pptx）：slide 数=页数 + 派生标题 + 图片 + 公式文本。"""
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("private", [None, False, True])
+    async def test_definition_only_slide_supplies_another_slides_image(
+        self, tmp_path: Path, reverse: bool, private: bool | None,
+    ) -> None:
+        """引用页有同名异色图片，导出必须使用定义页实际交付的字节。"""
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        source, delivery = tmp_path / "source", tmp_path / "delivery"
+        delivery.mkdir()
+        pages = []
+        inputs = (("a", "![图][id]"), ("b", "[id]: images/0.jpg"))
+        for i, (name, body) in enumerate(inputs):
+            root = source / f"{name}_OCR"
+            path = root / "images/0.jpg"
+            path.parent.mkdir(parents=True)
+            Image.new("RGB", (12, 12), (120 * i, 40, 60)).save(path)
+            pages.append(PageOCR(Path(f"{name}.jpg"), (12, 12), body, output_dir=root))
+        expected = (source / "b_OCR/images/0.jpg").read_bytes()
+        if reverse:
+            pages.reverse()
+        refs = None if private is None else PageReferences(private=private)
+        doc, _ = await render_ppt_document(pages, delivery, references=refs)
+        if refs is not None:
+            refs.finish(pages, delivery)
+        assets = delivery / "images"
+        assert [f.read_bytes() for f in assets.iterdir()] == [expected]
+        out = delivery / "slides.pptx"
+        export_to_cache(PptxExporter(), doc, assets, out)
+        actual = [[shape.image.blob for shape in slide.shapes
+                   if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
+                  for slide in Presentation(str(out)).slides]
+        # 定义已进入整篇引用表，定义独占的空白页不单独成片。
+        assert actual == [[expected]]
+
+    @pytest.mark.parametrize("mode", ["batch", "stream", "registered", "private"])
+    @pytest.mark.parametrize(("example", "real"), [
+        ("[x]: images/0.jpg", "[x]: images/0.jpg"),
+        ("示例", "[x]: images/0.jpg"),
+        ("![图](images/0.jpg)", "![图](images/0.jpg)"),
+        ('<img src="images/0.jpg">', '<img src="images/0.jpg">'),
+        ("![图](images/0.jpg)", ""),
+    ])
+    async def test_closed_fence_preserves_example_and_uses_following_image(
+        self, tmp_path: Path, mode: str, example: str, real: str,
+    ) -> None:
+        """跨页闭合后出现的真实目标，不能被示例页的同名文件替代。"""
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        refs = (PageReferences(private=mode == "private")
+                if mode in {"registered", "private"} else None)
+        source, delivery = tmp_path / "source", tmp_path / "delivery"
+        stream = IncrementalMerger(DedupConfig())
+        pages = []
+        use = "![图][x]" if real.startswith("[x]:") else "前言"
+        texts = [f"{use}\n\n~~~md", example, f"~~~\n\n{real}\n\n尾"]
+        for i, text in enumerate(texts):
+            root = source / f"p{i}_OCR"
+            path = root / "images/0.jpg"
+            path.parent.mkdir(parents=True)
+            Image.new("RGB", (8, 8), (60 * i, 40, 10)).save(path)
+            page = PageOCR(Path(f"p{i}.png"), (8, 8), text, output_dir=root)
+            pages.append(page)
+            if refs:
+                name, key = refs.register(page)
+                stream.add_page(page, page_name=name, ocr_dirname=key)
+            else:
+                stream.add_page(page)
+        doc = (PageDeduplicator(DedupConfig()).merge_all_pages(pages)
+               if mode == "batch" else MergedDocument(stream.get_markdown()))
+        assert example in doc.markdown
+        if refs and refs.private:
+            assert not any("figure_000002" in doc.markdown[a:b]
+                           for a, b in refs.request_ranges(doc.markdown))
+        result, _ = await Renderer(OutputConfig()).render(
+            doc, delivery, ocr_root_dir=source, references=refs,
+            page_names=() if refs else {page.image_path.name for page in pages},
+        )
+        assert example in result.read_text()
+        if refs:
+            refs.finish(pages, delivery)
+        expected = [(source / "p2_OCR/images/0.jpg").read_bytes()] if real else []
+        assets = delivery / "images"
+        assert [f.read_bytes() for f in assets.iterdir()] == expected
+        out = delivery / "slides.pptx"
+        export_to_cache(PptxExporter(), result, assets, out)
+        actual = [s.image.blob for slide in Presentation(str(out)).slides
+                  for s in slide.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        assert actual == expected
 
     @pytest.mark.parametrize("form", [
         "normal", "footnote", "continuation", "bom", "definition", "fence",
@@ -533,6 +626,59 @@ class TestPptxExport:
         assert _DIV_TEXT in all_text
         assert "<table" not in all_text
         assert "<div" not in all_text
+
+
+@pptx_required
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    ("", "乙", ["", "乙", "丙"]),
+    ("甲\n\n---\n\n甲续", "乙", ["甲甲续", "乙", "丙"]),
+    ("[x]: images/0.jpg", "![图][x]", ["", "图", "丙"]),
+    ("甲", "", ["甲", "", "丙"]),
+    ("\r\n[x]: images/0.jpg", "![图][x]", ["", "图", "丙"]),
+    ("![图][x]", "\n[x]: images/0.jpg", ["图", "", "丙"]),
+    ("    [x]: images/0.jpg", "乙", ["[x]:images/0.jpg", "乙", "丙"]),
+    ("~~~md", "~~~\n![图](images/0.jpg)", ["", "图", "丙"]),
+    ("~~~md", "![图](images/0.jpg)\n~~~", ["", "![图](images/0.jpg)", "丙"]),
+])
+async def test_positioned_fallback_uses_physical_pages(
+    tmp_path: Path, first: str, second: str, expected: list[str],
+) -> None:
+    """退竖排的页仍占据原始位置，不与后续定位页或页内分隔线串页。"""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    pages = []
+    layout = PptLayout((12192000, 6858000), [])
+    refs = PageReferences(private=False)
+    for index, text in enumerate((first, second, "丙")):
+        folder = tmp_path / f"p{index}_OCR"
+        crop = folder / "images/0.jpg"
+        crop.parent.mkdir(parents=True)
+        Image.new("RGB", (8, 8), (60 * index, 40, 10)).save(crop)
+        page = PageOCR(Path(f"p{index}.png"), (80, 80), text, output_dir=folder)
+        pages.append(page)
+        regions = [PptLayoutRegion((0, 0, 80, 20), "text", text)] if index == 2 else []
+        layout.pages.append(PptLayoutPage(
+            page.image_path.name, page.image_size, regions,
+        ))
+    path, _ = await render_ppt_document(pages, tmp_path, references=refs)
+    refs.finish(pages, tmp_path)
+    write_ppt_layout(tmp_path, layout)
+    result = tmp_path / "slides.pptx"
+    export_to_cache(PptxExporter(), path, tmp_path / "images", result)
+    contents = []
+    for slide in Presentation(str(result)).slides:
+        parts = []
+        for shape in slide.shapes:
+            if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                src = 0 if "images/" in first else 1
+                expected_image = tmp_path / f"p{src}_OCR/images/0.jpg"
+                assert shape.image.blob == expected_image.read_bytes()
+                parts.append("图")
+            elif shape.has_text_frame:
+                parts.append("".join(shape.text.split()))
+        contents.append("".join(parts))
+    assert contents == expected
 
 
 # ── 版面定位导出（Phase-2b）：sidecar 在 → 按 bbox 定位 ──────────────────────

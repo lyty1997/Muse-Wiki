@@ -26,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from PIL import Image
 
+from docrestore.llm.cloud import CloudLLMRefiner
 from docrestore.models import Gap, MergedDocument, PageOCR
 from docrestore.ocr.deepseek_ocr2 import DeepSeekOCR2Engine
 from docrestore.output.renderer import PageReferences
@@ -216,6 +218,54 @@ async def test_reocr_rejects_non_text_before_caching(tmp_path: Path) -> None:
         result = await pipe._reocr_cached(page.name, {page.name: page}, cache, None)
         assert result == page.stem
     assert engine.reocr_page.await_count == 2
+
+
+@pytest.mark.parametrize(("reason", "reply", "accepted"), [
+    ("stop", "剂量 12.5 mg", True),
+    ("stop", "剂量 12.5 mg\n尾", True),
+    ("length", "剂量 12", False),
+    ("content_filter", "剂量 1", False),
+    (None, "剂量 12.5 mg", False),
+    ("stop", "剂量 99.5 mg", False),
+    ("stop", "剂量 12", False),
+    ("stop", "5 mg", False),
+    ("stop", ".5 mg", False),
+    ("stop", "剂量 12.", False),
+    ("stop", "浓度 1.25e", False),
+    ("stop", "浓度 1.25e-4 mg", True),
+    ("stop", "5 mL", False),
+    ("stop", ".5 mL", True),
+])
+async def test_verified_gap_from_reocr(
+    reason: str | None, reply: str, *, accepted: bool,
+) -> None:
+    """经过真实提示、响应适配与写回，不能把半个数字或改写当来源。"""
+    pipeline = _make_pipeline()
+    engine = _make_mock_ocr_engine()
+    engine.reocr_page.side_effect = ["浓度 1.25e-4 mg，.5 mL。剂量 12.5 mg", "尾"]
+    pipeline.set_ocr_engine(engine)
+    refiner = CloudLLMRefiner(pipeline.config.llm)
+    response = SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason=reason, message=SimpleNamespace(content=reply),
+    )])
+    names = ["page1.jpg", "page2.jpg"]
+    source = MergedDocument(markdown=_make_doc_with_markers(names))
+    gap = _make_gap()
+    quality = QualityReport()
+    with patch.object(refiner, "_call_llm", return_value=response):
+        result, count = await pipeline._fill_gaps(
+            source, [gap], {n: Path(n) for n in names}, names,
+            None, refiner, lambda *_a, **_kw: None, pii_cfg=PIIConfig(),
+            quality=quality,
+        )
+    assert gap.filled is accepted
+    assert count == int(accepted)
+    if accepted:
+        assert reply in result.markdown
+        assert not quality.issues
+    else:
+        assert result.markdown == source.markdown
+        assert [issue.code for issue in quality.issues] == ["llm.gap_unverified"]
 
 
 class TestFillGaps:

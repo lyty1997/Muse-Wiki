@@ -32,9 +32,8 @@ import os
 import re
 import shutil
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Set
+from collections.abc import Collection, Iterable, Set
 from dataclasses import replace
-from heapq import merge
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -42,8 +41,9 @@ import aiofiles
 
 from docrestore.models import MergedDocument, PageOCR, Region
 from docrestore.output.markdown_refs import (
-    definition_delimiters, iter_page_markers, literal_ranges, page_marker_names,
-    registered_page_names, rendered_image_matches, unique_marker_ranges,
+    CrossPageCrops, PageProjection, PageSyntax, crop_candidates, iter_page_markers,
+    literal_ranges, page_marker_names, registered_page_names, rendered_image_matches,
+    unique_marker_ranges,
 )
 from docrestore.pipeline.config import OutputConfig
 from docrestore.privacy.aliases import display_aliases, source_aliases
@@ -64,46 +64,8 @@ IMAGE_MANIFESTS = (
     PUBLISHED_IMAGES_FILENAME, PUBLIC_IMAGES_FILENAME, PPTX_IMAGES_FILENAME,
 )
 
-# 和实际复制使用同一组源引用，保护路径和定界符，保留可编辑的替代文字。
-_CROP_PATH = r"(?P<raw>images/\d+\.(?P<ext>\w+))"
-_MD_TARGET = r"(?P<target>(?:(?P<stem>[^/)\r\n<>]+)_OCR/)?" + _CROP_PATH + r")"
-# 原文换行后仍有引用块前缀。这里只定位候选，实际目标由 Markdown 解析器核定。
-_GAP = r"[ \t\f]*+(?:[\r\n][ \t\f>]*+)*+"
-_REFERENCE_IMAGE_RE = re.compile(
-    r"\]:" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|$)",
-)
-_HTML_IMAGE_RE = re.compile(
-    r"(?<![\w:-])src" + _GAP + "=" + _GAP + r"""(?P<quote>["'])?"""
-    + r"(?(quote)" + _GAP + ")"
-    + r"(?P<target>(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
-    + _CROP_PATH + r")(?(quote)" + _GAP + r"(?P=quote)|(?=[\s/>]|$))", re.IGNORECASE,
-)
-_OCR_LINK_TARGET = re.compile(
-    r"\]\(" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|\))\)?",
-)
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff",
                    ".webp", ".avif", ".svg"}
-
-
-def _reference_crops(text: str, start: int) -> Iterator[re.Match[str]]:
-    """目录名可含空格和方括号，只在真正的定义起点匹配，避免吞掉后续目标。"""
-    if _REFERENCE_IMAGE_RE.search(text, start) is None:
-        return
-    for pos in definition_delimiters(text):
-        if pos >= start and (match := _REFERENCE_IMAGE_RE.match(text, pos)):
-            yield match
-
-
-def _crop_candidates(text: str, start: int = 0) -> Iterator[re.Match[str]]:
-    return merge(
-        _OCR_LINK_TARGET.finditer(text, start), _HTML_IMAGE_RE.finditer(text, start),
-        _reference_crops(text, start), key=lambda m: m.start(),
-    )
-
-
-def _image_matches(markdown: str) -> Iterator[re.Match[str]]:
-    """候选只含图片结构与目标，标题、图注照常参加正文检查。"""
-    return rendered_image_matches(markdown, _crop_candidates(markdown))
 
 
 class PageReferences:
@@ -117,8 +79,10 @@ class PageReferences:
         self._directory_keys: dict[str, str] = {}
         self._directories: dict[str, tuple[Path, str]] = {}
         self._crop_sha256: dict[str, dict[str, str]] = {}
-        self._request_crops: dict[tuple[str, str], str] = {}
+        self._crop_names: dict[str, dict[str, str]] = {}
         self._crop_sources: dict[str, dict[str, str]] = {}
+        self.cross_page = CrossPageCrops()
+        self._syntax = PageSyntax()
         self._images: dict[tuple[str, str], str] = {}
         self._published: set[str] = set()
         self._missing_crops: Counter[str] = Counter()
@@ -150,33 +114,35 @@ class PageReferences:
             self._directories[key] = directory, key.removesuffix("_OCR")
             if page.crop_sha256 is not None:
                 self._crop_sha256[key] = page.crop_sha256
-            if self.private and "images/" in page.text.lower():
-                page.cleaned_text = self._bind_page_crops(page.text, key)
+            if self.private:
+                prefix = self._syntax.advance(page.text)
+                if "images/" in page.text.lower():
+                    page.cleaned_text = self._bind_page_crops(page.text, key, prefix)
+            self.cross_page.register(page.text, key, name, request)
         return request, self._directory_keys[name]
 
-    def _request_crop(self, key: str, raw: str) -> str:
-        """登记本页裁图。请求与下载均使用顺序号，实际源文件名仅保存在本机。"""
+    def _crop_name(self, key: str, raw: str) -> str:
+        """请求和下载共用顺序号。分配交付文件名不授予模型引用此编号的权限。"""
         if not self.private:
             return raw
-        identity = key, raw
-        if identity not in self._request_crops:
-            sources = self._crop_sources.setdefault(key, {})
+        names = self._crop_names.setdefault(key, {})
+        if raw not in names:
             suffix = Path(raw).suffix.lower()
             public_suffix = suffix if suffix in _IMAGE_SUFFIXES else ".img"
-            request = f"images/{len(sources)}{public_suffix}"
-            sources[request] = raw
-            self._request_crops[identity] = request
-        return self._request_crops[identity]
+            names[raw] = f"images/{len(names)}{public_suffix}"
+        return names[raw]
 
-    def _bind_page_crops(self, body: str, key: str) -> str:
+    def _bind_page_crops(self, body: str, key: str, prefix: str) -> str:
         """在正文检查前把相对裁图目标绑定到本页，保留图注和周围的正文。"""
         parts: list[str] = []
-        cursor = 0
-        for match in _image_matches(body):
+        cursor = len(prefix)
+        body = prefix + body
+        for match in rendered_image_matches(body, crop_candidates(body, cursor)):
             if match["stem"] is not None or match.start() < cursor:
                 continue
             left, right = match.span("raw")
-            target = self._request_crop(key, match["raw"])
+            target = self._crop_name(key, match["raw"])
+            self._crop_sources.setdefault(key, {})[target] = match["raw"]
             parts.extend((body[cursor:left], f"{key}/{target}"))
             cursor = right
         parts.append(body[cursor:])
@@ -207,7 +173,7 @@ class PageReferences:
             return ()
         # 这里也会检查尚未核实的模型输出。重名行全部按正文检查，不豁免任何一个。
         ranges = unique_marker_ranges(text, self.source_names, start)
-        ranges.extend(m.span() for m in _crop_candidates(text, start)
+        ranges.extend(m.span() for m in crop_candidates(text, start)
                       if m["stem"] and m["raw"] in self._crop_sources.get(
                           m["stem"] + "_OCR", {},
                       ))
@@ -235,7 +201,7 @@ class PageReferences:
             logger.warning("裁图引用与本次已登记的来源不符")
             return ""
         directory, public_stem = entry
-        public = f"images/{public_stem}_{Path(self._request_crop(key, raw)).name}"
+        public = f"images/{public_stem}_{Path(self._crop_name(key, raw)).name}"
         source = output / directory / raw
         if key in self._crop_sha256:
             from docrestore.ocr.crops import crop_bytes
@@ -392,20 +358,8 @@ def split_page_markers(
     *, expected_body: str | None = None,
 ) -> tuple[str, list[tuple[int, str]]]:
     """剥除独立页标并记录成稿上的字符位置。连续空页保留相同的位置。"""
-    parts = []
-    starts = []
-    cursor = offset = 0
-    for marker in iter_page_markers(markdown, page_names):
-        parts.append(markdown[cursor:marker.start()])
-        offset += marker.start() - cursor
-        starts.append((offset, marker[1]))
-        cursor = marker.end()
-        if markdown.startswith("\r\n", cursor):
-            cursor += 2
-        elif markdown.startswith(("\r", "\n"), cursor):
-            cursor += 1
-    parts.append(markdown[cursor:])
-    text = "".join(parts)
+    projection = PageProjection(markdown, page_names)
+    text, starts = projection.body, projection.starts
     # 旧稿可能保留全部首尾换行。逐字还原时直接使用原位置。
     if text == expected_body:
         return text, starts
@@ -492,6 +446,7 @@ class Renderer:
         output_dir: Path,
         ocr_root_dir: Path | None = None,
         *, references: PageReferences | None = None,
+        page_names: Collection[str] = (),
     ) -> tuple[Path, str]:
         """渲染流程：
 
@@ -508,15 +463,13 @@ class Renderer:
         """
         markdown, _ = self.resolve_images(
             document.markdown, output_dir, ocr_root_dir=ocr_root_dir,
-            references=references,
+            references=references, page_names=page_names,
         )
         markdown = display_aliases(markdown)
         if references is not None:
             markdown = references.original_markers(markdown)
-        return await self.write_markdown(
-            markdown, output_dir,
-            page_names=set(references.source_names.values()) if references else (),
-        )
+            page_names = set(references.source_names.values())
+        return await self.write_markdown(markdown, output_dir, page_names=page_names)
 
     @staticmethod
     async def write_markdown(
@@ -550,6 +503,7 @@ class Renderer:
         markdown: str, output_dir: Path, *, ocr_root_dir: Path | None = None,
         known_dirs: Set[str] = frozenset(),
         references: PageReferences | None = None,
+        page_names: Collection[str] = (),
     ) -> tuple[str, tuple[tuple[int, int], ...]]:
         """从原文绑定 OCR 插图，返回重写后的正文及已知本地引用在其中的区间。"""
         root = output_dir if ocr_root_dir is None else ocr_root_dir
@@ -560,21 +514,28 @@ class Renderer:
         parts: list[str] = []
         protected: list[tuple[int, int]] = []
         cursor = shift = 0
-        for match in _image_matches(markdown):
+        for target in images.cross_page.matches(markdown, page_names):
+            match, directory = target.match, target.directory
             stem = match["stem"]
-            if stem is None or match.start() < cursor:
+            if target.left < cursor:
                 continue
-            key = f"{stem}_OCR"
-            if references is None:
-                images.bind_markdown_directory(stem, root)
-            path = images.copy_requested(key, match["raw"], output_dir)
-            start, end = match.start("stem"), match.end("ext")
+            start, end = target.start, target.end
+            if stem is None:
+                if directory is None:
+                    continue
+                key = directory
+                path = images.copy_image(key, match["raw"], output_dir)
+            else:
+                key = f"{stem}_OCR"
+                if references is None:
+                    images.bind_markdown_directory(stem, root)
+                path = images.copy_requested(key, match["raw"], output_dir)
             parts.extend((markdown[cursor:start], path))
             known = bool(path) if references is not None else key in known_dirs
-            left = match.start() + shift
+            left = target.left + shift
             shift += len(path) - (end - start)
             if known:
-                protected.append((left, match.end() + shift))
+                protected.append((left, target.right + shift))
             cursor = end
         parts.append(markdown[cursor:])
         return "".join(parts), tuple(protected)

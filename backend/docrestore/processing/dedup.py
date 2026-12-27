@@ -39,7 +39,8 @@ from docrestore.models import (
     Region,
 )
 from docrestore.output.markdown_refs import (
-    PageImageLabels, iter_page_markers, markdown_lines, rendered_image_matches,
+    CrossPageCrops, PageImageLabels, PageSyntax, iter_page_markers, markdown_lines,
+    rendered_image_matches,
 )
 from docrestore.pipeline.config import DedupConfig
 
@@ -60,7 +61,15 @@ class SourceOverlapCandidate:
     matched_lines: int
 
 
-def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None) -> str:
+def _ocr_directory(page: PageOCR) -> str:
+    return page.asset_directory_key or (
+        page.output_dir.name if page.output_dir else f"{page.image_path.stem}_OCR"
+    )
+
+
+def rewrite_image_refs_to_ocr_dir(
+    page: PageOCR, ocr_dirname: str | None = None, *, prefix: str = "",
+) -> str:
     """把单页 markdown 里的相对图片引用 ``images/N`` 加上该页 OCR 目录前缀
     （``{ocr_dir}/images/N``），供多页合并后 ``Renderer`` 统一复制与重写。
 
@@ -70,20 +79,35 @@ def rewrite_image_refs_to_ocr_dir(page: PageOCR, ocr_dirname: str | None = None)
     确保图片引用重写规则单一真相源。
     """
     if ocr_dirname is None:
-        ocr_dirname = page.asset_directory_key or (
-            page.output_dir.name if page.output_dir else f"{page.image_path.stem}_OCR"
-        )
-    text = page.text
+        ocr_dirname = _ocr_directory(page)
+    text = prefix + (page.text.removeprefix("\ufeff") if prefix else page.text)
     # 定义行、尖括号、带标题的图片都可能指向同一裁图；实际目标交给解析器确认。
-    matches = re.finditer(r"(?P<target>images/)", text)
+    matches = re.compile(r"(?P<target>images/)").finditer(text, len(prefix))
     parts: list[str] = []
-    cursor = 0
+    cursor = len(prefix)
     for match in rendered_image_matches(text, matches):
         start = match.start("target")
         parts.extend((text[cursor:start], f"{ocr_dirname}/"))
         cursor = start
     parts.append(text[cursor:])
     return "".join(parts)
+
+
+class PageImageBinding:
+    """逐页延续块上下文。归并和幻灯片使用相同语法处理相对路径和标签。"""
+
+    def __init__(self) -> None:
+        self._syntax = PageSyntax()
+        self._labels = PageImageLabels()
+
+    def bind(
+        self, page: PageOCR, directory: str | None = None,
+        *, prepared: str | None = None,
+    ) -> str:
+        prefix = self._syntax.advance(page.text if prepared is None else prepared)
+        body = (rewrite_image_refs_to_ocr_dir(page, directory, prefix=prefix)
+                if prepared is None else prepared.removeprefix("\ufeff"))
+        return self._labels.bind(prefix + body)[len(prefix):]
 
 
 def _line_prefix_table(lines: list[str]) -> list[int]:
@@ -232,9 +256,9 @@ class PageDeduplicator:
         context_before: Sequence[str] = (),
     ) -> int:
         """只比较相邻清洗页，并在本地对照已发布的有限字段上下文。"""
-        labels = PageImageLabels()
-        left = markdown_lines(labels.bind(rewrite_image_refs_to_ocr_dir(first)))
-        right = markdown_lines(labels.bind(rewrite_image_refs_to_ocr_dir(following)))
+        binding = PageImageBinding()
+        left = markdown_lines(binding.bind(first))
+        right = markdown_lines(binding.bind(following))
         overlap = self._match_overlap(left, right)[0]
         if overlap and context_before and _nearby_field_conflict(
             [*context_before, *left], right, overlap,
@@ -376,11 +400,13 @@ class PageDeduplicator:
         # 准备各页文本：prepend page marker + 重写图片引用
         page_texts: list[str] = []
         markers: list[str] = []
-        labels = PageImageLabels()
+        binding = PageImageBinding()
+        cross_page = CrossPageCrops()
         for page in pages:
             marker = f"<!-- page: {page.image_path.name} -->"
             markers.append(marker)
-            body = labels.bind(self._rewrite_image_refs(page))
+            body = binding.bind(page)
+            cross_page.register(body, _ocr_directory(page), page.image_path.name)
             page_texts.append(f"{marker}\n{body}")
             all_images.extend(page.regions)
 
@@ -398,14 +424,9 @@ class PageDeduplicator:
                 on_progress(i, total)
 
         return MergedDocument(
-            markdown=merged_text.rstrip("\n"),
+            markdown=cross_page.qualify(merged_text.rstrip("\n")),
             images=all_images,
         )
-
-    def _rewrite_image_refs(self, page: PageOCR) -> str:
-        """重写图片引用：委托模块级 ``rewrite_image_refs_to_ocr_dir``。"""
-        return rewrite_image_refs_to_ocr_dir(page)
-
 
 class AdjacentSourceReview:
     """只暂存紧邻来源页，供脱敏前发现未确认的重叠。"""
@@ -434,7 +455,7 @@ class IncrementalMerger:
     设计约束（见 streaming-pipeline.md §4.1）：
     - 对相同输入，`IncrementalMerger` 逐页 `add_page(p)` 后 `get_markdown()`
       必须与 `PageDeduplicator.merge_all_pages(pages).markdown` 完全一致。
-    - 底层直接复用 `PageDeduplicator.merge_two_pages()` 和 `_rewrite_image_refs`。
+    - 底层直接复用 `PageDeduplicator.merge_two_pages()` 和 `PageImageBinding`。
     - 不维护页面归属查询（get_page_names_up_to 等）—— 单文档简化后不需要。
     """
 
@@ -448,7 +469,8 @@ class IncrementalMerger:
         self._page_names: list[str] = []
         self._markers: set[str] = set()
         self._all_regions: list[Region] = []
-        self._labels = PageImageLabels()
+        self._binding = PageImageBinding()
+        self._cross_page = CrossPageCrops()
 
     def _tail_start(self, new_page: str) -> int:
         """最多匹配新页全部行，再多取冲突字段窗口及一个末尾空行。"""
@@ -470,7 +492,12 @@ class IncrementalMerger:
         """合并新页到累积文本，更新 page_names / regions 记录。"""
         marker = f"<!-- page: {page_name or page.image_path.name} -->"
         self._markers.add(marker)
-        body = self._labels.bind(rewrite_image_refs_to_ocr_dir(page, ocr_dirname))
+        body = self._binding.bind(page, ocr_dirname)
+        # 管线传入登记表分配的目录键，等交付时再绑定，避免追改已分段的前文。
+        if ocr_dirname is None:
+            self._cross_page.register(
+                body, _ocr_directory(page), page_name or page.image_path.name,
+            )
         new_page_text = f"{marker}\n{body}"
 
         self._markdown = None
@@ -502,7 +529,8 @@ class IncrementalMerger:
     def get_markdown(self) -> str:
         """返回当前合并的 markdown（与 merge_all_pages 一致，末尾去换行）。"""
         if self._markdown is None:
-            self._markdown = "\n".join(self._lines).rstrip("\n")
+            text = "\n".join(self._lines).rstrip("\n")
+            self._markdown = self._cross_page.qualify(text)
         return self._markdown
 
     def get_all_images(self) -> list[Region]:

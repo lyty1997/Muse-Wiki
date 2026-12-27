@@ -68,8 +68,8 @@ internal data class ProbeResult(
       "supported and ok must appear together"
     }
     require(
-      (cleanup == ProbeCleanup.FAILED) ==
-        (status == ProbeStatus.FAILED && code == ProbeCode.CLEANUP_FAILED),
+      (cleanup == ProbeCleanup.FAILED) == (code == ProbeCode.CLEANUP_FAILED) &&
+        (cleanup != ProbeCleanup.FAILED || status == ProbeStatus.FAILED),
     ) {
       "cleanup failure must use failed/cleanup_failed"
     }

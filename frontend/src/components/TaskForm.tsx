@@ -1130,6 +1130,8 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           )}
         </div>
         <SourcePicker
+          confirmedDir={imageDir}
+          onReset={() => { handleSourceComplete("", "empty"); }}
           onComplete={handleSourceComplete}
           disabled={disabled}
         />

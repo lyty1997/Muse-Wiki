@@ -23,7 +23,9 @@ from .journal import (
 from .removals import detach
 from .schema import VERSION, connect, ensure_indexes
 from .settings import LibrarySettings
-from .snapshot import File, Manifest, inspect_file, invalid, inventory, verify_formal
+from .snapshot import (
+    File, Manifest, complete_erasures, inspect_file, invalid, inventory, verify_formal,
+)
 from .store import Head, load_head
 
 
@@ -113,10 +115,9 @@ def _restrict(
     ).fetchall()
     for row in rows:
         detach(db, row[0])
-    # 仍处于隔离区，被限制的对象从未转交给新代次。
-    db.execute("DELETE FROM pending_objects")
-    db.execute("UPDATE restrictions SET state='deleted',error=NULL")
+    # 先撤回全部失效修订，避免同批停读的来源互相被计为有效共享。
     db.execute("DELETE FROM objects WHERE digest NOT IN (SELECT digest FROM refs)")
+    complete_erasures(db, db)
     db.execute("INSERT INTO storage_generation VALUES(1,?)", (generation,))
     db.execute("UPDATE library SET visibility=visibility+1")
     return inventory(db)

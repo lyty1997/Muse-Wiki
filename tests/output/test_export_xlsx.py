@@ -95,12 +95,21 @@ class TestParseAndCoerce:
     @pytest.mark.parametrize(
         ("text", "expected"),
         [("1280", 1280), ("0", 0), ("-3", -3), ("1.5", 1.5),
-         ("007", "007"), ("abc", "abc")],
+         ("007", "007"), ("abc", "abc"), ("-001.5", "-001.5"),
+         ("-123456789012345", -123456789012345), ("0.07", 0.07),
+         ("0.000123456789012345", 0.000123456789012345)],
     )
     def test_coerce_cell(self, text: str, expected: object) -> None:
         result = _coerce_cell(text)
         assert result == expected
         assert type(result) is type(expected)
+
+    @pytest.mark.parametrize("text", [
+        "1234567890123456", "-0.1234567890123456", "0." + "0" * 350 + "1",
+        "9" * 5000, "1" * 400 + ".25",
+    ], ids=["integer", "decimal", "underflow", "long-integer", "overflow"])
+    def test_numeric_text_outside_excel_precision(self, text: str) -> None:
+        assert _coerce_cell(text) == text
 
 
 class TestXlsxFailClosed:
@@ -117,6 +126,27 @@ class TestXlsxFailClosed:
 @openpyxl_required
 class TestXlsxExport:
     """真导出（需 openpyxl）：派生单元格 / 合并区 / 数值 + 无表退化。"""
+
+    @pytest.mark.parametrize("extra", [False, True])
+    def test_text_limit_counts_nonempty_lines(
+        self, tmp_path: Path, *, extra: bool,
+    ) -> None:
+        import openpyxl
+
+        values = ["=1+2", "#N/A", *map(str, range(4998))]
+        body = "\n".join(values) + "\n\n  \n" + ("尾行" if extra else "")
+        source = _build_doc(tmp_path, body)
+        out = tmp_path / "text.xlsx"
+        XlsxExporter().export(source, source.parent / "images", out)
+        book = openpyxl.load_workbook(out, data_only=True)
+        try:
+            cells = [row[0] for row in book.active.values]
+            assert cells[:len(values)] == values
+            assert len(cells) == len(values) + int(extra)
+            if extra:
+                assert "已截断" in cells[-1]
+        finally:
+            book.close()
 
     def test_exports_wrapped_tables_without_source_examples(
         self, tmp_path: Path,

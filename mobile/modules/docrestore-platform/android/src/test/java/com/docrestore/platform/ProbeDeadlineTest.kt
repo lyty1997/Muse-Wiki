@@ -14,6 +14,64 @@ import org.junit.Test
 
 class ProbeDeadlineTest {
   @Test
+  fun `body interruption does not preempt executor termination`() {
+    try {
+      Thread.currentThread().interrupt()
+      assertTrue(confirmProbeExecutorCleanup({}, {}, {}, {
+        Thread.sleep(1)
+        true
+      }))
+      assertTrue(Thread.currentThread().isInterrupted)
+    } finally {
+      Thread.interrupted()
+    }
+  }
+
+  @Test
+  fun `interrupted observation releases registration before restoring interrupt`() {
+    Thread.interrupted()
+    try {
+      var released = false
+      val result = observeRegisteredProbe(
+        register = {},
+        observe = {
+          Thread.currentThread().interrupt()
+          java.util.concurrent.CountDownLatch(1).await()
+          ProbeCode.OK
+        },
+        unregister = {
+          assertFalse(Thread.currentThread().isInterrupted)
+          released = true
+          true
+        },
+      )
+      assertTrue(released)
+      assertEquals(ProbeCode.OPERATION_REJECTED to ProbeCleanup.COMPLETE, result)
+      assertTrue(Thread.currentThread().isInterrupted)
+    } finally {
+      Thread.interrupted()
+    }
+  }
+
+  @Test
+  fun `registration failure has no cleanup and cleanup failure takes precedence`() {
+    assertEquals(
+      ProbeCode.PERMISSION_REQUIRED to ProbeCleanup.NOT_APPLICABLE,
+      observeRegisteredProbe({ throw SecurityException() }, { error("observe") }, { error("stop") }),
+    )
+    for (code in listOf(ProbeCode.OK, ProbeCode.TIMEOUT, ProbeCode.NO_WIFI_NETWORK)) {
+      assertEquals(
+        code to ProbeCleanup.COMPLETE,
+        observeRegisteredProbe({}, { code }, { true }),
+      )
+      assertEquals(
+        ProbeCode.CLEANUP_FAILED to ProbeCleanup.FAILED,
+        observeRegisteredProbe({}, { code }, { false }),
+      )
+    }
+  }
+
+  @Test
   fun `direct and standard wrapped deadline failures are recognized`() {
     val failures = listOf(
       TimeoutException(),

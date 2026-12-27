@@ -125,11 +125,16 @@ from docrestore.output.geometry_reference import (
     remove_legacy_geometry_image,
 )
 from docrestore.output.markdown_refs import (
-    iter_page_markers, markdown_lines, page_marker_candidates, page_marker_names,
-    rendered_inline_text,
+    PageSyntax, iter_page_markers, markdown_lines, page_marker_candidates,
+    page_marker_names, rendered_inline_text,
 )
 from docrestore.output.original import ORIGINAL_FILENAME, bind_original
-from docrestore.output.renderer import PPTX_IMAGES_FILENAME, PageReferences, Renderer
+from docrestore.output.renderer import (
+    PPTX_IMAGES_FILENAME,
+    PageReferences,
+    Renderer,
+    strip_page_markers,
+)
 from docrestore.output.doc_meta_sidecar import (
     DOC_META_FILENAME, with_entity_check_notice,
 )
@@ -2150,6 +2155,20 @@ def _preserves_protected_records(
     )
 
 
+def _preserves_document(
+    source: str, output: str, page_names: Collection[str] | None, *, protected: bool,
+) -> bool:
+    """先验证页序和来源，再按下载稿的连续语法核对表格与插图。"""
+    if source == output:
+        return True
+    check = _preserves_protected_records if protected else preserves_plain_records
+    if not check(source, output):
+        return False
+    return not page_names or preserves_tables_and_images(
+        strip_page_markers(source, page_names), strip_page_markers(output, page_names),
+    )
+
+
 def _mark_record_preservation_failure() -> None:
     policy = current_egress_policy()
     if policy is not None:
@@ -3297,15 +3316,9 @@ class Pipeline:
                     preserve_inputs=True,
                     alternate_dir=image_dir / stem if single else image_dir,
                 )
-                render = (
-                    await _finish_before_cancel(operation, on_cancel=cancelled.set)
-                    if private else await operation
-                )
+                render = await _finish_before_cancel(operation, on_cancel=cancelled.set)
                 if not render.rendered:
                     raise ValueError("PDF 未成功渲染任何页面")
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
             except Exception as exc:
                 if private:
                     logger.warning("PDF 渲染失败（记为部分失败）")
@@ -3327,6 +3340,25 @@ class Pipeline:
                 continue
             renders[out_dir] = render
         return failures, renders
+
+    @contextlib.asynccontextmanager
+    async def _tree_scope(
+        self, output_dir: Path, private: bool,
+    ) -> AsyncIterator[tuple[Profiler, list[ProcessTerminationError]]]:
+        """单册异常与多册结果中的未终止写者，优先于后续元数据和计时收尾失败。"""
+        failures: list[ProcessTerminationError] = []
+        try:
+            async with self._task_profiler(output_dir, private=private) as context:
+                profiler, _ = context
+                try:
+                    yield profiler, failures
+                except ProcessTerminationError as exc:
+                    failures.append(exc)
+                    raise
+        except BaseException:
+            if failures:
+                raise failures[0] from None
+            raise
 
     async def process_tree(
         self,
@@ -3354,9 +3386,7 @@ class Pipeline:
         pptxs = await asyncio.to_thread(_scan_pptx, image_dir)
         if private and pptxs:
             raise ValueError("PPTX 直解析尚不支持对正文、插图和预览执行隐私脱敏")
-        async with self._task_profiler(output_dir, private=private) as (
-            profiler, _is_root,
-        ):
+        async with self._tree_scope(output_dir, private) as (profiler, failures):
             with profiler.stage(
                 "pipeline.total",
                 image_dir=str(image_dir),
@@ -3418,7 +3448,7 @@ class Pipeline:
                     # 多子目录共享相同的分册登记和缺页处理。
                     results = await self._process_subdirs(
                         leaf_dirs, image_dir, output_dir, on_progress,
-                        llm, gpu_lock, pii, ocr, code, ppt, overrides,
+                        llm, gpu_lock, pii, ocr, code, ppt, overrides, failures,
                     )
                 changed = _attach_pdf_renders(image_dir, results, renders)
                 await self._rewrite_doc_meta_for_pdf(
@@ -3439,6 +3469,7 @@ class Pipeline:
         code: CodeRestoreConfig | None,
         ppt: PowerPointRestoreConfig | None,
         overrides: ImageOverrides,
+        failures: list[ProcessTerminationError],
     ) -> list[PipelineResult]:
         """多子目录分支：按页数降序 warmup cold start，再并发剩余子目录。
 
@@ -3503,21 +3534,24 @@ class Pipeline:
             _raise_leaf_termination_failure(leaves)
             raise
         leaves_in_order = [warmup_leaf, *rest]
+        failures.extend(
+            item for item in raw if isinstance(item, ProcessTerminationError)
+        )
         results: list[PipelineResult] = []
         for leaf, item in zip(leaves_in_order, raw, strict=True):
             if isinstance(item, asyncio.CancelledError):
                 raise item
             if isinstance(item, BaseException):
                 rel = leaf.relative_to(image_dir)
-                if private:
+                if isinstance(item, ProcessTerminationError):
+                    error = ProcessTerminationError.code
+                elif private:
                     logger.warning("脱敏分册处理失败（记为部分失败）")
                     error = "脱敏分册处理失败，请查看质量报告"
                     if isinstance(
                         item, (PrivateProcessingFailure, PrivateValidationFailure),
                     ):
                         error = str(item)
-                    elif isinstance(item, ProcessTerminationError):
-                        error = ProcessTerminationError.code
                 else:
                     logger.warning(
                         "子目录 %s 处理失败（记为部分失败）: %s",
@@ -4272,6 +4306,7 @@ class Pipeline:
 
         ordered_pages: list[PageOCR] = []
         bodies: list[str] = []
+        page_syntax = PageSyntax()
         pending: list[int] = []  # 早窗口推迟精修的页在 bodies 中的下标
         idx = 0
 
@@ -4327,11 +4362,12 @@ class Pipeline:
                 break
             # 图片引用先加 OCR 目录前缀（与文档模式同一真相源），精修在其上做
             _, directory = references.register(page)
+            prefix = page_syntax.advance(page.text)
             if guard is not None:
                 if not pii_done:
                     # 实体模型仍看得到署名的完整原始上下文，只有本机使用这份输入。
                     raw_accum.append(guard.redact_structured(
-                        rewrite_image_refs_to_ocr_dir(page, directory).strip(),
+                        rewrite_image_refs_to_ocr_dir(page, directory, prefix=prefix),
                     ))
                 page = await asyncio.to_thread(_check_slide_source, page, guard)
                 if page.pii_check_incomplete:
@@ -4341,7 +4377,7 @@ class Pipeline:
                         refiner = None
                         refining = False
                         update_egress_policy(block_cloud=True, lexicon=entity_lexicon)
-            body = rewrite_image_refs_to_ocr_dir(page, directory).strip()
+            body = rewrite_image_refs_to_ocr_dir(page, directory, prefix=prefix)
             # 积累阈值页后建一次实体词表（仅开 name 开关时实际检测，否则 None）
             if (
                 guard is not None
@@ -6375,12 +6411,13 @@ class Pipeline:
             )
             doc = replace(doc, markdown=candidate)
             source_markdown = source
-        if (not local_document and not (
-            _preserves_protected_records(source_markdown, doc.markdown)
-            if pii_cfg.enable else preserves_plain_records(
-                source_markdown, doc.markdown,
-            )
-        )):
+        registered = (
+            set(references.source_names) if references and not local_document
+            else {page.image_path.name for page in pages_ref}
+        )
+        if not local_document and not _preserves_document(
+            source_markdown, doc.markdown, registered, protected=pii_cfg.enable,
+        ):
             _mark_record_preservation_failure()
             cache.discard_used_segments()
             doc = replace(doc, markdown=source_markdown, gaps=[])
@@ -6405,7 +6442,7 @@ class Pipeline:
             with profiler.stage("llm.final_refine"):
                 doc, truncated = await self._do_final_refine(
                     doc, output_dir, llm, report_fn, cache, llm_cfg,
-                    page_names=references.source_names.keys() if references else None,
+                    page_names=registered,
                 )
 
         # A-2 信号 4：final_refine 输出仍有重复 H2 → 带提示重做一次
@@ -6417,6 +6454,7 @@ class Pipeline:
                 doc, output_dir, llm, report_fn, cache, llm_cfg,
                 quality, initial_truncated=truncated,
                 include_titles=not pii_cfg.enable,
+                page_names=registered,
             )
 
         # 程序化 HTML 表格去重：LLM 对长表（200+ 字符 HTML）跨段去重不稳定，
@@ -6426,8 +6464,10 @@ class Pipeline:
             (doc.markdown, []) if pii_cfg.enable or local_document or repeat_fallback
             else dedup_html_tables(doc.markdown)
         )
-        if (removed and table_signature_counts(source_markdown)
-                - table_signature_counts(new_md)):
+        if removed and (
+            table_signature_counts(strip_page_markers(source_markdown, registered))
+            - table_signature_counts(strip_page_markers(new_md, registered))
+        ):
             # 最终稿不能因为相似度而丢失归并后来源中仍存在的表格记录。
             logger.info("相似表格未通过来源记录核验，保留 %d 个候选", len(removed))
             if quality is not None:
@@ -6526,11 +6566,9 @@ class Pipeline:
         if pii_cfg.enable and not local_document:
             doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
         # 补缺口和程序化清洗也可能改变跨页块，发布前仍以完整来源为准。
-        if not (
-            _preserves_protected_records(source_markdown, doc.markdown)
-            if pii_cfg.enable or local_document else preserves_plain_records(
-                source_markdown, doc.markdown,
-            )
+        if not _preserves_document(
+            source_markdown, doc.markdown, registered,
+            protected=pii_cfg.enable or local_document,
         ):
             _mark_record_preservation_failure()
             cache.discard_used_segments()
@@ -7629,9 +7667,16 @@ class Pipeline:
                         "缺口补充失败（after_image=%s），跳过",
                         gap.after_image, exc_info=True,
                     )
+                await _warn_unfilled_gap(
+                    quality, name, "llm.gap_failed", "缺口补充失败，保留缺口待复核",
+                )
                 continue
 
             if not filled_text:
+                await _warn_unfilled_gap(
+                    quality, name, "llm.gap_unverified",
+                    "未能取得可核对的完整补文，保留缺口待复核",
+                )
                 continue
 
             try:
@@ -7858,6 +7903,7 @@ class Pipeline:
         *,
         initial_truncated: bool,
         include_titles: bool = True,
+        page_names: Collection[str] | None = None,
     ) -> tuple[MergedDocument, bool]:
         """A-2 信号 4：final_refine 输出仍有重复 H2 → 带提示重做一次。
 
@@ -7896,7 +7942,7 @@ class Pipeline:
                 gaps=[],
             ),
             output_dir, llm, report_fn, cache, llm_cfg,
-            retry_hint=hint,
+            retry_hint=hint, page_names=page_names,
         )
         if retry_trunc:
             logger.warning(
@@ -8043,13 +8089,9 @@ class Pipeline:
                 if cache_incomplete:
                     cached = None
                 else:
-                    if not (
-                        _preserves_protected_records(
-                            doc.markdown, checked_cached.markdown,
-                        )
-                        if guard is not None else preserves_plain_records(
-                            doc.markdown, checked_cached.markdown,
-                        )
+                    if not _preserves_document(
+                        doc.markdown, checked_cached.markdown, page_names,
+                        protected=guard is not None,
                     ):
                         _mark_record_preservation_failure()
                         cache.discard_final(
@@ -8187,11 +8229,8 @@ class Pipeline:
         ).markdown
         if policy is not None and policy.block_cloud:
             return doc, False
-        if not (
-            _preserves_protected_records(doc.markdown, merged_markdown)
-            if guard is not None else preserves_plain_records(
-                doc.markdown, merged_markdown,
-            )
+        if not _preserves_document(
+            doc.markdown, merged_markdown, page_names, protected=guard is not None,
         ):
             _mark_record_preservation_failure()
             return doc, False

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """端到端测试：子目录遍历 → 逐目录 Pipeline → 输出 markdown 文档
 
 用法：
@@ -57,20 +64,13 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from docrestore.models import PipelineResult, TaskProgress
 
 # 项目根目录
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT / "backend"))
-
-# 让 docrestore.* logger 的 INFO 可见（默认 WARNING 会吞掉诊断信息）
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logging.getLogger("docrestore").setLevel(logging.INFO)
-# litellm 太吵，保持 WARNING
-logging.getLogger("litellm").setLevel(logging.WARNING)
-logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 
 
 def _detect_conda_python(env_name: str) -> str:
@@ -90,27 +90,23 @@ def _detect_conda_python(env_name: str) -> str:
     return ""
 
 
-def _print_results(results: Sequence[object]) -> None:
+def _print_results(results: Sequence[PipelineResult]) -> None:
     """打印处理结果摘要。"""
     print(f"  文档数: {len(results)}")
 
     for i, result in enumerate(results):
-        label = getattr(result, "doc_title", "") or f"文档 {i + 1}"
-        output_path = getattr(result, "output_path", None)
-        doc_dir = getattr(result, "doc_dir", "")
-        gaps = getattr(result, "gaps", [])
-
+        if result.error:
+            print(f"\n  [{i + 1}/{len(results)}] 处理失败")
+            continue
+        label = result.doc_title or f"文档 {i + 1}"
         print(f"\n  [{i + 1}/{len(results)}] {label}")
-        print(f"    输出文件: {output_path}")
-        print(f"    子目录: {doc_dir or '（根目录）'}")
-        print(f"    GAP 数量: {len(gaps)}")
-
-        if output_path and Path(str(output_path)).exists():
-            text = Path(str(output_path)).read_text(encoding="utf-8")
-            print(f"    文档长度: {len(text)} 字符")
-            print("\n    === 文档前 500 字符 ===")
-            print(text[:500])
-            print("    === ... ===")
+        print(f"    输出文件: {result.output_path}")
+        print(f"    子目录: {result.doc_dir or '（根目录）'}")
+        print(f"    GAP 数量: {len(result.gaps)}")
+        print(f"    预览长度: {len(result.markdown)} 字符")
+        print("\n    === 预览前 500 字符 ===")
+        print(result.markdown[:500])
+        print("    === ... ===")
 
 
 async def main() -> None:
@@ -120,7 +116,7 @@ async def main() -> None:
         OCRConfig,
         PipelineConfig,
     )
-    from docrestore.pipeline.pipeline import Pipeline
+    from scripts.pipeline_run import pipeline_session, require_success
 
     # 解析命令行参数
     parser = argparse.ArgumentParser(description="端到端测试")
@@ -257,43 +253,35 @@ async def main() -> None:
         ),
     )
 
-    # 创建 pipeline + scheduler（提供 gpu_lock / llm_semaphore，
-    # process_tree 并行分支下保证 OCR 串行 + LLM 限流，否则 stdio 会并发冲突）
-    from docrestore.pipeline.scheduler import PipelineScheduler
-
-    pipeline = Pipeline(config)
-    scheduler = PipelineScheduler(
-        max_concurrent_llm_requests=config.llm.max_concurrent_requests,
-    )
-    pipeline.set_llm_semaphore(scheduler.llm_semaphore)
+    def on_progress(p: TaskProgress) -> None:
+        print(f"  [{p.stage}] {p.message}")
 
     print(f"\n初始化 pipeline（OCR 模型: {args.ocr_model}）...")
-    t0 = time.time()
-    await pipeline.initialize()
-    print(f"初始化完成，耗时 {time.time() - t0:.1f}s")
-
-    # 处理（自动遍历子目录 + LLM 文档聚类）
-    def on_progress(p: object) -> None:
-        """进度回调"""
-        print(f"  [{getattr(p, 'stage', '')}] {getattr(p, 'message', '')}")
-
-    print("\n开始处理...")
-    t1 = time.time()
-
-    results = await pipeline.process_tree(
-        image_dir=image_root,
-        output_dir=output_root,
-        on_progress=on_progress,
-        gpu_lock=scheduler.gpu_lock,
-    )
-
-    elapsed = time.time() - t1
+    t0 = time.monotonic()
+    async with pipeline_session(config) as (pipeline, scheduler):
+        print(f"初始化完成，耗时 {time.monotonic() - t0:.1f}s")
+        print("\n开始处理...")
+        t1 = time.monotonic()
+        results = await pipeline.process_tree(
+            image_dir=image_root,
+            output_dir=output_root,
+            on_progress=on_progress,
+            gpu_lock=scheduler.gpu_lock,
+        )
+        elapsed = time.monotonic() - t1
+        _print_results(results)
+        require_success(results)
     print(f"\n全部处理完成，总耗时 {elapsed:.1f}s")
-    _print_results(results)
-
-    await pipeline.shutdown()
     print("\n完成！")
 
 
 if __name__ == "__main__":
+    sys.path[:0] = [str(PROJECT_ROOT / "backend"), str(PROJECT_ROOT)]
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    logging.getLogger("docrestore").setLevel(logging.INFO)
+    logging.getLogger("litellm").setLevel(logging.WARNING)
+    logging.getLogger("LiteLLM").setLevel(logging.WARNING)
     asyncio.run(main())

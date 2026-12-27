@@ -68,8 +68,8 @@ export const probeResultSchema = z
       });
     }
     if (
-      (result.cleanup === 'failed') !==
-      (result.status === 'failed' && result.code === 'cleanup_failed')
+      (result.cleanup === 'failed') !== (result.code === 'cleanup_failed') ||
+      (result.cleanup === 'failed' && result.status !== 'failed')
     ) {
       context.addIssue({
         code: 'custom',

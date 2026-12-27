@@ -618,7 +618,7 @@ export const en: Record<TranslationKey, string> = {
   "fileUploader.uploading": "Uploading... {uploaded} / {total}",
   "fileUploader.cancelUpload": "Cancel Upload",
   "fileUploader.uploadComplete": "Upload complete: {count} files",
-  "fileUploader.skippedFiles": "Skipped {count} unsupported files",
+  "fileUploader.skippedFiles": "Failed to upload {count} files",
   "fileUploader.useUploaded": "Use Uploaded Files",
   "fileUploader.confirmed": "Confirmed",
   "fileUploader.reselect": "Re-select",
@@ -642,7 +642,7 @@ export const en: Record<TranslationKey, string> = {
 
   // ── Upload preview ──
   "uploadPreview.title": "Upload Preview",
-  "uploadPreview.photoCount": "{count} photos",
+  "uploadPreview.photoCount": "{count} files",
   "uploadPreview.groupCount": "{count} files",
   "uploadPreview.ungrouped": "Ungrouped",
   "uploadPreview.noImages": "No files available",
@@ -729,6 +729,7 @@ export const en: Record<TranslationKey, string> = {
   "errors.api.upload_session_not_found": "Upload session not found",
   "errors.api.upload_session_completed": "Session is finalized, cannot continue",
   "errors.api.upload_session_no_files": "Session has no files",
+  "errors.api.upload_layout_conflict": "Keep PDFs or PPTX files at the top level. Avoid placing photos in both a folder and its subfolders.",
   "errors.api.upload_file_not_found": "Upload file not found",
   "errors.api.cleanup_statuses_empty": "statuses must not be empty",
   "errors.api.cleanup_statuses_invalid":
@@ -780,7 +781,8 @@ export const en: Record<TranslationKey, string> = {
   "errors.task.resultFetchFailed": "Failed to fetch results, please retry",
   "errors.task.createFailed": "Failed to create task",
   "errors.upload.confirmFailed": "Failed to confirm upload",
-  "errors.upload.deleteFailed": "Failed to delete image",
+  "errors.upload.deleteFailed": "Failed to delete file",
+  "errors.upload.receiptMismatch": "The upload response does not match this session or file list. Select the files again.",
   "errors.upload.noneSucceeded": "No files uploaded successfully",
   "errors.upload.batchFailed":
     "Batch {batch}/{total} failed (succeeded {uploaded}/{count}):\n{cause}",

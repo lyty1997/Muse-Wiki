@@ -136,7 +136,7 @@ class PIIConfigRequest(BaseModel):
 
 class CodeRestoreConfigRequest(BaseModel):
     enable: bool | None = None
-    output_files_dir: str | None = None
+    output_files_dir: str | None = None  # 历史兼容字段，代码文件固定写入 files/
     secondary_column_ocr: bool | None = None
     secondary_column_ocr_scale: int | None = None
     secondary_column_ocr_padding_px: int | None = None
@@ -702,7 +702,7 @@ doc-2/images/...
 
 #### POST /api/v1/sources/server — 服务器文件聚合为 image_dir
 
-- 请求：`StageServerSourceRequest { paths: list[str] }`，每条必须是绝对路径、存在、普通文件、后缀在 `_IMAGE_EXTS`
+- 请求：`StageServerSourceRequest { paths: list[str] }`，每条必须是绝对路径、存在、普通文件，后缀为支持的照片、PDF 或 PPTX。同一批只接收一类。
 - 数量上限 `_STAGE_FILES_MAX=5000`
 - 后端在 `tempfile.mkdtemp(prefix="docrestore_src_")` 中为每个源文件创建符号链接，名称冲突时追加 `_1/_2/...`
 - 同目录的 `.docrestore-sources.json` 只保存链接和目标文件身份摘要，数量统计只含原件。
@@ -723,6 +723,11 @@ doc-2/images/...
 | 完成 | `POST` | `/uploads/{sid}/complete` | 标记会话完成，返回 `image_dir`（临时目录）可直接喂给 `create_task` |
 
 - 会话 TTL `_SESSION_TTL_SECONDS=3600`，后台 `_CLEANUP_INTERVAL_SECONDS=1800` 轮询清理
+- 以清洗后的规范相对路径去重、落盘、登记及预览。原文件与目标扩展名不一致、文件与目录冲突时，
+  该项进入 `failed`。只有写入成功的文件确定会话类型。清洗后缺少主文件名时补齐主名并保留后缀。
+- 完成及任务认领前核对已接纳文件的布局。PDF、PPTX 放在根层，照片允许多个并列分册，
+  同一路径的祖先与子目录不能同时放照片。否则返回 400 `UPLOAD_LAYOUT_CONFLICT`，
+  可删除冲突文件后重新确认。避免流水线按根层文档或首个照片目录摄取时漏掉已登记输入。
 - 上传状态属于应用级 `UploadRuntime`（同一 app 的会话表 + `app.state.storage`），不再使用模块全局
   `_sessions`；不同 app / 测试 client 的会话严格隔离
 - 上传写入在 `storage.local_workspace(session.prefix)` 内保持 64 KiB 流式，结束调用 `absorb`；
@@ -730,7 +735,8 @@ doc-2/images/...
   取消、抛异常或 absorb 失败时，先回滚当前半文件与本请求所有尚未登记的已完成文件，再传播主失败
 - TTL / shutdown 清理先删 Storage prefix 再摘 session；删除失败保留记录供重试并留痕，shutdown
   仍继续释放 TaskManager / Pipeline / DB
-- `POST /tasks` 认领上传目录与 TTL 清理共用 session lock：任务在锁内完成校验和内存登记，清理在
+- 请求取消时先等已派发的文件打开、写入与关闭操作结束，再回滚，防止晚到的写者修改同名重试。
+- `POST /tasks` 认领上传目录或其分册与 TTL 清理共用 session lock，任务在锁内完成校验和内存登记，清理在
   锁内重取任务引用，因此旧引用 snapshot 不能误删刚成为任务输入的目录。引用集合只在本次
   核对有效，批量解析文件系统路径放在工作线程，遇到别名仍核对实际路径。无法取得完整
   引用时停止清理。关停时沿用同一解析规则。

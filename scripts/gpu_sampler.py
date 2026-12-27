@@ -13,6 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """nvidia-smi 持续采样，写出 CSV 时序。
 
 用法：
@@ -27,15 +34,19 @@ SIGTERM/SIGINT 信号到来时：
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import FrameType
 
 
-def _run(gpu_id: str, interval_ms: int, output: Path) -> int:
+def _run(
+    gpu_id: str, interval_ms: int, output: Path, *, watch_stdin: bool = False,
+) -> int:
     """启动 nvidia-smi -lms 循环采样，stdout 重定向到 output CSV。"""
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi:
@@ -52,23 +63,43 @@ def _run(gpu_id: str, interval_ms: int, output: Path) -> int:
         f"-lms={interval_ms}",
     ]
 
+    stopping = False
+
+    def stop(_signo: int, _frame: FrameType | None) -> None:
+        nonlocal stopping
+        stopping = True
+
+    def watch_owner() -> None:
+        nonlocal stopping
+        try:
+            # 此管道不传业务数据。仅基准进程持有写端，异常退出也会触发 EOF。
+            os.read(0, 1)
+        finally:
+            stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    if watch_stdin:
+        threading.Thread(target=watch_owner, daemon=True).start()
     with output.open("w", encoding="utf-8", buffering=1) as fout:
         proc = subprocess.Popen(  # noqa: S603 — nvidia_smi 来自 shutil.which
             argv,
+            stdin=subprocess.DEVNULL,
             stdout=fout,
-            stderr=subprocess.PIPE,
         )
-
-        def _stop(_signo: int, _frame: FrameType | None) -> None:
-            """父进程发 SIGTERM/SIGINT 时转发给 nvidia-smi。"""
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGTERM)
-
-        signal.signal(signal.SIGTERM, _stop)
-        signal.signal(signal.SIGINT, _stop)
-
         try:
-            return proc.wait()
+            while not stopping:
+                try:
+                    return proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+            proc.terminate()
+            try:
+                return proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return 0
         finally:
             # 若 wait 被打断，兜底确保子进程退出
             if proc.poll() is None:
@@ -86,9 +117,12 @@ def main() -> None:
         "--interval-ms", type=int, default=500, help="采样间隔（毫秒）",
     )
     parser.add_argument("--output", required=True, help="输出 CSV 路径")
+    parser.add_argument("--watch-stdin", action="store_true", help="父进程关闭管道后停止")
     args = parser.parse_args()
 
-    rc = _run(args.gpu_id, args.interval_ms, Path(args.output))
+    rc = _run(
+        args.gpu_id, args.interval_ms, Path(args.output), watch_stdin=args.watch_stdin,
+    )
     # nvidia-smi 被 SIGTERM 打断时返回非 0，不作为失败看待
     sys.exit(0 if rc in (0, -signal.SIGTERM, 143) else rc)
 

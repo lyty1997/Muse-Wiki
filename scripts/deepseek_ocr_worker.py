@@ -37,8 +37,8 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
+from collections.abc import Callable
 import hashlib
 from importlib.metadata import version as distribution_version
 from io import BytesIO
@@ -356,31 +356,8 @@ class Worker:
             # 加载图片 + 预处理（CPU，几十 ms）
             image, input_sha256 = self._read_image(img_path)
             image_size = image.size
-            prompt = str(self._config.get(
-                "prompt",
-                "<image>\nFree OCR.\n<|grounding|>Convert the document to markdown.",
-            ))
-            image_features = self._preprocessor.preprocess(image, prompt)
-
-            # 推理（GPU，秒级；并发 gather 时 vLLM continuous batching）
-            request: dict[str, Any] = {
-                "prompt": prompt,
-                "multi_modal_data": {"image": image_features},
-            }
-            request_id = f"req-{stem}-{int(time.time() * 1000)}"
-
-            full_text = ""
-            async for output in self._engine.generate(
-                request, self._sampling_params, request_id
-            ):
-                if output.outputs:
-                    full_text = output.outputs[0].text
-
+            full_text = await self._reocr(image, stem)
             t_gpu_done = time.monotonic()
-
-            has_eos = full_text.endswith("</s>") or (
-                not full_text.endswith("...")
-            )
 
             # 保存原始输出
             ori_path = ocr_dir / "result_ori.mmd"
@@ -394,15 +371,14 @@ class Worker:
                 )
 
             # grounding 解析 + 图片裁剪（CPU）
-            regions, counts = self._parse_grounding(full_text, image, images_dir)
+            regions, cleaned_text = self._parse_grounding(full_text, image, images_dir)
 
             # 生成 result.mmd
-            cleaned_text = self._replace_grounding_tags(full_text, counts)
             result_path = ocr_dir / "result.mmd"
             result_path.write_text(cleaned_text, encoding="utf-8")
 
             # 保存可视化
-            self._save_visualization(image, full_text, ocr_dir)
+            self._save_visualization(image, regions, ocr_dir)
 
             # 序列化 regions
             regions_data: list[dict[str, object]] = []
@@ -429,7 +405,8 @@ class Worker:
                 "image_size": list(image_size),
                 "regions": regions_data,
                 "crop_sha256": crops,
-                "has_eos": has_eos,
+                "has_eos": True,
+                "finish_reason": "stop",
                 "ocr_dir": str(ocr_dir),
                 "profile": {
                     "gpu_ms": int((t_gpu_done - t_start) * 1000),
@@ -464,7 +441,10 @@ class Worker:
                     raw_text, image, img_path.stem, None, column_filter_min_sidebar,
                 )
             cleaned = self._replace_grounding_tags(raw_text)
-            return {"ok": True, "raw_text": cleaned, "input_sha256": input_sha256}
+            return {
+                "ok": True, "raw_text": cleaned, "input_sha256": input_sha256,
+                "finish_reason": "stop",
+            }
         except Exception as exc:
             logger.exception("reocr_page 失败: %s", image_path)
             return {"ok": False, "error": str(exc)}
@@ -605,7 +585,7 @@ class Worker:
     # --- 内部方法 ---
 
     async def _reocr(self, image: Any, stem: str) -> str:
-        """对图片重新跑 OCR 推理，返回原始文本。"""
+        """首遍、侧栏重跑和补缺都只接收正常结束的累积结果。"""
         prompt = str(self._config.get(
             "prompt",
             "<image>\nFree OCR.\n<|grounding|>Convert the document to markdown.",
@@ -616,16 +596,21 @@ class Worker:
             "prompt": prompt,
             "multi_modal_data": {"image": image_features},
         }
-        request_id = f"req-{stem}-reocr-{int(time.time())}"
+        request_id = f"req-{stem}-{time.monotonic_ns()}"
 
-        full_text = ""
+        last = None
         async for output in self._engine.generate(
             request, self._sampling_params, request_id
         ):
-            if output.outputs:
-                full_text = output.outputs[0].text
-
-        return full_text
+            last = output
+        if last is None or len(last.outputs) != 1:
+            raise RuntimeError("DeepSeek OCR 结束时缺少唯一结果")
+        completion = last.outputs[0]
+        reason = getattr(completion, "finish_reason", None)
+        if reason != "stop" or not isinstance(completion.text, str):
+            detail = reason if reason in ("length", "abort") else "invalid"
+            raise RuntimeError(f"DeepSeek OCR 未正常结束 ({detail})")
+        return completion.text
 
     async def _apply_column_filter(
         self,
@@ -683,143 +668,78 @@ class Worker:
         text: str,
         image: Any,
         images_dir: Path,
-    ) -> tuple[list[dict[str, Any]], list[int]]:
-        """解析 grounding 标签，裁剪 image 区域。
-
-        同时返回每个 image 标签占用的编号数，裁图失败也保留原位。
-        """
-        pattern = re.compile(
-            r"<\|ref\|>(.*?)<\|/ref\|>"
-            r"<\|det\|>(.*?)<\|/det\|>",
-            re.DOTALL,
-        )
-        matches = pattern.findall(text)
+    ) -> tuple[list[dict[str, Any]], str]:
+        """裁图与正文替换共享同一次遍历和编号，失败的框位不出借给后图。"""
         w, h = image.size
-
         regions: list[dict[str, Any]] = []
-        counts: list[int] = []
-        img_idx = 0
 
-        for label, coords_str in matches:
-            try:
-                coords_list = ast.literal_eval(coords_str)
-            except (ValueError, SyntaxError):
-                logger.warning("grounding 坐标解析失败: %s", coords_str[:50])
-                coords_list = []
-
-            boxes = [
-                box for box in coords_list if isinstance(box, (list, tuple))
-                and len(box) == 4
-            ] if isinstance(coords_list, (list, tuple)) else []
+        def collect(label: str, box: tuple[int, int, int, int], index: int) -> None:
+            x1, y1, x2, y2 = box
+            bbox = (x1 * w // 999, y1 * h // 999, x2 * w // 999, y2 * h // 999)
+            cropped_path: str | None = None
             if label == "image":
-                counts.append(max(1, len(boxes)))
-                if not boxes:
-                    img_idx += 1
-            for coords in boxes:
-                x1 = int(coords[0] / 999 * w)
-                y1 = int(coords[1] / 999 * h)
-                x2 = int(coords[2] / 999 * w)
-                y2 = int(coords[3] / 999 * h)
-                bbox = (x1, y1, x2, y2)
-
-                cropped_path: str | None = None
-                if label == "image":
-                    crop_file = images_dir / f"{img_idx}.jpg"
-                    img_idx += 1
-                    try:
-                        cropped = image.crop(bbox)
+                crop_file = images_dir / f"{index}.jpg"
+                try:
+                    with image.crop(bbox) as cropped:
                         cropped.save(str(crop_file))
-                        cropped_path = str(crop_file)
-                    except Exception:
-                        logger.warning(
-                            "图片裁剪失败: bbox=%s", bbox, exc_info=True,
-                        )
+                    cropped_path = str(crop_file)
+                except Exception:
+                    logger.warning("图片裁剪失败: bbox=%s", bbox, exc_info=True)
+            regions.append({"bbox": bbox, "label": label, "cropped_path": cropped_path})
 
-                regions.append({
-                    "bbox": bbox,
-                    "label": label,
-                    "cropped_path": cropped_path,
-                })
-
-        return regions, counts
+        return_text = Worker._replace_grounding_tags(text, collect)
+        return regions, return_text
 
     @staticmethod
-    def _replace_grounding_tags(text: str, counts: list[int] | None = None) -> str:
-        """替换 grounding 标签为 markdown 图片引用或删除。"""
-        img_idx = 0
-        sizes = iter(counts or ())
+    def _replace_grounding_tags(
+        text: str,
+        collect: Callable[[str, tuple[int, int, int, int], int], None] | None = None,
+    ) -> str:
+        """首遍和补缺均按原始框位生成图片引用，补缺不写图。"""
+        from docrestore.ocr.grounding import GROUNDING_TAG, grounding_boxes
 
-        def _replace_image(m: re.Match[str]) -> str:
-            nonlocal img_idx
-            label = m.group(1)
-            if label == "image":
-                start = img_idx
-                img_idx += next(sizes, 1)
-                return "".join(f"![](images/{i}.jpg)\n" for i in range(start, img_idx))
-            return ""
+        index = 0
 
-        pattern = re.compile(
-            r"<\|ref\|>(.*?)<\|/ref\|>"
-            r"<\|det\|>.*?<\|/det\|>",
-            re.DOTALL,
-        )
-        result = pattern.sub(_replace_image, text)
-        return (
-            result.replace("\\coloneqq", ":=")
-            .replace("\\eqqcolon", "=:")
-        )
+        def replace(m: re.Match[str]) -> str:
+            nonlocal index
+            label, coords = m.groups()
+            refs = []
+            for box in grounding_boxes(coords):
+                if box is None:
+                    logger.warning("grounding 框无效，保留原图片编号")
+                elif collect is not None:
+                    collect(label, box, index)
+                if label == "image":
+                    refs.append(f"![](images/{index}.jpg)\n")
+                    index += 1
+            return "".join(refs)
+
+        result = GROUNDING_TAG.sub(replace, text)
+        return result.replace("\\coloneqq", ":=").replace("\\eqqcolon", "=:")
 
     @staticmethod
     def _save_visualization(
         image: Any,
-        text: str,
+        regions: list[dict[str, Any]],
         ocr_dir: Path,
     ) -> None:
-        """保存带 bounding box 的可视化图片。"""
+        """只绘制本次裁图使用的区域。"""
         from PIL import ImageDraw, ImageFont
 
-        pattern = re.compile(
-            r"<\|ref\|>(.*?)<\|/ref\|>"
-            r"<\|det\|>(.*?)<\|/det\|>",
-            re.DOTALL,
-        )
-        matches = pattern.findall(text)
-        if not matches:
+        if not regions:
             return
-
-        w, h = image.size
-        img_draw = image.copy()
-        draw = ImageDraw.Draw(img_draw)
-        font = ImageFont.load_default()
-
-        for label, coords_str in matches:
-            try:
-                coords_list = ast.literal_eval(coords_str)
-            except (ValueError, SyntaxError):
-                continue
-
-            for coords in coords_list:
-                if len(coords) != 4:
-                    continue
-                x1 = int(coords[0] / 999 * w)
-                y1 = int(coords[1] / 999 * h)
-                x2 = int(coords[2] / 999 * w)
-                y2 = int(coords[3] / 999 * h)
-
+        with image.copy() as img_draw:
+            draw = ImageDraw.Draw(img_draw)
+            font = ImageFont.load_default()
+            for region in regions:
+                x1, y1, x2, y2 = region["bbox"]
+                label = region["label"]
                 x1, x2 = min(x1, x2), max(x1, x2)
                 y1, y2 = min(y1, y2), max(y1, y2)
-
                 width = 4 if label == "title" else 2
-                draw.rectangle(
-                    [x1, y1, x2, y2], outline="red", width=width,
-                )
-                text_y = max(0, y1 - 15)
-                draw.text(
-                    (x1, text_y), label, font=font, fill="red",
-                )
-
-        viz_path = ocr_dir / "result_with_boxes.jpg"
-        img_draw.save(str(viz_path))
+                draw.rectangle([x1, y1, x2, y2], outline="red", width=width)
+                draw.text((x1, max(0, y1 - 15)), label, font=font, fill="red")
+            img_draw.save(str(ocr_dir / "result_with_boxes.jpg"))
 
 
 def main() -> None:

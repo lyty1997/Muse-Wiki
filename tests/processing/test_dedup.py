@@ -33,7 +33,9 @@ from docrestore.output.markdown_refs import (
     _PARSER, PageImageLabels, image_references, image_spans, markdown_blocks,
     reading_markup,
 )
-from docrestore.output.renderer import Renderer
+from docrestore.output.renderer import (
+    PageReferences, Renderer, published_images, strip_page_markers,
+)
 from docrestore.pipeline.config import DedupConfig
 from docrestore.processing.dedup import (
     AdjacentSourceReview, IncrementalMerger, PageDeduplicator, retain_field_context,
@@ -185,6 +187,160 @@ def test_cross_page_image_reference_without_a_second_definition_is_preserved() -
     assert second.text in merged
     paths = [src for _, src, _ in image_references(merged)]
     assert paths == ["one_OCR/images/0.jpg"] * 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("private", [None, False, True])
+def test_cross_page_definition_owns_only_used_crops(
+    tmp_path: Path, reverse: bool, private: bool | None,
+) -> None:
+    """同名裁图只从定义页取，未用、仅作链接和示例的定义不能触发复制。"""
+    unused = "[链接][普通]\n\n[普通]: images/1.jpg\n[闲置]: images/2.jpg"
+    example = "`![示例][闲置]`"
+    label = "图　例"
+    bodies = {
+        "a": f"![甲][{label}] [查看][{label}]\n\n{example}\n\n![本页](images/0.jpg)",
+        "b": f'\ufeff> [{label}]:\r\n> <images/0.jpg> "题"\r\n\r\n{unused}',
+    }
+    pages: list[PageOCR] = []
+    source, out = tmp_path / "source", tmp_path / "out"
+    for name, body in bodies.items():
+        root = source / f"{name}_cropped_OCR"
+        (root / "images").mkdir(parents=True)
+        for index in range(3):
+            (root / f"images/{index}.jpg").write_bytes(f"{name}{index}".encode())
+        pages.append(PageOCR(Path(name + ".jpg"), (1, 1), body, output_dir=root))
+    if reverse:
+        pages.reverse()
+    refs = PageReferences(private=private) if private is not None else None
+    stream = IncrementalMerger(DedupConfig())
+    for page in pages:
+        if refs is None:
+            stream.add_page(page)
+        else:
+            before = stream.get_markdown()
+            name, key = refs.register(page)
+            stream.add_page(page, page_name=name, ocr_dirname=key)
+            assert stream.get_markdown().startswith(before)
+    merged = stream.get_markdown()
+    if refs is None:
+        assert merged == _make_dedup().merge_all_pages(pages).markdown
+    if private and refs is not None:
+        assert "_cropped" not in merged
+        assert not any("]:" in merged[a:b] for a, b in refs.request_ranges(merged))
+    result, _ = Renderer.resolve_images(
+        merged, out, ocr_root_dir=source, references=refs,
+    )
+    paths = [src for _, src, _ in image_references(result)]
+    assert len(paths) == 2
+    assert sorted(f.read_bytes() for f in (out / "images").iterdir()) == [b"a0", b"b0"]
+    assert [(out / src).read_bytes() for src in paths] == [b"b0", b"a0"]
+    assert unused in result
+    assert example in result
+    assert f'<a href="{paths[0]}" title="题">' in _PARSER.render(result)
+    if refs is not None:
+        refs.finish(pages, out)
+        assert published_images(out, out) == frozenset(paths)
+        assert refs.missing_crop_counts() == []
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_cross_page_missing_crop_is_counted_on_the_definition_page(
+    tmp_path: Path, private: bool,
+) -> None:
+    refs = PageReferences(private=private)
+    stream = IncrementalMerger(DedupConfig())
+    for name, text in (("a", "![甲][x]"), ("b", "[x]: images/7.jpg")):
+        page = PageOCR(Path(f"{name}.png"), (1, 1), text, crop_sha256={})
+        marker, key = refs.register(page)
+        stream.add_page(page, page_name=marker, ocr_dirname=key)
+    Renderer.resolve_images(stream.get_markdown(), tmp_path, references=refs)
+    assert refs.missing_crop_counts() == [(2, 1)]
+    assert not list((tmp_path / "images").iterdir())
+
+
+@pytest.mark.parametrize("mode", ["batch", "stream", "registered", "private"])
+@pytest.mark.parametrize(("bodies", "owner"), [
+    (["![甲][x]\n\n~~~md", "[x]: images/0.jpg\n\n~~~", "[x]: images/0.jpg"], 2),
+    (["![甲][x]\n\n~~~md", "[x]: images/0.jpg\n\n~~~", '[x]: images/0.jpg "题"'], 2),
+    (["<!--", "[x]: images/0.jpg", "-->", "[x]: images/0.jpg", "![甲][x]"], 3),
+    (["~~~", "[x]: images/0.jpg", "~~~", "[x]: images/0.jpg", "![甲][x]"], 3),
+    (["开头\n\n重叠\n\n[x]: images/0.jpg",
+      "重叠\n\n[x]: images/0.jpg\n\n结束", "![甲][x]"], 0),
+])
+def test_definition_uses_retained_source_row(
+    tmp_path: Path, mode: str, bodies: list[str], owner: int,
+) -> None:
+    """跨页围栏、注释和重叠都可能让登记首项或最近页标与有效定义的来源不一致。"""
+    refs = (PageReferences(private=mode == "private")
+            if mode in {"registered", "private"} else None)
+    pages = []
+    stream = IncrementalMerger(DedupConfig())
+    source, out = tmp_path / "source", tmp_path / "delivery"
+    for index, body in enumerate(bodies):
+        directory = source / f"p{index}_OCR"
+        crop = directory / "images/0.jpg"
+        crop.parent.mkdir(parents=True)
+        crop.write_bytes(bytes([index]))
+        page = PageOCR(Path(f"p{index}.png"), (1, 1), body, output_dir=directory)
+        pages.append(page)
+        if refs:
+            name, key = refs.register(page)
+            stream.add_page(page, page_name=name, ocr_dirname=key)
+        else:
+            stream.add_page(page)
+    merged = (_make_dedup().merge_all_pages(pages).markdown
+              if mode == "batch" else stream.get_markdown())
+    names = set(refs.source_names) if refs else {p.image_path.name for p in pages}
+    preview, _ = Renderer.resolve_images(
+        merged, out, ocr_root_dir=source, references=refs,
+    )
+    body = strip_page_markers(preview, names)
+    (_, path, _), = image_references(body)
+    assert (out / path).read_bytes() == bytes([owner])
+    assert list((out / "images").iterdir()) == [out / path]
+    if owner:
+        assert bodies[1] in body
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_delivery_number_does_not_register_a_new_private_request(
+    tmp_path: Path, before: bool,
+) -> None:
+    """交付时才使用的编号不在请求材料中，模型补出的同形引用仍然无效。"""
+    refs = PageReferences(private=True)
+    use, definition = "![甲][x]", "[x]: images/7.jpg"
+    first, _ = refs.register(PageOCR(Path("one.png"), (1, 1), use))
+    second, key = refs.register(PageOCR(Path("two.png"), (1, 1), definition))
+    crop = tmp_path / "two_OCR/images/7.jpg"
+    crop.parent.mkdir(parents=True)
+    crop.write_bytes(b"source")
+    guessed = f"![乙]({key}/images/0.jpg)"
+    lines = [f"<!-- page: {first} -->\n{use}", f"<!-- page: {second} -->\n{definition}"]
+    lines.insert(0 if before else len(lines), guessed)
+    body = "\n\n".join(lines)
+    assert refs.request_ranges(guessed) == ()
+    result, protected = Renderer.resolve_images(body, tmp_path, references=refs)
+    assert refs.request_ranges(guessed) == ()
+    assert len(protected) == 1
+    assert "![乙]()" in result
+    (_, src, _), = image_references(result)
+    assert (tmp_path / src).read_bytes() == crop.read_bytes()
+
+
+def test_missing_source_row_cannot_borrow_a_crop_from_code(tmp_path: Path) -> None:
+    refs = PageReferences(private=True)
+    definition = "[x]: images/0.jpg"
+    source = ["![图][x]\n\n~~~md", definition, "~~~\n\n正文"]
+    stream = IncrementalMerger(DedupConfig())
+    for i, text in enumerate(source):
+        page = PageOCR(Path(f"{i}.jpg"), (1, 1), text)
+        name, key = refs.register(page)
+        stream.add_page(page, page_name=name, ocr_dirname=key)
+    changed = stream.get_markdown() + "\n\n" + definition
+    with pytest.raises(ValueError, match="来源行"):
+        Renderer.resolve_images(changed, tmp_path, references=refs)
+    assert not list((tmp_path / "images").iterdir())
 
 
 def test_retained_field_context_is_bounded_and_drops_other_text() -> None:

@@ -806,6 +806,27 @@ async def test_hidden_and_indentation(
     assert any(code + "\n\n" + literal in c.text for c in result.chunks)
 
 
+@pytest.mark.parametrize(("source", "body"), [
+    ("~~~\n~~~", ""),
+    ("> ~~~txt\n>     \n> ~~~", ""),
+    ("- ~~~txt\n  \n  ~~~", ""),
+    ("~~~py\n" + "x" * TARGET + "\n~~~", "x" * TARGET),
+    ("~~~txt\n<img hidden src=a>", "<img hidden src=a>"),
+    ("~~~\n***\n~~~", "***"),
+])
+async def test_only_fence_content_is_body(
+    desk: AsyncClient, store: Store, owner: Principal, source: str, body: str,
+) -> None:
+    item = await prepare(desk, pasted(source))
+    saved = await admit(desk, store, item)
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    assert not result.figures
+    assert len(result.chunks) == int(bool(body))
+    if body:
+        assert body in result.chunks[0].text
+
+
 async def test_oversized_header(
     desk: AsyncClient, store: Store, owner: Principal,
 ) -> None:

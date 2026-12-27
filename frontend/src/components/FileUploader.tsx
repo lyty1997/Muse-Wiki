@@ -64,6 +64,7 @@ export function FileUploader({
     failedFiles,
     uploadedFiles,
     deletingFileIds,
+    confirming,
     imageDir,
     error,
     startUpload,
@@ -224,19 +225,27 @@ export function FileUploader({
           <UploadPreviewPanel
             files={uploadedFiles}
             deletingFileIds={deletingFileIds}
+            disabled={disabled || confirming || imageDir !== undefined}
             onDelete={(fileId) => {
               void deleteUploadedFile(fileId);
             }}
           />
+          {error !== undefined && (
+            <div className="upload-error" role="alert">
+              <p>{renderLocalized(error, t)}</p>
+            </div>
+          )}
           <button
             type="button"
             className={`btn-use-upload${imageDir === undefined ? "" : " confirmed"}`}
             onClick={handleComplete}
-            disabled={uploadedFiles.length === 0 || imageDir !== undefined}
+            disabled={disabled || confirming || deletingFileIds.length > 0 ||
+              uploadedFiles.length === 0 || imageDir !== undefined}
+            aria-busy={confirming}
           >
             {imageDir === undefined ? t("fileUploader.useUploaded") : t("fileUploader.confirmed")}
           </button>
-          <button type="button" className="btn-reupload" onClick={reset}>
+          <button type="button" className="btn-reupload" onClick={reset} disabled={disabled}>
             {t("fileUploader.reselect")}
           </button>
         </div>
@@ -244,7 +253,7 @@ export function FileUploader({
 
       {/* 上传错误 */}
       {stage === "error" && (
-        <div className="upload-error">
+        <div className="upload-error" role="alert">
           <p>
             {error === undefined
               ? t("fileUploader.uploadFailed")

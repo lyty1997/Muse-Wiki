@@ -58,7 +58,7 @@ ProgressFn = Callable[[str], None]
 
 
 class OCRWorkerRecoveredTimeout(RuntimeError):
-    """私有 OCR 命令超时，旧 worker 已终止且新 worker 已就绪。"""
+    """OCR 写命令超时，旧 worker 已终止且新 worker 已就绪。"""
 
 
 class OCRInputMismatch(RuntimeError):
@@ -855,24 +855,22 @@ class WorkerBackedOCREngine(ABC):
     async def _send_command(
         self, cmd: dict[str, object]
     ) -> dict[str, object]:
-        """私有 OCR 命令已发出后，等待可能仍在写盘的 worker 收尾。"""
-        if private_ocr_writes_active() and cmd.get("cmd") in _FILE_COMMANDS:
+        """只保护会写盘的命令。取消在途请求仍须等写者退出才能交还目录。"""
+        if cmd.get("cmd") in _FILE_COMMANDS:
             return await finish_before_cancel(
-                self._private_write_command(cmd), propagate=(ProcessTerminationError,),
+                self._write_command(cmd), propagate=(ProcessTerminationError,),
             )
         return await self._send_command_unprotected(cmd)
 
-    async def _private_write_command(
+    async def _write_command(
         self, cmd: dict[str, object],
     ) -> dict[str, object]:
-        """登记当前写者，文件系统拒绝登记时不要向 worker 发送命令。"""
+        """私有工作区还须登记写者，文件系统拒绝登记时不要向 worker 发送命令。"""
         process = self._process
-        scope = _PRIVATE_OCR_WRITES.get()
-        directory = scope if isinstance(scope, Path) else None
-        with record_workspace_writer(directory, process):
-            return await self._send_private_command_with_recovery(cmd, process)
+        with record_workspace_writer(private_ocr_workspace(), process):
+            return await self._send_write_command_with_recovery(cmd, process)
 
-    async def _send_private_command_with_recovery(
+    async def _send_write_command_with_recovery(
         self, cmd: dict[str, object], process: SupervisedProcess | None,
     ) -> dict[str, object]:
         """未收到完整响应不能证明 worker 停止写入，先终止并重建 worker。"""

@@ -28,7 +28,7 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -40,6 +40,7 @@ from fastapi.responses import FileResponse
 
 from docrestore.api.errors import APIErrorCode, ApiBusinessError
 from docrestore.source_formats import PHOTO_SUFFIXES
+from docrestore.utils.async_lifecycle import finish_before_cancel
 from docrestore.api.schemas import (
     UploadCompleteResponse,
     UploadFilesResponse,
@@ -212,12 +213,12 @@ async def reserve_upload_reference(
     若任务创建先拿锁，TaskManager 会在释放锁前写入内存任务，清理方随后二次收集
     引用即可看到该任务。
     """
-    canonical = _canonical_dir(image_dir)
+    references = _canonical_dirs({image_dir})
     matched = next(
         (
             (sid, session)
             for sid, session in runtime.sessions.items()
-            if _canonical_dir(session.upload_dir) == canonical
+            if _canonical_dir(session.upload_dir) in references
         ),
         None,
     )
@@ -228,6 +229,7 @@ async def reserve_upload_reference(
     sid, session = matched
     async with session.lock:
         _ensure_current_session(runtime, sid, session)
+        _check_layout(session)
         yield
 
 
@@ -237,7 +239,10 @@ def _secure_filename(name: str) -> str:
     cleaned = name.replace("/", "_").replace("\\", "_").replace("\x00", "")
     # 只保留基本可打印字符
     result = "".join(c for c in cleaned if c.isalnum() or c in (".", "-", "_", " "))
-    return result.strip() or "unnamed"
+    result = result.strip()
+    if result.lower() in _ALLOWED_EXTENSIONS:
+        return "unnamed" + result
+    return result or "unnamed"
 
 
 def _validate_extension(filename: str) -> str | None:
@@ -292,10 +297,10 @@ def _secure_relpath(raw_path: str) -> str | None:
     # 对每段路径做安全化
     parts = normalized.split("/")
     safe_parts = [_secure_filename(p) for p in parts if p]
-    if not safe_parts:
+    if not safe_parts or ".." in safe_parts:
         return None
 
-    return "/".join(safe_parts)
+    return PurePosixPath(*safe_parts).as_posix()
 
 
 def _resolve_upload_relpath(
@@ -364,7 +369,12 @@ async def _save_uploaded_file(
     try:
         size = 0
         too_large = False
-        async with aiofiles.open(target, "wb") as f:
+        # 已派发的线程操作不能取消。先把句柄交给退出栈，再允许取消传播到回滚层。
+        stack = AsyncExitStack()
+        try:
+            f = await finish_before_cancel(
+                stack.enter_async_context(aiofiles.open(target, "wb")),
+            )
             while True:
                 chunk = await file.read(64 * 1024)  # 64KB chunks
                 if not chunk:
@@ -373,7 +383,9 @@ async def _save_uploaded_file(
                 if size > max_bytes:
                     too_large = True
                     break
-                await f.write(chunk)
+                await finish_before_cancel(f.write(chunk))
+        finally:
+            await finish_before_cancel(stack.aclose())
     except asyncio.CancelledError as cancel_exc:
         cleanup_operation = asyncio.create_task(
             _discard_upload_target(target, key, storage),
@@ -493,6 +505,22 @@ def _input_kind(ext: str) -> str:
     return _IMAGE_KIND
 
 
+def _check_layout(session: UploadSession) -> None:
+    """只接受流水线能完整消费的布局。完成前允许逐批修改清单。"""
+    dirs = {PurePosixPath(r.relative_path).parent for r in session.files.values()}
+    if _session_input_kind(session) == _IMAGE_KIND:
+        conflict = any(
+            parent in dirs for directory in dirs for parent in directory.parents
+        )
+    else:
+        conflict = any(directory.parts for directory in dirs)
+    if conflict:
+        raise ApiBusinessError(
+            APIErrorCode.UPLOAD_LAYOUT_CONFLICT, 400,
+            "PDF 或 PPTX 须放在根目录，照片不能同时放在父目录和子目录中",
+        )
+
+
 def _session_input_kind(session: UploadSession) -> str | None:
     """会话已确立的输入类型（首个已上传文件决定；空会话返回 None）。
 
@@ -563,9 +591,7 @@ async def upload_files(
                         continue
 
                     kind = _input_kind(ext)
-                    if session_kind is None:
-                        session_kind = kind
-                    elif kind != session_kind:
+                    if session_kind is not None and kind != session_kind:
                         # 混合输入拒绝（全图片 xor 全 PDF/PPTX）
                         failed.append(filename)
                         continue
@@ -580,16 +606,23 @@ async def upload_files(
                         paths,
                         idx,
                     )
+                    if _validate_extension(relative_path) != ext:
+                        failed.append(filename)
+                        continue
                     # #21 同名冲突消解：避免第二个同名文件截断覆盖第一个却仍谎报成功
                     relative_path = _dedupe_relpath(
                         relative_path,
                         used_relpaths,
                     )
                     target = upload_dir / relative_path
-                    target.parent.mkdir(  # noqa: ASYNC240
-                        parents=True,
-                        exist_ok=True,
-                    )
+                    try:
+                        target.parent.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
+                    except (FileExistsError, NotADirectoryError):
+                        failed.append(filename)
+                        continue
+                    if target.is_dir():  # noqa: ASYNC240
+                        failed.append(filename)
+                        continue
                     key = _child_key(session.prefix, relative_path)
 
                     result = await _save_uploaded_file(
@@ -607,6 +640,7 @@ async def upload_files(
                     # 批内先暂存；absorb 成功后再提交内存元数据，避免响应失败却留下
                     # 一条指向未入库对象的会话记录。
                     batch_targets.append((target, key))
+                    session_kind = kind
                     used_relpaths.add(relative_path)
                     relative = str(target.relative_to(upload_dir))
                     file_id = f"upf_{uuid.uuid4().hex[:12]}"
@@ -776,6 +810,7 @@ async def complete_upload(
                 "会话中无文件",
             )
 
+        _check_layout(session)
         session.completed = True
         # 刷新活动时间：complete 后用户常停留在参数配置页，过期计时从 complete 起算，
         # 而非从会话创建起算，避免配置期间会话被清（#26）。
@@ -805,8 +840,13 @@ def _is_expired(session: UploadSession, now: datetime) -> bool:
 
 
 def _canonical_dirs(paths: set[str]) -> set[str]:
-    """引用可能覆盖整个历史，文件系统解析在工作线程完成。"""
-    return {_canonical_dir(path) for path in paths}
+    """任务可只引用上传目录中的分册，保护其全部上级目录，按路径段判定。"""
+    result: set[str] = set()
+    for path in paths:
+        directory = _canonical_dir(path)
+        result.add(directory)
+        result.update(map(str, Path(directory).parents))
+    return result
 
 
 async def _collect_referenced_dirs(
