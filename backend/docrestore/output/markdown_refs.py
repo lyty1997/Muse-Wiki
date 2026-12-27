@@ -9,7 +9,7 @@ import hashlib
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from copy import copy
 from dataclasses import dataclass
 from heapq import merge
@@ -270,11 +270,13 @@ def _task_markers(state: StateCore) -> None:
             block.content = "   " + block.content[3:]
 
 
-def _source_parser(*, reading: bool) -> MarkdownIt:
+def _source_parser(*, reading: bool, definitions: bool = False) -> MarkdownIt:
     """阅读投影需要定义和删除线令牌，不能改变普通渲染器的规则或选项。"""
     parser = configure_markdown(MarkdownIt(
-        "commonmark", {"store_labels": True, "inline_definitions": reading,
-                       "strikethrough_single_tilde": reading},
+        "commonmark", {
+            "store_labels": True, "inline_definitions": reading or definitions,
+            "strikethrough_single_tilde": reading,
+        },
     ).enable("table"))
     if reading:
         parser.enable("strikethrough")
@@ -288,6 +290,7 @@ def _source_parser(*, reading: bool) -> MarkdownIt:
 
 
 _PARSER = _source_parser(reading=False)
+_TARGETS = _source_parser(reading=False, definitions=True)
 _READING = _source_parser(reading=True)
 _EVIDENCE = configure_markdown(MarkdownIt("commonmark"))
 for _name, _rule in (
@@ -624,7 +627,9 @@ class _SourceRows:
         if cell:
             fragment = fragment.replace("|", r"\|")
         start = self.starts[row]
-        at = self.rows[row].find(fragment, max(0, self.cursor - start))
+        # markdown-it 在分块前把 NUL 等长替换为 U+FFFD。仅对齐视图做同样替换。
+        source = self.rows[row].replace("\x00", "\ufffd")
+        at = source.find(fragment, max(0, self.cursor - start))
         if at < 0:
             return None
         self.cursor = start + at + len(fragment)
@@ -786,40 +791,63 @@ _CROP_PATH = r"(?P<raw>images/\d+\.(?P<ext>\w+))"
 _MD_TARGET = r"(?P<target>(?:(?P<stem>[^/)\r\n<>]+)_OCR/)?" + _CROP_PATH + r")"
 # 原文换行后仍有引用块前缀。这里只定位候选，实际目标由 Markdown 解析器核定。
 _GAP = r"[ \t\f]*+(?:[\r\n][ \t\f>]*+)*+"
-_REFERENCE_IMAGE_RE = re.compile(
-    r"\]:" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|$)",
-)
-_HTML_IMAGE_RE = re.compile(
-    r"(?<![\w:-])src" + _GAP + "=" + _GAP + r"""(?P<quote>["'])?"""
+# Markdown 目标还会经 normalizeLink 去除边沿空白。尖括号之内也可能有空白。
+_MD_GAP = _GAP + r"<?[^\S\r\n]*+"
+_REFERENCE_START = r"\]:" + _MD_GAP
+_DIRECT_START = r"\]\(" + _MD_GAP
+_SRC = r"(?<![\w:-])src"
+_ATTRIBUTE_START = (
+    _SRC + _GAP + "=" + _GAP + r"""(?P<quote>["'])?"""
     + r"(?(quote)" + _GAP + ")"
+)
+_ATTRIBUTE = re.compile(_ATTRIBUTE_START, re.IGNORECASE)
+_INLINE_CROP_START = re.compile(r"\]\(|" + _SRC, re.IGNORECASE)
+_REFERENCE_IMAGE_RE = re.compile(_REFERENCE_START + _MD_TARGET + r">?(?=\s|$)")
+_HTML_IMAGE_RE = re.compile(
+    _ATTRIBUTE_START
     + r"(?P<target>(?:(?P<stem>(?:(?!(?P=quote))[^/<>\r\n])+)_OCR/)?"
     + _CROP_PATH + r")(?(quote)" + _GAP + r"(?P=quote)|(?=[\s/>]|$))", re.IGNORECASE,
 )
 _OCR_LINK_TARGET = re.compile(
-    r"\]\(" + _GAP + r"<?" + _MD_TARGET + r">?(?=\s|\))\)?",
+    _DIRECT_START + _MD_TARGET + r">?(?=\s|\))\)?",
+)
+_IMAGE_PREFIX = re.compile(
+    "(?:" + "|".join((_REFERENCE_START, _DIRECT_START, _ATTRIBUTE_START))
+    + ")(?P<target>images/)", re.IGNORECASE,
 )
 
 
-def _reference_crops(text: str, start: int = 0) -> Iterator[tuple[str, re.Match[str]]]:
+def relative_image_targets(text: str, start: int = 0) -> Iterator[re.Match[str]]:
+    """只标记目标前缀。向图注和引用标签内插入标记会破坏标签匹配。"""
+    for match, _ in rendered_image_matches(text, start, prefix=True):
+        yield match
+
+
+def _reference_crops(text: str, start: int = 0) -> Iterator[re.Match[str]]:
     """目录名可含空格和方括号，只在真正的定义起点匹配，避免吞掉后续目标。"""
     if _REFERENCE_IMAGE_RE.search(text, start) is None:
         return
-    for _, label, token in _SourceRows(text).definitions(_READING.parse(text)):
+    for _, _, token in _SourceRows(text).definitions(_TARGETS.parse(text)):
         pos = token.end() - 1
         if pos >= start and (match := _REFERENCE_IMAGE_RE.match(text, pos)):
-            yield label, match
+            yield match
+
+
+def _inline_crops(text: str, start: int) -> Iterator[re.Match[str]]:
+    """未确认的材料中，各个起点独立试读，图注中的伪起点不能吃掉后续真目标。"""
+    for token in _INLINE_CROP_START.finditer(text, start):
+        pattern = _OCR_LINK_TARGET if token[0] == "](" else _HTML_IMAGE_RE
+        if match := pattern.match(text, token.start()):
+            yield match
 
 
 def crop_candidates(
     text: str, start: int = 0, *, definitions: Iterable[re.Match[str]] | None = None,
 ) -> Iterator[re.Match[str]]:
-    """原始请求和渲染共用目标边界。校验请求时还需检查尚未确认的回复。"""
+    """仅供登记位置和核对尚未确认的请求。交付在已解析的定界符处匹配。"""
     if definitions is None:
-        definitions = (m for _, m in _reference_crops(text, start))
-    return merge(
-        _OCR_LINK_TARGET.finditer(text, start), _HTML_IMAGE_RE.finditer(text, start),
-        definitions, key=lambda m: m.start(),
-    )
+        definitions = _reference_crops(text, start)
+    return merge(_inline_crops(text, start), definitions, key=lambda m: m.start())
 
 
 class PageProjection:
@@ -877,66 +905,143 @@ class CropTarget:
     right: int
 
 
+_CropKey = tuple[re.Pattern[str], str]
+_CROP_OCCURRENCE = re.compile(_CROP_PATH, re.IGNORECASE)
+_CropOwner = tuple[str, _CropKey | None]
+_CONTINUED_PATH = re.compile(
+    r"""(?:^|[\r\n])[ \t\f>]*+(?:=[ \t\f]*+)?[<"']?[^\S\r\n]*+""" + _MD_TARGET,
+    re.IGNORECASE,
+)
+
+
+def _relative_key(match: re.Match[str]) -> _CropKey | None:
+    """登记、精修校验和取图共用同一身份。带目录的图片不查相对位置。"""
+    return (match.re, match["raw"]) if match["stem"] is None else None
+
+
+def _crop_slots(text: str) -> dict[int, _CropKey | None]:
+    """续行可能由前页的语法引入。先占位，只有原页登记的目标能提供裁图。"""
+    slots: dict[int, _CropKey | None] = {
+        m.start("raw"): None for m in _CONTINUED_PATH.finditer(text)
+    }
+    definitions = _REFERENCE_IMAGE_RE.finditer(text)
+    for m in crop_candidates(text, definitions=definitions):
+        slots[m.start("raw")] = _relative_key(m)
+    return slots
+
+
+def _crop_positions(view: PageProjection) -> dict[int, tuple[str, int]]:
+    """页标可能在定义和目标之间。前页的语法不能增减后页的序号。"""
+    positions: dict[int, tuple[str, int]] = {}
+    starts = iter(view.starts)
+    marker = next(starts, None)
+    name = ""
+    index = 0
+    for start in sorted(_crop_slots(view.body)):
+        while marker is not None and marker[0] <= start:
+            name = marker[1]
+            index = 0
+            marker = next(starts, None)
+        positions[start] = name, index
+        index += 1
+    return positions
+
+
+def _image_bindings(
+    text: str, names: Collection[str],
+) -> Iterator[tuple[str, int, str | _CropKey]]:
+    """按实际用图顺序比较跨页绑定，同一条定义可以供应多处插图。"""
+    view = PageProjection(text, names)
+    positions = _crop_positions(view)
+    for match, _ in _image_target_uses(view.body):
+        key = _relative_key(match)
+        if key is None:
+            # 目录已经确定来源，但前页的引用仍有可能被后页同名定义接管。
+            yield "", -1, match["target"]
+        else:
+            name, index = positions[match.start("raw")]
+            yield name, index, key
+
+
+def preserves_crop_bindings(source: str, output: str, names: Collection[str]) -> bool:
+    """同名裁图改用另一页的定义时，渲染出的相对路径仍然相同。"""
+    if source == output or not any(
+        _CROP_OCCURRENCE.search(t) for t in (source, output)
+    ):
+        return True
+    expected = list(_image_bindings(source, names))
+    return expected == list(_image_bindings(output, names))
+
+
 class CrossPageCrops:
-    """登记来源时保留原文目标位置。只有成稿语法能判定该处是插图、定义还是示例。"""
+    """归并只按原页确定重叠归属，清洗后按目标序列核对。展示语义由整篇解析决定。"""
 
     def __init__(self) -> None:
         self._pages: dict[str, str] = {}
-        self._sources: dict[tuple[re.Pattern[str], str], list[tuple[str, int]]] = {}
+        self._sources: dict[str, list[tuple[int, _CropKey | None]]] = {}
+        self._relative: set[_CropKey] = set()
 
     def register(self, body: str, directory: str, *names: str) -> None:
         self._pages.update((name, directory) for name in names)
+        sources: list[tuple[int, _CropKey | None]] = []
+        self._sources[directory] = sources
         if "images/" not in body.lower():
             return
         rows = _SourceRows(body)
-        # 不用单页解析器排除候选。闭合上页围栏的那一行，独立看也是合法起始行。
-        definitions = _REFERENCE_IMAGE_RE.finditer(body)
-        candidates = crop_candidates(body, definitions=definitions)
-        for match in candidates:
-            if match["stem"] is None:
-                row = bisect_right(rows.starts, match.start("target")) - 1
-                self._sources.setdefault((match.re, match["raw"]), []).append(
-                    (directory, row),
-                )
+        for start, key in sorted(_crop_slots(body).items()):
+            row = bisect_right(rows.starts, start) - 1
+            sources.append((row, key))
+            if key is not None:
+                self._relative.add(key)
+
+    def _retained(
+        self, overlaps: Mapping[str, int],
+    ) -> dict[str, list[_CropOwner]]:
+        """只有归并确认的重叠前缀才沿用前页尾部的来源，连续重叠时逐页传递。"""
+        result: dict[str, list[_CropOwner]] = {}
+        previous: list[_CropOwner] = []
+        for directory, sources in self._sources.items():
+            count = overlaps.get(directory, 0)
+            shared = bisect_left(sources, count, key=lambda entry: entry[0])
+            if shared > len(previous):
+                raise ValueError("无法确定重叠插图的来源行")
+            retained = previous[-shared:] if shared else []
+            previous = retained + [(directory, key) for _, key in sources[shared:]]
+            result[directory] = previous
+        return result
 
     def matches(
         self, text: str, page_names: Collection[str] = (),
+        *, overlaps: Mapping[str, int] | None = None,
     ) -> Iterator[CropTarget]:
         """按成稿实际用图筛选，在原文位置核对定义键和目标，普通链接不参与。"""
         view = PageProjection(text, page_names or self._pages.keys())
-        labels = {m: label for label, m in _reference_crops(view.body)}
-        candidates = crop_candidates(view.body, definitions=labels)
-        rows = _SourceRows(view.body).starts if self._sources else []
-        starts = {self._pages[name]: bisect_right(rows, pos) - 1
-                  for pos, name in view.starts if name in self._pages}
-        for match in rendered_image_matches(view.body, candidates):
+        positions = _crop_positions(view) if self._relative else {}
+        owners = self._retained(overlaps or {}) if self._relative else {}
+        for match, label in rendered_image_matches(view.body):
             start, end = match.span("target")
-            label = labels.get(match, "")
-            sources = self._sources.get((match.re, match["target"]), [])
             directory = None
-            if sources:
-                row = bisect_right(rows, start) - 1
-                # 重叠时两页可以对应同一行，归并保留较早来源的那份原文。
-                directory = next((
-                    key for key, local in sources
-                    if key in starts and starts[key] + local == row
-                ), None)
-                if directory is None:
+            key = _relative_key(match)
+            if key is not None and key in self._relative:
+                name, index = positions[match.start("raw")]
+                sources = owners.get(self._pages.get(name, ""), [])
+                if index >= len(sources) or sources[index][1] != key:
                     raise ValueError("无法确定跨页插图的来源行")
+                directory = sources[index][0]
             yield CropTarget(
                 match, directory, label,
                 view.original(start), view.original(end - 1) + 1,
                 view.original(match.start()), view.original(match.end() - 1) + 1,
             )
 
-    def qualify(self, text: str) -> str:
+    def qualify(self, text: str, overlaps: Mapping[str, int]) -> str:
         """没有外部来源登记表的独立归并，返回时补全用到的定义目录。"""
-        if not self._sources:
+        if not self._relative:
             return text
         parts: list[str] = []
         used = set()
         cursor = 0
-        for target in self.matches(text):
+        for target in self.matches(text, overlaps=overlaps):
             if target.directory is not None:
                 if target.label:
                     used.add(target.label)
@@ -1309,28 +1414,81 @@ def local_image_reference(src: str, *, include_ocr: bool = False) -> bool:
     )
 
 
-def rendered_image_matches(
-    text: str, candidates: Iterable[re.Match[str]],
-) -> Iterator[re.Match[str]]:
-    """在临时解析视图中给每个目标编号，将真正展示的图片映射回精确原文位置。
+def _html_source_start(raw: str, tag: str) -> int | None:
+    """HTMLParser 不提供属性坐标。只在已识别的图片标签内定位首个 src。"""
+    marker = uuid4().hex
 
-    相同路径可在同一行的代码示例与正文中同时出现。按路径或行号筛选会错认，
-    Markdown token 又不提供行内源坐标，因此只在副本里标记候选的 target。
-    """
-    matches: list[re.Match[str]] = []
-    parts: list[str] = []
-    cursor = 0
-    marker = f"images/{uuid4().hex}/"
-    for match in candidates:
-        start, end = match.span("target")
-        if start < cursor:
+    def mark(attr: re.Match[str]) -> str:
+        return f"{attr[0]}{marker}{attr.start()}/"
+
+    html = _HTMLImages()
+    html.feed(_ATTRIBUTE.sub(mark, _html_at_source_offsets(raw, tag)))
+    html.close()
+    if html.images:
+        src = html.images[0][3]
+        if src.startswith(marker):
+            return int(src[len(marker):].partition("/")[0])
+    return None
+
+
+def _image_sources(
+    rows: _SourceRows, blocks: list[Token], definitions: dict[str, int],
+) -> Iterator[tuple[int, re.Pattern[str], str, str]]:
+    """按用图顺序定位定界符和目标类型，保留实际路径与定义键。"""
+    cell = False
+    for block in blocks:
+        if block.type in ("tr_open", "tr_close"):
+            cell = block.type == "tr_open"
+        if block.type not in ("inline", "html_block"):
             continue
-        # 只加前缀。替换掉原文会使含空格等无效目标变成有效图片。
-        parts.extend((text[cursor:start], f"{marker}{len(matches)}/", text[start:end]))
-        cursor = end
-        matches.append(match)
-    if matches:
-        parts.append(text[cursor:])
-        visible = {src[len(marker):].split("/", 1)[0] for _, src in
-                   rendered_images("".join(parts)) if src.startswith(marker)}
-        yield from (match for i, match in enumerate(matches) if str(i) in visible)
+        offsets, locate = rows.positions(block, cell)
+        for start, end, src, alt, token in _image_offsets(block, offsets):
+            if token.type == "image":
+                if label := token.meta.get("label"):
+                    yield definitions[label], _REFERENCE_IMAGE_RE, src, label
+                else:
+                    _, left = locate(start + len("![") + len(alt))
+                    if left is not None:
+                        yield left, _OCR_LINK_TARGET, src, ""
+            else:
+                _, left = locate(start)
+                _, last = locate(end - 1)
+                if left is not None and last is not None:
+                    pos = _html_source_start(
+                        rows.text[left:last + 1], block.content[start:end],
+                    )
+                    if pos is not None:
+                        yield left + pos, _HTML_IMAGE_RE, src, ""
+
+
+def _image_target_uses(
+    text: str, start: int = 0, *, prefix: bool = False,
+) -> Iterator[tuple[re.Match[str], str]]:
+    """先在原文上解析，再把每次用图关联到直接目标或首个生效定义。"""
+    if "images/" not in text[start:].lower():
+        return
+    rows = _SourceRows(text)
+    blocks = _TARGETS.parse(text)
+    definitions: dict[str, int] = {}
+    for _, label, raw in rows.definitions(blocks):
+        definitions.setdefault(label, raw.end() - 1)
+    for pos, syntax, path, label in _image_sources(rows, blocks, definitions):
+        pattern = _IMAGE_PREFIX if prefix else syntax
+        if pos < start or not (target := pattern.match(text, pos)):
+            continue
+        value = target["target"]
+        if prefix:
+            if path.startswith(value):
+                yield target, label
+        elif path == value or (syntax is not _HTML_IMAGE_RE and unquote(path) == value):
+            yield target, label
+
+
+def rendered_image_matches(
+    text: str, start: int = 0, *, prefix: bool = False,
+) -> Iterator[tuple[re.Match[str], str]]:
+    """改写按目标的原文顺序执行，多次引用同一定义也只改写一次。"""
+    used = {m.start(): (m, label)
+            for m, label in _image_target_uses(text, start, prefix=prefix)}
+    for pos in sorted(used):
+        yield used[pos]

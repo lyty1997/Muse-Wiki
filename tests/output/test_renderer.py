@@ -146,6 +146,14 @@ def test_only_rendered_image_references_are_bound_and_copied(
     '> <img src="\n> images/7.jpg\n> ">',
     '> <img\n> src=\n> "images/7.jpg">',
     '> <img\n> src\n> = "images/7.jpg">',
+    '示例 \x00 ![图](images/7.jpg)', '示例 \x00 <img src="images/7.jpg">',
+    '![图](　images/7.jpg)', '![图](<　images/7.jpg > "题")',
+    '''<img alt='src="images/0.jpg"' src="images/7.jpg" src="images/2.jpg">''',
+    '![src="images/0.jpg"](images/7.jpg)',
+    '<img alt="src=foo" src=images/7.jpg>',
+    '<img alt="src=foo" src="images/7.jpg">',
+    r'![甲\](foo](images/7.jpg)', r'![甲\](foo](<images/7.jpg>)',
+    r'\](foo ![甲](images/7.jpg)',
 ])
 def test_bind_rendered_crops_across_markdown_forms(
     tmp_path: Path, markup: str, *, private: bool,
@@ -162,6 +170,10 @@ def test_bind_rendered_crops_across_markdown_forms(
         (start, stop), = refs.request_ranges(merged)
         assert merged[start:stop] in (f"]:{key}/images/0.jpg", f"]: {key}/images/0.jpg",
                                        f"]({key}/images/0.jpg")
+    if private and "foo" in markup:
+        (start, stop), = refs.request_ranges(merged)
+        assert "foo" not in merged[start:stop]
+        assert f"{key}/images/0.jpg" in merged[start:stop]
     final, protected = Renderer.resolve_images(merged, tmp_path, references=refs)
     published, = (tmp_path / "images").iterdir()
     assert published.read_bytes() == b"crop"

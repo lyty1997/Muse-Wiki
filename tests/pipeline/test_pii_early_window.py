@@ -2567,6 +2567,240 @@ async def test_cross_page_cleanup_waits_for_complete_structure(
 
 
 @pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_definition_follows_source_through_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    private: bool, refine: bool, reverse: bool,
+) -> None:
+    from docrestore.output.markdown_refs import image_references
+
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "a", "![甲][x]"),
+        _make_page(out, "b", "前言\n\n\n[x]: images/0.png"),
+    ]
+    for page in pages:
+        assert page.output_dir is not None
+        (page.output_dir / "images/0.png").write_bytes(page.image_path.stem.encode())
+    if reverse:
+        pages.reverse()
+    pipe, llm, sent, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    result = await pipe.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+    )
+    body = result.output_path.read_text("utf-8")
+    assert "前言\n\n[x]:" in body
+    (_, path, _), = image_references(body)
+    assert (result.output_path.parent / path).read_bytes() == b"b"
+    assert len(sent) == int(refine)
+    assert "pii_record_preservation_fallback" not in {w.code for w in result.warnings}
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("refine", [False, True])
+async def test_retained_target_on_a_multiline_definition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, refine: bool,
+) -> None:
+    """页标落在多行定义中间，后页的其他同名目标不能替代重叠保留的原图。"""
+    from docrestore.output.markdown_refs import image_references
+
+    out = tmp_path / "out"
+    overlap = "images/0.png\n\n末段"
+    pages = [
+        _make_page(out, "a", "[x]:\n" + overlap),
+        _make_page(out, "b", overlap + "\n\n[y]: images/0.png\n\n![甲][x]"),
+    ]
+    for page in pages:
+        assert page.output_dir is not None
+        (page.output_dir / "images/0.png").write_bytes(page.image_path.stem.encode())
+    pipe, llm, _, _ = _review_pipeline(pages, monkeypatch, refine=refine)
+    result = await pipe.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+    )
+    body = result.output_path.read_text("utf-8")
+    assert body.count("末段") == 1
+    assert "[y]: images/0.png" in body
+    (_, path, _), = image_references(body)
+    assert (result.output_path.parent / path).read_bytes() == b"a"
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize(("label", "gap"), [
+    ('src="images/0.png"', " "), (r"a\](images/0.png)", " "), ("图", "\u3000"),
+])
+async def test_cross_page_label_has_no_crop_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    private: bool, ppt: bool, label: str, gap: str,
+) -> None:
+    from docrestore.output.markdown_refs import image_references
+
+    out = tmp_path / "out"
+    pages = [
+        _make_page(out, "a", f"![甲][{label}]"),
+        _make_page(out, "b", f"[{label}]:{gap}images/1.png"),
+    ]
+    for page in pages:
+        assert page.output_dir is not None
+        for index in range(2):
+            crop = page.output_dir / f"images/{index}.png"
+            crop.write_bytes(f"{page.image_path.stem}{index}".encode())
+    pipe, llm, _, _ = _review_pipeline(pages, monkeypatch)
+    result = await pipe.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    body = result.output_path.read_text("utf-8")
+    (_, path, alt), = image_references(body)
+    assert alt == "甲"
+    assert (result.output_path.parent / path).read_bytes() == b"b1"
+    assert "pii_record_preservation_fallback" not in {w.code for w in result.warnings}
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("replacement", [
+    "[x]: <images/0.png>", "![甲](images/0.png)", '<img alt="甲" src="images/0.png">',
+])
+async def test_cross_page_crop_must_still_be_deliverable_from_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    private: bool, ppt: bool, replacement: str,
+) -> None:
+    """精修把定义改成直接图时路径不变，但新图没有登记过的来源。"""
+    from docrestore.output.markdown_refs import image_references
+
+    out = tmp_path / "out"
+    definition = "[x]: images/0.png"
+    changed = not replacement.startswith("[x]:")
+
+    def pages() -> list[PageOCR]:
+        result = [
+            _make_page(out, "a", "![甲][x]"), _make_page(out, "b", definition),
+        ]
+        for page in result:
+            assert page.output_dir is not None
+            crop = page.output_dir / "images/0.png"
+            crop.write_bytes(page.image_path.stem.encode())
+        return result
+
+    pipe, llm, sent, engine = _review_pipeline(
+        pages(), monkeypatch,
+        transform=lambda text: text.replace(definition, replacement),
+    )
+    llm.enable_cache = True
+    for run in range(2):
+        if run:
+            sent.clear()
+            engine.ocr = AsyncMock(side_effect=pages())
+        result = await pipe.process_many(
+            tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+            ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+        )
+        assert bool(sent) is (not run or changed)
+        body = result.output_path.read_text("utf-8")
+        assert "![甲][x]" in body
+        (_, path, _), = image_references(body)
+        assert (result.output_path.parent / path).read_bytes() == b"b"
+        codes = {w.code for w in result.warnings}
+        assert ("pii_record_preservation_fallback" in codes) is changed
+        assert bool(list(out.glob(".llm_cache*/**/*.json"))) is not changed
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("ppt", [False, True])
+@pytest.mark.parametrize("move", [False, True])
+async def test_refiner_cannot_switch_which_definition_supplies_a_crop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    private: bool, ppt: bool, move: bool,
+) -> None:
+    """两页定义同名同目标，精修只能调整排版，不能让下一页接管图片。"""
+    from docrestore.output.markdown_refs import image_references
+
+    out = tmp_path / "out"
+    definition = "[x]: images/0.png"
+    pages = [
+        _make_page(out, "a", "![甲][x]"),
+        _make_page(out, "b", f"主段\n\n{definition}"),
+        _make_page(out, "c", f"后段\n\n{definition}"),
+    ]
+    for page in pages:
+        assert page.output_dir is not None
+        (page.output_dir / "images/0.png").write_bytes(page.image_path.stem.encode())
+
+    def edit(text: str) -> str:
+        change = "[y]: images/0.png" if move else "[x]: <images/0.png>"
+        return text.replace("主段\n\n" + definition, "主段\n\n" + change)
+
+    pipe, llm, sent, _ = _review_pipeline(pages, monkeypatch, transform=edit)
+    llm.enable_cache = True
+    result = await pipe.process_many(
+        tmp_path, out, llm=llm, pii=PIIConfig(enable=private, ner_backend="none"),
+        ppt=PowerPointRestoreConfig(enable=ppt, rectify=False),
+    )
+    assert any(edit(text) != text for _, text in sent)
+    body = result.output_path.read_text("utf-8")
+    (_, path, _), = image_references(body)
+    assert (result.output_path.parent / path).read_bytes() == b"b"
+    assert ("[x]: <images/" in body) is (not move)
+    codes = {w.code for w in result.warnings}
+    assert ("pii_record_preservation_fallback" in codes) is move
+    if move:
+        assert not list(out.glob(".llm_cache*/**/*.json"))
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+async def test_slide_local_images_cannot_rebind_an_earlier_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, cached: bool,
+) -> None:
+    """两页各自改名后仍能取本页图，前页跨页引用也必须保持原归属。"""
+    from docrestore.output.markdown_refs import image_references
+
+    out = tmp_path / "out"
+
+    def pages() -> list[PageOCR]:
+        result = [_make_page(out, "a", "![甲][x]")]
+        for name, label in (("b", "乙"), ("c", "丙")):
+            raw = f"![{label}][x]\n\n[x]: images/0.png"
+            page = _make_page(out, name, raw)
+            assert page.output_dir is not None
+            (page.output_dir / "images/0.png").write_bytes(name.encode())
+            result.append(page)
+        return result
+
+    def edit(text: str) -> str:
+        return text.replace("乙][x]\n\n[x]:", "乙][y]\n\n[y]:")
+
+    pipe, llm, sent, engine = _review_pipeline(
+        pages(), monkeypatch, transform=str if cached else edit,
+    )
+    llm.enable_cache = True
+    pii = PIIConfig(enable=private, ner_backend="none")
+    ppt = PowerPointRestoreConfig(enable=True, rectify=False)
+    if cached:
+        await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+        changed = 0
+        for path in out.glob(".llm_cache*/**/slide_*.json"):
+            value = json.loads(path.read_text("utf-8"))
+            if value["markdown"] != edit(value["markdown"]):
+                value["markdown"] = edit(value["markdown"])
+                path.write_text(json.dumps(value), "utf-8")
+                changed += 1
+        assert changed == 1
+        engine.ocr = AsyncMock(side_effect=pages())
+        sent.clear()
+    result = await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+    assert len(sent) == (0 if cached else 3)
+    body = result.output_path.read_text("utf-8")
+    images = [(result.output_path.parent / path).read_bytes()
+              for _, path, _ in image_references(body)]
+    assert images == [b"b", b"b", b"c"]
+    assert "pii_record_preservation_fallback" in {w.code for w in result.warnings}
+    assert not list(out.glob(".llm_cache*/**/slide_*.json"))
+
+
+@pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("cached", [False, True])
 async def test_ui_removal_must_keep_source_examples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, private: bool, cached: bool,

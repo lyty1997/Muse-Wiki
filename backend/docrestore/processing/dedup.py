@@ -40,7 +40,7 @@ from docrestore.models import (
 )
 from docrestore.output.markdown_refs import (
     CrossPageCrops, PageImageLabels, PageSyntax, iter_page_markers, markdown_lines,
-    rendered_image_matches,
+    relative_image_targets,
 )
 from docrestore.pipeline.config import DedupConfig
 
@@ -82,10 +82,9 @@ def rewrite_image_refs_to_ocr_dir(
         ocr_dirname = _ocr_directory(page)
     text = prefix + (page.text.removeprefix("\ufeff") if prefix else page.text)
     # 定义行、尖括号、带标题的图片都可能指向同一裁图；实际目标交给解析器确认。
-    matches = re.compile(r"(?P<target>images/)").finditer(text, len(prefix))
     parts: list[str] = []
     cursor = len(prefix)
-    for match in rendered_image_matches(text, matches):
+    for match in relative_image_targets(text, len(prefix)):
         start = match.start("target")
         parts.extend((text[cursor:start], f"{ocr_dirname}/"))
         cursor = start
@@ -413,6 +412,7 @@ class PageDeduplicator:
         # 滚动合并（带 page marker 的文本）
         merged_text = page_texts[0]
         registered = {markers[0]}
+        overlaps: dict[str, int] = {}
         for i in range(1, len(page_texts)):
             registered.add(markers[i])
             result = self.merge_two_pages(
@@ -420,11 +420,12 @@ class PageDeduplicator:
                 registered=registered,
             )
             merged_text = result.text
+            overlaps[_ocr_directory(pages[i])] = result.overlap_lines
             if on_progress is not None:
                 on_progress(i, total)
 
         return MergedDocument(
-            markdown=cross_page.qualify(merged_text.rstrip("\n")),
+            markdown=cross_page.qualify(merged_text.rstrip("\n"), overlaps),
             images=all_images,
         )
 
@@ -471,6 +472,7 @@ class IncrementalMerger:
         self._all_regions: list[Region] = []
         self._binding = PageImageBinding()
         self._cross_page = CrossPageCrops()
+        self._overlaps: dict[str, int] = {}
 
     def _tail_start(self, new_page: str) -> int:
         """最多匹配新页全部行，再多取冲突字段窗口及一个末尾空行。"""
@@ -522,6 +524,8 @@ class IncrementalMerger:
             self._has_cr = "\r" in result.text
             page.source_overlap_before = result.overlap_lines
 
+        if ocr_dirname is None and page.source_overlap_before:
+            self._overlaps[_ocr_directory(page)] = page.source_overlap_before
         self._previous_page_text = new_page_text
         self._page_names.append(page.image_path.name)
         self._all_regions.extend(page.regions)
@@ -530,7 +534,7 @@ class IncrementalMerger:
         """返回当前合并的 markdown（与 merge_all_pages 一致，末尾去换行）。"""
         if self._markdown is None:
             text = "\n".join(self._lines).rstrip("\n")
-            self._markdown = self._cross_page.qualify(text)
+            self._markdown = self._cross_page.qualify(text, self._overlaps)
         return self._markdown
 
     def get_all_images(self) -> list[Region]:

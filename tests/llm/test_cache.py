@@ -244,13 +244,21 @@ class TestSegmentCache:
             old.put_segment(model="m", api_base="", text=text, result=_make_result())
         old.put_segment(model="m", api_base="", text="slide", result=_make_result(),
                         slide=True)
+        old.put_segment(model="m", api_base="", text="used", result=_make_result(),
+                        slide=True)
         old.put_final(model="m", api_base="", markdown="final", result=_make_result())
         current = LLMCache(tmp_path)
         assert current.get_segment(model="m", api_base="", text="used") is not None
+        assert current.get_segment(
+            model="m", api_base="", text="used", slide=True,
+        ) is not None
         current.put_segment(model="m", api_base="", text="new", result=_make_result())
         current.discard_used_segments()
         assert old.get_segment(model="m", api_base="", text="used") is None
         assert old.get_segment(model="m", api_base="", text="new") is None
+        assert old.get_segment(
+            model="m", api_base="", text="used", slide=True,
+        ) is None
         assert old.get_segment(model="m", api_base="", text="unrelated") is not None
         assert old.get_segment(
             model="m", api_base="", text="slide", slide=True,

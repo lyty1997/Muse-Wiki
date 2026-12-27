@@ -43,7 +43,7 @@ async def _check(
     body = "".join(chunk.text for chunk in manifest.chunks)
     assert "可见😀" in body
     assert "隐藏备注" not in body
-    assert "[x]: images/0.png" in body  # 围栏内的字面示例
+    assert "[x]: images/0.png" in body  # 围栏或行中示例必须保留
     image, = manifest.figures
     assert image.caption == "图例"
     attachment = await desk.get(
@@ -55,9 +55,10 @@ async def _check(
 
 @pytest.mark.usefixtures("stub_canvas_stages")
 @pytest.mark.parametrize("pdf", [True, False])
+@pytest.mark.parametrize("boundary", ["fence", "spacing", "button"])
 async def test_physical_page_to_revision(
     tmp_path: Path, desk: AsyncClient, store: Store, owner: Principal,
-    library_app: FastAPI, pdf: bool,
+    library_app: FastAPI, pdf: bool, boundary: str,
 ) -> None:
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
@@ -72,17 +73,20 @@ async def test_physical_page_to_revision(
         names = [f"book_page_{i:04}.png" for i in range(1, 4)]
     crops = []
     for index, name in enumerate(names):
-        color = (40 * index, 20, 180)
+        color = (40 * index, 80 if pdf else 20, 180)
         with io.BytesIO() as pixels:
             Image.new("RGB", (16, 16), color).save(pixels, "PNG")
             crops.append(pixels.getvalue())
         if not pdf:
             Image.new("RGB", (64, 64), color).save(root / name)
-    texts = (
-        "可见😀<span hidden>隐藏备注</span>尾 ![图例][x]\n\n~~~md",
-        "[x]: images/0.png",
-        "~~~\n\n[x]: images/0.png\n\n末页",
-    )
+    visible = "可见😀<span hidden>隐藏备注</span>尾 ![图例][x]"
+    definition = "[x]: images/0.png"
+    final = f"{definition}\n\n末页"
+    if boundary == "spacing":
+        texts = (visible, f"次页\n\n\n\n示例 {definition}", final)
+    else:
+        button = "复制代码\n" if boundary == "button" else ""
+        texts = (visible + "\n\n~~~md", definition, f"~~~\n{button}\n{final}")
 
     async def ocr(path: Path, work: Path) -> PageOCR:
         index = names.index(path.name)
@@ -112,6 +116,7 @@ async def test_physical_page_to_revision(
         assert task.status is TaskStatus.COMPLETED, task.error
         assert refiner.refine_inputs
         md, slides = output / "document.md", output / "presentation.pptx"
+        assert "复制代码" not in md.read_text("utf-8")
         export_to_cache(PptxExporter(), md, output / "images", slides)
         embedded = [
             s.image.blob for p in Presentation(str(slides)).slides

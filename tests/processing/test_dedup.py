@@ -37,6 +37,7 @@ from docrestore.output.renderer import (
     PageReferences, Renderer, published_images, strip_page_markers,
 )
 from docrestore.pipeline.config import DedupConfig
+from docrestore.processing.cleaner import OCRCleaner
 from docrestore.processing.dedup import (
     AdjacentSourceReview, IncrementalMerger, PageDeduplicator, retain_field_context,
 )
@@ -109,6 +110,67 @@ def test_merged_crops_keep_their_bytes(tmp_path: Path, label: str, suffix: str) 
     rendered, _ = Renderer.resolve_images(batch, tmp_path)
     paths = [tmp_path / src for _, src, _ in image_references(rendered)]
     assert [path.read_bytes() for path in paths] == expected
+
+
+@pytest.mark.parametrize("private", [None, False, True])
+@pytest.mark.parametrize("label", [
+    "图例", "images/0.png", "图 images/1.png 例", 'src="images/0.png"',
+    r"a\](images/0.png)",
+])
+def test_path_in_a_label_does_not_take_a_crop_position(
+    tmp_path: Path, label: str, private: bool | None,
+) -> None:
+    """标签消歧会在折叠引用处补全标签，不能干扰后面的跨页目标。"""
+    entry = f"![{label}][]\n\n[{label}]: images/0.png"
+    pages = []
+    refs = PageReferences(private=private) if private is not None else None
+    stream = IncrementalMerger(DedupConfig())
+    for i, text in enumerate((entry, entry + "\n[x]: images/0.png", "![跨][x]")):
+        directory = tmp_path / f"p{i}_OCR"
+        (directory / "images").mkdir(parents=True)
+        (directory / "images/0.png").write_bytes(bytes([i]))
+        page = PageOCR(Path(f"p{i}.png"), (1, 1), text, output_dir=directory)
+        pages.append(page)
+        if refs is None:
+            stream.add_page(page)
+        else:
+            marker, key = refs.register(page)
+            stream.add_page(page, page_name=marker, ocr_dirname=key)
+    merged = stream.get_markdown()
+    if refs is None:
+        assert merged == _make_dedup().merge_all_pages(pages).markdown
+    result, _ = Renderer.resolve_images(merged, tmp_path, references=refs)
+    images = list(image_references(result))
+    assert [alt for _, _, alt in images] == [label, label, "跨"]
+    assert [(tmp_path / path).read_bytes() for _, path, _ in images] == [
+        bytes([i]) for i in (0, 1, 1)
+    ]
+
+
+@pytest.mark.parametrize(("label", "gap"), [
+    ("图", " "), ("图", "\u3000"), ('src="images/0.png"', " "),
+    (r"a\](images/0.png)", " "), ('src="images/0.png"', "\u00a0"),
+])
+def test_split_reference_uses_only_the_definition_target(
+    tmp_path: Path, label: str, gap: str,
+) -> None:
+    pages = []
+    stream = IncrementalMerger(DedupConfig())
+    for i, body in enumerate((f"![甲][{label}]", f"[{label}]:{gap}images/1.png")):
+        directory = tmp_path / f"p{i}_OCR"
+        (directory / "images").mkdir(parents=True)
+        for j in range(2):
+            (directory / f"images/{j}.png").write_bytes(bytes((i, j)))
+        page = PageOCR(Path(f"p{i}.png"), (1, 1), body, output_dir=directory)
+        pages.append(page)
+        stream.add_page(page)
+    merged = stream.get_markdown()
+    assert merged == _make_dedup().merge_all_pages(pages).markdown
+    result, _ = Renderer.resolve_images(merged, tmp_path)
+    assert result.count(label) == 2
+    (_, path, alt), = image_references(result)
+    assert alt == "甲"
+    assert (tmp_path / path).read_bytes() == bytes((1, 1))
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -267,6 +329,14 @@ def test_cross_page_missing_crop_is_counted_on_the_definition_page(
     (["~~~", "[x]: images/0.jpg", "~~~", "[x]: images/0.jpg", "![甲][x]"], 3),
     (["开头\n\n重叠\n\n[x]: images/0.jpg",
       "重叠\n\n[x]: images/0.jpg\n\n结束", "![甲][x]"], 0),
+    (["开头\n\n重叠\n\n[x]: images/0.jpg", "重叠\n\n[x]: images/0.jpg",
+      "重叠\n\n[x]: images/0.jpg\n\n结束", "![甲][x]"], 0),
+    (["[x]:\nimages/0.jpg\n\n末段", "images/0.jpg\n\n末段\n\n![甲][x]"], 0),
+    (["[x]:\nimages/0.jpg\n\n末段",
+      "images/0.jpg\n\n末段\n\n[y]: images/0.jpg\n\n![甲][x]"], 0),
+    (["[x]:\r\nimages/0.jpg\r\n\r\n末段",
+      "\ufeffimages/0.jpg\r\n\r\n末段\r\n\r\n[y]: images/0.jpg\r\n\r\n![甲][x]"], 0),
+    (["![甲][x]\n\n示例 [y]:", "images/0.jpg\n\n[x]: images/0.jpg"], 1),
 ])
 def test_definition_uses_retained_source_row(
     tmp_path: Path, mode: str, bodies: list[str], owner: int,
@@ -299,8 +369,57 @@ def test_definition_uses_retained_source_row(
     (_, path, _), = image_references(body)
     assert (out / path).read_bytes() == bytes([owner])
     assert list((out / "images").iterdir()) == [out / path]
-    if owner:
+    if owner and len(bodies) > 2:
         assert bodies[1] in body
+    if len(bodies) == 2 and owner:
+        assert "示例 [y]:\n\nimages/0.jpg" in body
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("gap", [2, 3, 4, 5])
+def test_cleaned_definition_keeps_its_source(
+    tmp_path: Path, private: bool, reverse: bool, gap: int,
+) -> None:
+    """页内空行会改变行号，示例与定义的相对目标仍各自属于原页。"""
+    pages = [
+        ("a", "![图][x]" + "\n" * gap + "示例 [x]: images/0.png"),
+        ("b", "[x]: images/0.png"),
+    ]
+    if reverse:
+        pages.reverse()
+    refs = PageReferences(private=private)
+    stream = IncrementalMerger(DedupConfig())
+    for name, body in pages:
+        folder = tmp_path / f"{name}_OCR"
+        (folder / "images").mkdir(parents=True)
+        (folder / "images/0.png").write_bytes(name.encode())
+        page = PageOCR(Path(name + ".png"), (1, 1), body, output_dir=folder)
+        marker, key = refs.register(page)
+        stream.add_page(page, page_name=marker, ocr_dirname=key)
+    merged = OCRCleaner().clean_text(stream.get_markdown())
+    result, _ = Renderer.resolve_images(merged, tmp_path, references=refs)
+    (_, path, _), = image_references(strip_page_markers(result, set(refs.source_names)))
+    assert (tmp_path / path).read_bytes() == b"b"
+    assert "示例 [x]: images/0.png" in result
+    assert list((tmp_path / "images").iterdir()) == [tmp_path / path]
+
+
+def test_image_identity_compares_each_use_in_reading_order() -> None:
+    """定义顺序与目标均不变，改换引用处的顺序仍会串图。"""
+    from docrestore.output.markdown_refs import preserves_crop_bindings
+
+    raw = (
+        "<!-- page: a -->\n![甲][x] ![乙][y] ![丙][x]\n\n"
+        "<!-- page: b -->\n[x]: images/0.jpg\n\n"
+        "<!-- page: c -->\n[y]: images/0.jpg"
+    )
+    names = {"a", "b", "c"}
+    assert preserves_crop_bindings(raw, raw.replace("甲", "图甲"), names)
+    assert not preserves_crop_bindings(raw, raw.replace("丙][x]", "丙][y]"), names)
+    assert not preserves_crop_bindings(
+        raw, raw.replace("甲][x] ![乙][y]", "甲][y] ![乙][x]"), names,
+    )
 
 
 @pytest.mark.parametrize("before", [False, True])

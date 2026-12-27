@@ -47,6 +47,7 @@ from docrestore.output.markdown_refs import (
 )
 from docrestore.pipeline.config import OutputConfig
 from docrestore.privacy.aliases import display_aliases, source_aliases
+from docrestore.processing.dedup import PageImageBinding
 from docrestore.source_formats import preview_key
 
 logger = logging.getLogger(__name__)
@@ -81,8 +82,10 @@ class PageReferences:
         self._crop_sha256: dict[str, dict[str, str]] = {}
         self._crop_names: dict[str, dict[str, str]] = {}
         self._crop_sources: dict[str, dict[str, str]] = {}
+        self._source_pages: dict[str, PageOCR] = {}
         self.cross_page = CrossPageCrops()
         self._syntax = PageSyntax()
+        self._source_binding = PageImageBinding()
         self._images: dict[tuple[str, str], str] = {}
         self._published: set[str] = set()
         self._missing_crops: Counter[str] = Counter()
@@ -118,8 +121,19 @@ class PageReferences:
                 prefix = self._syntax.advance(page.text)
                 if "images/" in page.text.lower():
                     page.cleaned_text = self._bind_page_crops(page.text, key, prefix)
-            self.cross_page.register(page.text, key, name, request)
+            self._source_pages[key] = page
+            # 按可信来源复用归并时的绑定。折叠引用补标签后，标签也可能含路径示例。
+            self.cross_page.register(
+                self._source_binding.bind(page, key), key, name, request,
+            )
         return request, self._directory_keys[name]
+
+    def source_overlaps(self) -> dict[str, int]:
+        """登记来源之后归并器才决定哪些行重叠，交付时读取实际结果。"""
+        return {
+            key: page.source_overlap_before for key, page in self._source_pages.items()
+            if page.source_overlap_before
+        }
 
     def _crop_name(self, key: str, raw: str) -> str:
         """请求和下载共用顺序号。分配交付文件名不授予模型引用此编号的权限。"""
@@ -137,7 +151,7 @@ class PageReferences:
         parts: list[str] = []
         cursor = len(prefix)
         body = prefix + body
-        for match in rendered_image_matches(body, crop_candidates(body, cursor)):
+        for match, _ in rendered_image_matches(body, cursor):
             if match["stem"] is not None or match.start() < cursor:
                 continue
             left, right = match.span("raw")
@@ -514,7 +528,9 @@ class Renderer:
         parts: list[str] = []
         protected: list[tuple[int, int]] = []
         cursor = shift = 0
-        for target in images.cross_page.matches(markdown, page_names):
+        for target in images.cross_page.matches(
+            markdown, page_names, overlaps=images.source_overlaps(),
+        ):
             match, directory = target.match, target.directory
             stem = match["stem"]
             if target.left < cursor:

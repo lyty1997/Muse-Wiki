@@ -126,7 +126,7 @@ from docrestore.output.geometry_reference import (
 )
 from docrestore.output.markdown_refs import (
     PageSyntax, iter_page_markers, markdown_lines, page_marker_candidates,
-    page_marker_names, rendered_inline_text,
+    page_marker_names, preserves_crop_bindings, rendered_inline_text,
 )
 from docrestore.output.original import ORIGINAL_FILENAME, bind_original
 from docrestore.output.renderer import (
@@ -2164,8 +2164,12 @@ def _preserves_document(
     check = _preserves_protected_records if protected else preserves_plain_records
     if not check(source, output):
         return False
-    return not page_names or preserves_tables_and_images(
-        strip_page_markers(source, page_names), strip_page_markers(output, page_names),
+    return not page_names or (
+        preserves_crop_bindings(source, output, page_names)
+        and preserves_tables_and_images(
+            strip_page_markers(source, page_names),
+            strip_page_markers(output, page_names),
+        )
     )
 
 
@@ -4280,7 +4284,7 @@ class Pipeline:
         （``llm.enable_refine=False`` → refiner=None → 跳过，回退原始组装）。
         ``total`` 为预期页数（``len(images)``），仅用于进度与精修上下文。
         """
-        from docrestore.output.ppt_renderer import render_ppt_document
+        from docrestore.output.ppt_renderer import render_ppt_document, slide_markdown
 
         refiner = self._get_refiner(llm)
         refining = refiner is not None
@@ -4305,6 +4309,7 @@ class Pipeline:
         )
 
         ordered_pages: list[PageOCR] = []
+        source_bodies: list[str] = []
         bodies: list[str] = []
         page_syntax = PageSyntax()
         pending: list[int] = []  # 早窗口推迟精修的页在 bodies 中的下标
@@ -4409,6 +4414,7 @@ class Pipeline:
                         "人名/机构名）",
                     )
             ordered_pages.append(page)
+            source_bodies.append(body)
             bodies.append(body)
             # 早窗口防泄漏：要求实体脱敏且词表未就绪 → 推迟本页精修，避免人名/
             # 机构名在检测完成前外发；词表就绪后统一追平。
@@ -4450,6 +4456,19 @@ class Pipeline:
         # 早窗口推迟的页：词表就绪后统一精修（送云端前用词表脱敏人名/机构名）
         for bi in pending:
             await _finish_page(bi)
+
+        # 单页看不到另一页的引用。精修不能让后页同名裁图接管原图。
+        if bodies != source_bodies and any(
+            "images/" in text.lower()
+            for group in (source_bodies, bodies) for text in group
+        ) and not preserves_crop_bindings(
+            slide_markdown(ordered_pages, references, source_bodies),
+            slide_markdown(ordered_pages, references, bodies),
+            references.source_names.keys(),
+        ):
+            _mark_record_preservation_failure()
+            cache.discard_used_segments()
+            bodies = source_bodies
 
         # 实体脱敏输出兜底：词表就绪前已精修的早窗口页可能漏掉实体，对组装正文
         # 再脱敏一遍（已脱敏页为占位符，幂等无副作用）。

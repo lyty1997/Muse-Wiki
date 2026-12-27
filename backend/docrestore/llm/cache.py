@@ -135,7 +135,7 @@ class LLMCache:
         )
 
     def discard_used_segments(self) -> None:
-        """只失效本实例实际读取或写入的文档段缓存，保留其他缓存。"""
+        """只失效本实例实际读取或写入的段和幻灯片缓存，保留其他缓存。"""
         for path in self._used_segment_paths:
             try:
                 path.unlink(missing_ok=True)
@@ -321,7 +321,7 @@ class LLMCache:
                 # 命中的都是 put 时未截断的（put 已过滤），这里稳妥取字段
                 truncated=bool(data.get("truncated", False)),
             )
-            if kind == _KIND_SEGMENT:
+            if kind in {_KIND_SEGMENT, _KIND_SLIDE}:
                 self._used_segment_paths.add(path)
             return result
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
@@ -370,7 +370,7 @@ class LLMCache:
                 tmp = Path(file.name)
                 json.dump(payload, file, ensure_ascii=False, indent=2)
             tmp.replace(path)
-            if kind == _KIND_SEGMENT:
+            if kind in {_KIND_SEGMENT, _KIND_SLIDE}:
                 self._used_segment_paths.add(path)
         except OSError as exc:
             self._warn("写入失败（忽略）", path, exc)

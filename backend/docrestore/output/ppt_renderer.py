@@ -39,6 +39,28 @@ from docrestore.processing.dedup import PageImageBinding
 _PAGE_SEPARATOR = "\n\n---\n\n"
 
 
+def slide_markdown(
+    pages: list[PageOCR], references: PageReferences, bodies: list[str] | None,
+) -> str:
+    """按交付时的真实页界与引用规则组装，供整稿核对和最终写入共用。"""
+    if bodies is not None and len(bodies) != len(pages):
+        msg = (
+            f"render_ppt_document: bodies 长度 {len(bodies)} "
+            f"与 pages 长度 {len(pages)} 不一致"
+        )
+        raise ValueError(msg)
+    sections: list[str] = []
+    binding = PageImageBinding()
+    for i, page in enumerate(pages):
+        name, directory = references.register(page)
+        body = binding.bind(
+            page, directory, prepared=bodies[i] if bodies is not None else None,
+        )
+        # 行首缩进决定代码语义，保留前导空行。
+        sections.append(f"<!-- page: {name} -->\n{body}")
+    return _PAGE_SEPARATOR.join(sections)
+
+
 async def render_ppt_document(
     pages: list[PageOCR],
     output_dir: Path,
@@ -62,28 +84,13 @@ async def render_ppt_document(
     ``pages`` 须已按输入文件顺序（``scan_images`` 序）排列。
     返回 ``(document.md 路径, 含 page-marker 的内存版 markdown)``。
     """
-    if bodies is not None and len(bodies) != len(pages):
-        msg = (
-            f"render_ppt_document: bodies 长度 {len(bodies)} "
-            f"与 pages 长度 {len(pages)} 不一致"
-        )
-        raise ValueError(msg)
-    sections: list[str] = []
-    binding = PageImageBinding()
     references = references or PageReferences(private=False)
     all_regions: list[Region] = []
-    for i, page in enumerate(pages):
-        name, directory = references.register(page)
-        marker = f"<!-- page: {name} -->"
-        body = binding.bind(
-            page, directory, prepared=bodies[i] if bodies is not None else None,
-        )
-        # 行首缩进决定代码语义，前导空行也参与来源行定位。
-        sections.append(f"{marker}\n{body}")
+    for page in pages:
         all_regions.extend(page.regions)
 
     document = MergedDocument(
-        markdown=_PAGE_SEPARATOR.join(sections),
+        markdown=slide_markdown(pages, references, bodies),
         images=all_regions,
     )
     renderer = Renderer(output_config or OutputConfig())

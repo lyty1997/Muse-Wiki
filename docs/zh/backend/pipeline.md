@@ -409,6 +409,9 @@ Pipeline.process_many(image_dir, output_dir, ...) → PipelineResult（单文档
 - **跨页清理**　多页文档的独立按钮和连续空行在归并后按完整结构判断。段级重试和报告
   只检查结构之外的独立语言按钮。流式切段中来自原文的同名行可能横跨页界，留到整篇处理。
   重复标题只检查真实的二级章节。精修结果和旧缓存都要核对来源中受保护的同名示例。
+  同名裁图的跨页引用按实际用图顺序核对[生效目标](processing.md)，包括已带目录的图片。
+  文档与逐页幻灯片精修都按整稿判断，若另一页接管图片，撤销本次读取或写入的段或幻灯片
+  缓存、退回来源并报告来源保留告警。已经确认的脱敏编辑继续生效。
 - **PII 流式策略**：OCR 生产阶段逐页 `redact_regex_only` 先行；满 `_PII_DETECT_THRESHOLD`（5）页后异步取一次 `EntityLexicon`（**本地 NER**，S3 起，原云端 detect；`asyncio.to_thread` 卸载），供 gap fill re-OCR 片段复用（详见 [privacy.md](privacy.md)）。
 - **debug 中间产物**：定位各阶段差异，文件名以实现为准（`{stem}_cleaned.md` / `merged_raw.md` / `reassembled.md` / `rate_controller.json` 等）。
 - **截断检测（truncation detection）**：识别 LLM 输出被长度截断的风险，以 warnings 透出，不中断流程。阈值见 [llm.md §6](llm.md#6-截断检测truncation-detection)。
