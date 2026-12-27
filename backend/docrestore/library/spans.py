@@ -8,9 +8,12 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
+
+from docrestore.output.markdown_refs import table_source
 
 from .contracts import Contract, LibraryError
 
@@ -100,6 +103,14 @@ class Lines:
     def __init__(self, data: bytes) -> None:
         self.data = data
         self.starts = [0, *(m.end() for m in re.finditer(rb"\r\n?|\n", data))]
+
+    @cached_property
+    def html_tables(self) -> tuple[bytes, list[tuple[int, int]]]:
+        """每单元至多解析一次容器，标签坐标仍可直接回切原文。"""
+        if b"\r" not in self.data and b"\n" not in self.data:
+            return self.data, []
+        view, prefixes = table_source(self.data.decode())
+        return view.encode(), prefixes
 
     def span(self, start: int, end: int) -> Span:
         if start < 0 or end < start or end > len(self.data):

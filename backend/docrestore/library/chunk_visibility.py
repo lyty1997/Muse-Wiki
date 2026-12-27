@@ -13,6 +13,7 @@ from docrestore.output.html_visibility import overlaps
 from docrestore.output.markdown_refs import ReadingDocument
 
 from .chunk_input import Document
+from .spans import Lines
 
 
 @dataclass(frozen=True)
@@ -29,16 +30,21 @@ class Figure:
 class Visibility:
     """把展示层不应进入检索的区间投影回原字节；不在清洗后的文本中搜索。"""
 
-    def __init__(self, doc: Document, data: bytes) -> None:
+    def __init__(self, doc: Document, lines: Lines) -> None:
         self.figures: list[Figure] = []
         self.ranges: list[tuple[int, int]] = []
         self.ends: list[int] = []
         self.body: list[tuple[int, int]] | None = None
         if doc.format in ("code", "txt"):
             return
-        document = ReadingDocument(data.decode())
+        document = ReadingDocument(lines.data.decode())
         self.body = document.body_ranges()
         self.ranges = document.non_body()
+        tables = [(b.span.start, b.span.end) for _, b in doc.blocks
+                  if b.kind == "html_table"]
+        if tables:
+            _, prefixes = lines.html_tables
+            self.ranges.extend((a, b) for a, b in prefixes if overlaps(tables, a, b))
         self._images(doc, document)
         self._merge()
 

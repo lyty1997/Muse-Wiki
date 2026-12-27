@@ -16,10 +16,11 @@ from httpx import AsyncClient
 from docrestore.library.chunks import (
     LIMIT, TARGET, Manifest, Provenance, Root, build_manifest, totals,
 )
-from docrestore.library import removals
+from docrestore.library import reading, removals
 from docrestore.library.contracts import LibraryError, Principal, digest, new_id
 from docrestore.library.schema import connect
 from docrestore.library.store import Store
+from docrestore.library.tables import AmbiguousTable
 from docrestore.models import PageOCR
 from docrestore.output.markdown_refs import placed_images
 from docrestore.output.renderer import Renderer
@@ -158,6 +159,120 @@ async def test_tables(
     assert first.parts[0].text == header
     assert all(c.context == (first.parts[0],) for c in later)
     assert sum(p.text == header for c in result.chunks for p in c.parts) == 1
+
+
+@pytest.mark.parametrize(("implicit", "legacy"), [
+    (True, False), (True, True), (False, False),
+])
+async def test_implicit_table_rows_across_snapshots(
+    desk: AsyncClient, store: Store, owner: Principal, monkeypatch: pytest.MonkeyPatch,
+    implicit: bool, legacy: bool,
+) -> None:
+    """旧版的整表块保留原身份，重建时同样能按行对账。"""
+    header, caption, secret = "重量 (kg)", "表题😀", new_id()
+    rows = ["数" * (TARGET + 8) + str(i) for i in range(4)]
+    body = (
+        f"<table><caption>{caption}</caption><thead><tr><th>{header}</th></tr>"
+        "</thead><tbody>" + "".join(
+            f"<tr><td><span hidden>{secret}</span>{r}</td></tr>" for r in rows
+        ) + "</tbody></table>"
+    )
+    if implicit:
+        for tag in ("th", "td", "tr", "thead", "tbody"):
+            body = body.replace(f"</{tag}>", "")
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(reading, "html_table", _unaligned)
+        saved = await admit(desk, store, await prepare(desk, pasted(body)))
+    block, = (await read(desk, saved))["blocks"]
+    assert block["reason"] == ("TABLE_UNALIGNED" if legacy else None)
+    assert sum(a["kind"] == "cell" for a in block["anchors"]) == (
+        0 if legacy else 1 + len(rows)
+    )
+    manifest = build(store, owner, saved)
+    await verify(desk, saved, manifest)
+    assert not manifest.excluded
+    title, first, *rest = manifest.chunks
+    assert title.text == caption
+    assert first.parts[0].text == header
+    assert [c.parts[-1].text for c in (first, *rest)] == rows
+    assert all(c.context == (first.parts[0],) for c in rest)
+    assert all(secret not in c.text for c in manifest.chunks)
+    assert (await read(desk, saved))["blocks"] == [block]
+
+
+def _unaligned(*_: object) -> None:
+    raise AmbiguousTable
+
+
+@pytest.mark.parametrize("quote", ["> ", "> > "])
+@pytest.mark.parametrize("implicit", [False, True])
+async def test_implicit_table_quote_and_comparison(
+    desk: AsyncClient, store: Store, owner: Principal, quote: str, implicit: bool,
+) -> None:
+    marker = "😀"
+    rows = [
+        "<table><tr><td", f'rowspan="2">{marker}', "> 2</td><td>乙</td></tr>",
+        "<tr><td>丙</td></tr></table>",
+    ]
+    text = "\r\n".join(quote + s for s in rows)
+    if implicit:
+        text = text.replace("</td>", "").replace("</tr>", "")
+    saved = await admit(desk, store, await prepare(desk, pasted(text)))
+    block, = (await read(desk, saved))["blocks"]
+    assert block["table"]["grid"] == [[1, 2], [1, 3]]
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    chunk, = result.chunks
+    assert chunk.text.split() == [marker, ">", "2", "乙", "丙"]
+
+
+@pytest.mark.parametrize("quote", ["> ", ">>", ">\t> "])
+async def test_implicit_table_literal_quote(
+    desk: AsyncClient, store: Store, owner: Principal, quote: str,
+) -> None:
+    literal = ">"
+    text = f"{quote}<table><tr><td>\n{quote}{literal}\n{quote}</table>"
+    saved = await admit(desk, store, await prepare(desk, pasted(text)))
+    result = build(store, owner, saved)
+    await verify(desk, saved, result)
+    chunk, = result.chunks
+    part, = chunk.parts
+    expected = len(text.splitlines()[0].encode()) + 1 + len(quote.encode())
+    assert part.text.strip() == literal
+    assert part.start + part.text.index(literal) == expected
+
+
+@pytest.mark.parametrize("implicit", [True, False])
+async def test_implicit_table_row_headers(
+    desk: AsyncClient, store: Store, owner: Principal, implicit: bool,
+) -> None:
+    group, row, number = "甲" * (TARGET + 9), "乙", "数" * (TARGET + 9)
+    body = (
+        f'<table><tr><th scope="row" colspan="2">{group}</th></tr>'
+        f'<tr><th scope="row">{row}</th><td>{number}</td></tr></table>'
+    )
+    if implicit:
+        for tag in ("th", "td", "tr"):
+            body = body.replace(f"</{tag}>", "")
+    saved = await admit(desk, store, await prepare(desk, pasted(body)))
+    manifest = build(store, owner, saved)
+    await verify(desk, saved, manifest)
+    assert not manifest.excluded
+    assert [c.text for c in manifest.chunks] == [group, f"{row}\n{number}"]
+
+
+@pytest.mark.parametrize("data", ["<tr hidden><td>隐", "<tr><td>", "<tr><td><img>"])
+async def test_implicit_table_only_visible_header(
+    desk: AsyncClient, store: Store, owner: Principal, data: str,
+) -> None:
+    header = new_id()
+    table = f"<table><tr><th>{header}{data}</table>"
+    saved = await admit(desk, store, await prepare(desk, pasted(table)))
+    manifest = build(store, owner, saved)
+    await verify(desk, saved, manifest)
+    chunk, = manifest.chunks
+    assert chunk.text == header
 
 
 async def test_code_and_ocr_layers(

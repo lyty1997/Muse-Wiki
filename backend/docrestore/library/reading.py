@@ -343,7 +343,8 @@ def _table(lines: Lines, part: Part) -> tuple[Table | None, str | None]:
         if part.kind == "markdown_table":
             return markdown_table(lines, part.tokens or []), None
         if part.kind == "html_table":
-            return html_table(lines, part.span), None
+            table, _ = html_table(lines, part.span)
+            return table, None
     except AmbiguousTable:
         return None, "TABLE_UNALIGNED"
     return None, None

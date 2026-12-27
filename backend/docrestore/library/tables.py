@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from html.parser import HTMLParser
 
 from markdown_it.token import Token
 
 from docrestore.output.exporters.html_table import (
     RawCell, build_grid, grid_dimensions, parse_one_table,
 )
+from docrestore.output.html_visibility import HTMLScope
 
 from .spans import Cell, Lines, Span, Table
 
@@ -66,7 +66,9 @@ def _occupied(
     return grid, positions
 
 
-def _build(rows: list[list[RawCell]], spans: list[list[Physical]]) -> Table:
+def _build(
+    rows: list[list[RawCell]], spans: list[list[Physical]],
+) -> tuple[Table, int]:
     _bounded(rows, spans)
     grid, positions = _occupied(rows)
     head = 0
@@ -104,7 +106,7 @@ def _build(rows: list[list[RawCell]], spans: list[list[Physical]]) -> Table:
             element=item.element, value=item.value, header=item.header,
             headers=list(headers), row_keys=list(keys),
         ))
-    return Table(cells=result, grid=grid)
+    return Table(cells=result, grid=grid), head
 
 
 def _columns(raw: bytes) -> list[tuple[int, int]]:
@@ -154,10 +156,12 @@ def markdown_table(
             cells[-1].append(Physical(element, value, len(rows) == 1))
         elif token.type == "tr_close" and len(rows[-1]) != len(values):
             raise AmbiguousTable
-    return _build(rows, cells)
+    return _build(rows, cells)[0]
 
 
-class _Tags(HTMLParser):
+class _Tags(HTMLScope):
+    """按与导出相同的开闭事件定位原文。隐藏格仍占用物理行列。"""
+
     def __init__(self, lines: Lines, span: Span, html: str) -> None:
         super().__init__(convert_charrefs=False)
         self.source = lines
@@ -176,6 +180,7 @@ class _Tags(HTMLParser):
         self.header_ids: dict[str, int | None] = {}
         self.explicit: dict[int, list[str]] = {}
         self.row_headers: set[int] = set()
+        self.last_occupied_row = 0
 
     def _position(self) -> tuple[int, int]:
         row, column = self.getpos()
@@ -192,6 +197,10 @@ class _Tags(HTMLParser):
             value = values.get(name, "1")
             if not value or not re.fullmatch(r"[1-9][0-9]{0,4}", value.strip()):
                 raise AmbiguousTable
+            if name == "rowspan":
+                self.last_occupied_row = max(
+                    self.last_occupied_row, len(self.rows) + int(value) - 1,
+                )
         scope = (values.get("scope") or "").lower()
         if scope not in ("", "row", "col"):
             # 行组与列组的范围不能用单格所占的行列近似。
@@ -218,7 +227,7 @@ class _Tags(HTMLParser):
                 else:
                     cell.headers.append(target)
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+    def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
         if name := dict(attrs).get("id"):
             self.header_ids[name] = (
                 self.number + 1 if tag == "th" and name not in self.header_ids else None
@@ -227,8 +236,9 @@ class _Tags(HTMLParser):
             if self.inside or self.finished:
                 raise AmbiguousTable
             self.inside = True
-        elif tag == "thead":
-            self.head = True
+        elif tag in {"thead", "tbody", "tfoot"}:
+            self._check_group()
+            self.head = tag == "thead"
         elif tag == "tr":
             if not self.inside or self.row:
                 raise AmbiguousTable
@@ -242,28 +252,43 @@ class _Tags(HTMLParser):
             self.cell = tag, start, value, self._attributes(attrs)
 
     def handle_endtag(self, tag: str) -> None:
+        # 通用可见性允许忽略孤立结束标签，物理定位不能把错配当作合法省略。
+        if tag in {"td", "th", "tr"} and tag not in self.stack:
+            raise AmbiguousTable
+        super().handle_endtag(tag)
+
+    def _check_group(self) -> None:
+        # 不能借下一组的首行填满本组悬空的 rowspan，包括未写 tbody 的首组。
+        if self.last_occupied_row > len(self.rows):
+            raise AmbiguousTable
+
+    def closing(self, tag: str, explicit: bool, /) -> None:
         if tag == "table":
             if not self.inside or self.row:
                 raise AmbiguousTable
             self.inside, self.finished = False, True
-        elif tag == "thead":
+        elif tag in {"thead", "tbody", "tfoot"}:
+            self._check_group()
             self.head = False
         elif tag == "tr":
             if not self.row or self.cell:
                 raise AmbiguousTable
             self.row = False
         elif tag in ("td", "th"):
-            self._end_cell(tag)
+            self._end_cell(tag, explicit)
 
-    def _end_cell(self, tag: str) -> None:
+    def _end_cell(self, tag: str, explicit: bool) -> None:
         if not self.cell or self.cell[0] != tag:
             raise AmbiguousTable
         _, start, value, row_header = self.cell
         char, end = self._position()
-        close = self.html.find(">", char)
-        if close < 0 or self.html[char:close].lower().strip() != "</" + tag:
-            raise AmbiguousTable
-        stop = end + len(self.html[char:close + 1].encode())
+        # 隐式结束时游标正指向下一格、下一行或父级结束标签，均不属于此格。
+        stop = end
+        if explicit:
+            close = self.html.find(">", char)
+            if close < 0 or self.html[char:close].lower().strip() != "</" + tag:
+                raise AmbiguousTable
+            stop += len(self.html[char:close + 1].encode())
         self.rows[-1].append(Physical(
             element=self.source.span(start, stop), value=self.source.span(value, end),
             header=tag == "th" or self.head, row_header=row_header,
@@ -271,13 +296,15 @@ class _Tags(HTMLParser):
         self.cell = None
 
 
-def html_table(lines: Lines, span: Span) -> Table:
-    html = lines.read(span)
+def html_table(lines: Lines, span: Span) -> tuple[Table, int]:
+    """返回物理格和可作为后续行上下文的连续列头行数。"""
+    view, _ = lines.html_tables
+    html = view[span.start:span.end].decode()
     parser = _Tags(lines, span, html)
     parser.feed(html)
     parser.close()
     if not parser.finished or parser.cell is not None or parser.inside:
         raise AmbiguousTable
-    table = _build(parse_one_table(html), parser.rows)
+    table, head = _build(parse_one_table(html), parser.rows)
     parser.resolve_headers(table)
-    return table
+    return table, head

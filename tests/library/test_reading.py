@@ -75,6 +75,10 @@ def test_implicit_hidden_subtrees_match_parse5() -> None:
         ("<table><tr><td><p hidden>甲", "</p></td>", "<th>乙</table>"),
         ("<table><tr><td hidden><table><tr><td>甲</table>乙", "</td>",
          "<td>丙</table>"),
+        ("<table>\r\n<tr><th>项目<th>单位", "</th></tr>",
+         "<tr><td hidden>😀<td>2&amp;3</table>"),
+        ("<table><tr><td hidden>甲", "</td></tr>", "</tbody><tr><td>乙</table>"),
+        ("<table><col></colgroup><tr><td>甲", "</td></tr>", "</tbody></table>"),
         ("<div><p>甲</p><p hidden>乙", "</p>", "</div>丙"),
     ]
     pairs = [[a + b + c, a + c] for a, b, c in cases]
@@ -83,16 +87,23 @@ import {json} from 'node:stream/consumers';
 import {parseFragment, serialize} from 'parse5';
 function inspect(source) {
   const root = parseFragment(source, {sourceCodeLocationInfo: true});
-  const spans = [];
-  function visit(node) {
-    if (node.attrs?.some(a => a.name === 'hidden')) {
+  const spans = [], cells = [];
+  const bytes = i => Buffer.byteLength(source.slice(0, i));
+  function visit(node, hidden = false) {
+    if (node.tagName === 'th' || node.tagName === 'td') {
+      const p = node.sourceCodeLocation;
+      const stop = p.endTag?.startOffset ?? p.endOffset;
+      cells.push([p.startOffset, p.startTag.endOffset, stop, p.endOffset].map(bytes));
+    }
+    if (!hidden && node.attrs?.some(a => a.name === 'hidden')) {
       const {startOffset, endOffset} = node.sourceCodeLocation;
-      const bytes = i => Buffer.byteLength(source.slice(0, i));
       spans.push([bytes(startOffset), bytes(endOffset)]);
-    } else node.childNodes?.forEach(visit);
+      hidden = true;
+    }
+    node.childNodes?.forEach(child => visit(child, hidden));
   }
   visit(root);
-  return [serialize(root), spans];
+  return [serialize(root), spans, cells];
 }
 const cases = await json(process.stdin);
 process.stdout.write(JSON.stringify(cases.map(pair => pair.map(inspect))));
@@ -103,9 +114,14 @@ process.stdout.write(JSON.stringify(cases.map(pair => pair.map(inspect))));
     )
     for pair, parsed in zip(pairs, json.loads(result.stdout), strict=True):
         assert parsed[0][0] == parsed[1][0], pair
-        for text, (_, expected) in zip(pair, parsed, strict=True):
+        for text, (_, expected, cells) in zip(pair, parsed, strict=True):
             _, hidden = reading_markup(text)
             assert hidden == [tuple(span) for span in expected], text
+            if cells and text.count("<table>") == 1:
+                table = parse(text).blocks[0].table
+                assert table is not None, text
+                assert [[c.element.start, c.value.start, c.value.end, c.element.end]
+                        for c in table.cells] == cells, text
 
 
 @pytest.mark.parametrize("body", ["正文", "&amp;正文", "&#x4E2D;文"])
@@ -329,6 +345,49 @@ def test_html_span_and_headers() -> None:
     assert len([a for a in block.anchors if a.kind == "cell"]) == 8
 
 
+@pytest.mark.parametrize("cell_end", [False, True])
+@pytest.mark.parametrize("row_end", [False, True])
+@pytest.mark.parametrize("group_end", [False, True])
+def test_implicit_table_physical_bytes(
+    cell_end: bool, row_end: bool, group_end: bool,
+) -> None:
+    """每处期望来自输入构造时的独立分界，包括空格、后继行和行组。"""
+    body = "## 章😀\r\n\r\n<table><thead>"
+    expected = []
+    rows = [
+        [('th', '', '行'), ('th', ' id="h" colspan="2"', '单位')],
+        [('th', ' id="r" scope="row" rowspan="2"', '甲'),
+         ('td', ' hidden', '0'), ('td', ' headers="r h"', '<em>图😀</em>&amp;3')],
+        [('td', '', ''), ('td', '', '112.8')],
+    ]
+    for i, row in enumerate(rows):
+        if i == 1:
+            body += ("</thead>" if group_end else "") + "<tbody>"
+        body += "<tr>"
+        for tag, attrs, value in row:
+            element = f"<{tag}{attrs}>{value}" + (f"</{tag}>" if cell_end else "")
+            expected.append((len(body.encode()), element, value))
+            body += element
+        if row_end:
+            body += "</tr>"
+    body += ("</tbody>" if group_end else "") + "</table>"
+    lines = Lines(body.encode())
+    block = parse(body).blocks[-1]
+    table = block.table
+    assert table is not None
+    assert block.reason is None
+    assert table.grid == [[1, 2, 2], [3, 4, 5], [3, 6, 7]]
+    assert table.cells[4].row_keys == [3]
+    assert table.cells[4].headers == [2]
+    for cell, (start, raw, content) in zip(table.cells, expected, strict=True):
+        assert cell.element.start == start
+        assert lines.read(cell.element) == raw
+        assert lines.read(cell.value) == content
+    assert [a.span for a in block.anchors if a.kind == "cell"] == [
+        cell.value for cell in table.cells
+    ]
+
+
 def test_markdown_escapes_empty_and_crlf() -> None:
     text = "段\r\n\r\n| 列 | 表头 |\r\n|--|--|\r\n| 甲\\|乙 | a🪶 |\r\n| 丙 |  |\r\n"
     table = parse(text).blocks[-1].table
@@ -341,6 +400,12 @@ def test_markdown_escapes_empty_and_crlf() -> None:
 
 
 @pytest.mark.parametrize("body", [
+    "<table><tr><td rowspan=2>甲<td>乙</tbody><tr><td>丙</tbody></table>",
+    "<table><tbody><tr><th scope=row rowspan=2>甲<td>1<tbody><tr><td>乙</table>",
+    "<table><tr><td rowspan=2>甲</td><td>1</td></tr>"
+    "<tbody><tr><td>乙</td></tr></tbody></table>",
+    "<table><tr><td>值</th></tr></table>",
+    "<table><tr><td>值</td></td></tr></table>",
     "<table><tr></tr><tr><td>甲</td></tr></table>",
     "<table><tr><td><table><tr><td>值</td></tr></table></td></tr></table>",
     '<table><tr><td rowspan="99999999">空</td></tr></table>',
@@ -354,6 +419,9 @@ def test_markdown_escapes_empty_and_crlf() -> None:
     "|甲|乙|\n|---|---|\n|1|2|3|",
     "|甲|乙|\n|---|---|\n|1|",
 ], ids=[
+    "omitted-group-start",
+    "cross-implicit-group", "cross-explicit-group",
+    "wrong-cell-end", "orphan-cell-end",
     "empty-row", "nested", "rowspan-range", "overlap", "missing-header",
     "duplicate-id", "row-group", "column-group", "extra-cell", "missing-cell",
 ])

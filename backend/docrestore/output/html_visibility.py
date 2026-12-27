@@ -92,6 +92,7 @@ def overlaps(ranges: list[tuple[int, int]], start: int, end: int) -> bool:
 _SECTIONS = {"thead", "tbody", "tfoot"}
 _ROWS = _SECTIONS | {"tr"}
 _TABLE_CONTENT = _ROWS | {"colgroup"}
+_IMPLIED_GROUP = {"tr": "tbody", "col": "colgroup"}
 _CLOSE_BEFORE = {
     "li": {"li"},
     "dt": {"dt", "dd"},
@@ -148,6 +149,12 @@ class HTMLScope(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.close_before(tag)
+        # table 的直接子行或列可省略分组开始标签，显式的组尾仍会结束其子树。
+        # 只建立作用域，不产生虚构的源字符或位置。
+        if self.stack and self.stack[-1] == "table" and tag in _IMPLIED_GROUP:
+            group = _IMPLIED_GROUP[tag]
+            self.stack.append(group)
+            self.opened(group, [])
         self.stack.append(tag)
         if not self.hidden and self.hidden_tag(tag, dict(reversed(attrs))):
             self.hidden_depth = len(self.stack)

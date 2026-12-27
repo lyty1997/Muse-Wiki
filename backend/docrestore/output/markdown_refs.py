@@ -618,24 +618,30 @@ def table_contents(text: str) -> Iterator[tuple[re.Match[str], str]]:
     view: str | None = None
     for table in rendered_tables(text):
         if view is None:
-            view = _table_source_view(text)
+            view, _ = table_source(text)
         yield table, view[table.start():table.end()]
 
 
-def _table_source_view(text: str) -> str:
+def table_source(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """返回等长表格视图和被遮蔽的引用前缀 UTF-8 区间。"""
     if not re.search(r"[\r\n][ \t]*>", text):
-        return text
+        return text, []
     # 每个已识别的引用层只消费自己的一层标记，包括空行和跨块表。
     # 原生 HTML 格内的比较符即便独占一行，也不属于额外的引用层。
     lines = re.split(r"(\r\n?|\n)", text)
+    ends: dict[int, int] = {}
     prefix = re.compile(r"[ \t]*>")
     for block in _PARSER.parse(text):
         if block.type == "blockquote_open" and block.map:
             for i in range(*block.map):
-                line = lines[2 * i]
-                if marker := prefix.match(line):
-                    lines[2 * i] = " " * marker.end() + line[marker.end():]
-    return "".join(lines)
+                if marker := prefix.match(lines[2 * i], ends.get(i, 0)):
+                    ends[i] = marker.end()
+    starts = [0, *(m.end() for m in _NEWLINE.finditer(text))]
+    ranges = []
+    for i, end in ends.items():
+        lines[2 * i] = " " * end + lines[2 * i][end:]
+        ranges.append((starts[i], starts[i] + end))
+    return "".join(lines), list(byte_ranges(text, ranges))
 
 
 def exact_table_span(text: str, table: str) -> tuple[int, int] | None:
@@ -734,7 +740,7 @@ class _SourceRows:
                     raise ValueError("无法定位插图引用定义")
                 yield row, token.meta["id"], match
 
-    def align(self, row: int, line: str, cell: bool) -> int | None:
+    def align(self, row: int, line: str, cell: bool, html: bool) -> int | None:
         if row >= len(self.rows) or not (fragment := line.strip()):
             return None
         if cell:
@@ -742,7 +748,9 @@ class _SourceRows:
         start = self.starts[row]
         # markdown-it 在分块前把 NUL 等长替换为 U+FFFD。仅对齐视图做同样替换。
         source = self.rows[row].replace("\x00", "\ufffd")
-        at = source.find(fragment, max(0, self.cursor - start))
+        # HTML 块行只剥离左侧容器。相同文本也可能是前缀本身，例如引用内独占一行的 >。
+        left = max(0, self.cursor - start)
+        at = source.rfind(fragment, left) if html else source.find(fragment, left)
         if at < 0:
             return None
         self.cursor = start + at + len(fragment)
@@ -755,7 +763,10 @@ class _SourceRows:
         starts = [0, *(m.end() for m in _NEWLINE.finditer(token.content))]
         # 空间上先出现的代码示例也消耗单元格，不能在更早的格子里找真实图片。
         first = token.map[0] if token.map else len(self.rows)
-        bases = [self.align(first + i, line, cell) for i, line in enumerate(lines)]
+        html = token.type == "html_block"
+        bases = [
+            self.align(first + i, line, cell, html) for i, line in enumerate(lines)
+        ]
         pipes = [i for i, ch in enumerate(token.content) if ch == "|"] if cell else []
 
         def locate(pos: int) -> tuple[int | None, int | None]:

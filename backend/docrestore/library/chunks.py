@@ -18,12 +18,13 @@ from .chunk_input import Document, documents, invalid, require_current
 from .chunk_visibility import Figure, Visibility
 from .contracts import Contract, Principal
 from .schema import connect
-from .spans import Block, Lines
+from .spans import Block, Lines, Table
 from .store import Store
+from .tables import AmbiguousTable, html_table
 
 TARGET, LIMIT = 512, 1024
 VERSION = (
-    f"c1-v7:{TARGET}:{LIMIT}:regex-{version('regex')}:css-{version('tinycss2')}:"
+    f"c1-v8:{TARGET}:{LIMIT}:regex-{version('regex')}:css-{version('tinycss2')}:"
     f"markdown-{version('markdown-it-py')}"
 )
 _GRAPHEME = regex.compile(r"\X")
@@ -132,7 +133,7 @@ class _Builder:
     def add(self, doc: Document, data: bytes) -> None:
         self.doc = doc
         self.lines = Lines(data)
-        self.visibility = Visibility(doc, data)
+        self.visibility = Visibility(doc, self.lines)
         self.figures.extend(self.visibility.figures)
         self.excluded.extend(Exclusion(reason, doc.id) for reason in sorted(doc.missing)
                              if reason.startswith(("ATTACHMENT_", "EXTERNAL_IMAGE_")))
@@ -147,8 +148,15 @@ class _Builder:
                 self.headings = headings
             if block.span.end > len(data):
                 raise invalid()
-            if block.table:
-                self.table(uid, block)
+            table, head = block.table, 1  # Markdown 表由唯一的列头行开始。
+            if block.kind == "html_table":
+                # 固定版没有保存 scope，也可能误判省略。仅复核原块，不改写固定锚点。
+                try:
+                    table, head = html_table(self.lines, block.span)
+                except AmbiguousTable:
+                    table = None
+            if table:
+                self.table(uid, block, table, head)
             else:
                 self.body(uid, block)
         self.flush()
@@ -191,14 +199,18 @@ class _Builder:
         for a, b in self.visibility.visible(start, end):
             yield Slice(uid, a, b, self.lines.data[a:b].decode())
 
-    def table(self, uid: str, block: Block) -> None:
+    def table(self, uid: str, block: Block, table: Table, head: int) -> None:
         """只处理物理单元格。占位格不重复记事实，表头的重复引用另列。"""
         self.flush()
-        assert block.table
+        if block.kind == "html_table" and table.cells:
+            # 表题在首格之前，按原文可见范围保留一次，不当成每行重复的表头。
+            start = table.cells[0].element.start
+            self.push(tuple(self.slices(uid, block.span.start, start)))
+            self.flush()
         headers: tuple[Slice, ...] = ()
         first = True
-        in_header = True
-        for _, cells in groupby(block.table.cells, key=lambda c: c.row):
+        has_data = False
+        for number, cells in groupby(table.cells, key=lambda c: c.row):
             row = list(cells)
             if any(c.value.start < block.span.start or c.value.end > block.span.end
                    for c in row):
@@ -206,18 +218,18 @@ class _Builder:
             parts = tuple(p for c in row for p in self.slices(
                 uid, c.value.start, c.value.end,
             ))
-            if in_header and all(c.header for c in row):
+            if number <= head:
                 headers += parts
                 continue
-            in_header = False
             if not any(p.text.strip() for p in parts):
                 continue
+            has_data = True
             if first and _size(headers) + _size(parts) <= LIMIT + 1:
                 self.push(headers + parts)
                 first = False
             else:
                 self.push(parts, headers)
-        if in_header:
+        if not has_data:
             self.push(headers)
         elif first:
             self.excluded.extend(Exclusion(
