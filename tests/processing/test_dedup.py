@@ -422,6 +422,52 @@ def test_image_identity_compares_each_use_in_reading_order() -> None:
     )
 
 
+@pytest.mark.parametrize("container", [
+    "前😀 {} 尾", "> 前😀 {} 尾", "- [x] 前😀 {} 尾",
+    "| 甲 | 乙 |\r\n|---|---|\r\n| `![图][x]` | 前😀 \\| {} |",
+    "[^n]: 前😀\r\n\r\n    续段 {}\r\n\r\n参见 [^n]",
+])
+@pytest.mark.parametrize(("first", "second"), [
+    ("![图][x]", "![图][y]"),
+    ("![图][x]", "![图][x]"),
+    ("![图](images/0.png)", "![图](images/0.png)"),
+    ('<img src="b_OCR/images/0.png">', "<img src=c_OCR/images/0.png>"),
+])
+def test_image_identity_includes_visibility_at_each_use(
+    container: str, first: str, second: str,
+) -> None:
+    """同名裁图顺序与可见路径均不变，也不能把一处的可见性移到另一处。"""
+    from docrestore.output.markdown_refs import preserves_crop_bindings
+
+    names = {"a", "b", "c"}
+    template = (
+        "<!-- page: a -->\r\n\ufeff" + container
+        + "\r\n\r\n<!-- page: b -->\r\n[x]: images/0.png"
+        + "\r\n\r\n<!-- page: c -->\r\n[y]: images/0.png"
+    )
+    original = template.format(f"{first} <span hidden>{second}</span>")
+    moved = template.format(f"<span hidden>{first}</span> {second}")
+    equivalent = original.replace("span hidden", 'span style="display: none"')
+    assert preserves_crop_bindings(original, equivalent, names)
+    assert not preserves_crop_bindings(original, moved, names)
+
+
+def test_image_identity_across_hidden_blocks_and_literal_tags() -> None:
+    from docrestore.output.markdown_refs import preserves_crop_bindings
+
+    source = (
+        "<!-- page: a -->\n`<span hidden>` ![甲][x]\n\n"
+        "<span hidden>\n\n![乙][y]\n\n</span>\n\n"
+        "<!-- page: b -->\n[x]: images/0.png\n\n"
+        "<!-- page: c -->\n[y]: images/0.png"
+    )
+    names = {"a", "b", "c"}
+    literal = source.replace("`<span hidden>`", "示例")
+    shown = source.replace("\n<span hidden>", "\n<span>")
+    assert preserves_crop_bindings(source, literal, names)
+    assert not preserves_crop_bindings(source, shown, names)
+
+
 @pytest.mark.parametrize("before", [False, True])
 def test_delivery_number_does_not_register_a_new_private_request(
     tmp_path: Path, before: bool,

@@ -2749,6 +2749,21 @@ async def test_refiner_cannot_switch_which_definition_supplies_a_crop(
         assert not list(out.glob(".llm_cache*/**/*.json"))
 
 
+def _edit_cached_markdown(
+    out: Path, pattern: str, edit: Callable[[str], str],
+) -> None:
+    """模拟一条历史精修缓存，保留其他段、页及文件权限。"""
+    changed = 0
+    for path in out.glob(pattern):
+        value = json.loads(path.read_text("utf-8"))
+        revised = edit(value["markdown"])
+        if revised != value["markdown"]:
+            value["markdown"] = revised
+            path.write_text(json.dumps(value), "utf-8")
+            changed += 1
+    assert changed == 1
+
+
 @pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("cached", [False, True])
 async def test_slide_local_images_cannot_rebind_an_earlier_reference(
@@ -2780,14 +2795,7 @@ async def test_slide_local_images_cannot_rebind_an_earlier_reference(
     ppt = PowerPointRestoreConfig(enable=True, rectify=False)
     if cached:
         await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
-        changed = 0
-        for path in out.glob(".llm_cache*/**/slide_*.json"):
-            value = json.loads(path.read_text("utf-8"))
-            if value["markdown"] != edit(value["markdown"]):
-                value["markdown"] = edit(value["markdown"])
-                path.write_text(json.dumps(value), "utf-8")
-                changed += 1
-        assert changed == 1
+        _edit_cached_markdown(out, ".llm_cache*/**/slide_*.json", edit)
         engine.ocr = AsyncMock(side_effect=pages())
         sent.clear()
     result = await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
@@ -2798,6 +2806,79 @@ async def test_slide_local_images_cannot_rebind_an_earlier_reference(
     assert images == [b"b", b"b", b"c"]
     assert "pii_record_preservation_fallback" in {w.code for w in result.warnings}
     assert not list(out.glob(".llm_cache*/**/slide_*.json"))
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("phase", ["segment", "slide", "final"])
+@pytest.mark.parametrize("reply", ["swap", "cached", "equivalent", "unchanged"])
+async def test_cross_page_crop_visibility_survives_refinement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    private: bool, phase: str, reply: str,
+) -> None:
+    """段级、整篇或逐页精修只移动隐藏范围，仍须交付原来的可见裁图。"""
+    from docrestore.output.markdown_refs import ReadingDocument
+
+    out = tmp_path / "out"
+    pair = "![图][x] <span hidden>![图][y]</span>"
+    replacement = {
+        "unchanged": pair,
+        "equivalent": pair.replace("hidden", 'aria-hidden="true"'),
+    }.get(reply, "<span hidden>![图][x]</span> ![图][y]")
+
+    def pages() -> list[PageOCR]:
+        result = [_make_page(out, "a", "正文😀 " + pair)]
+        for name, label in (("b", "x"), ("c", "y")):
+            page = _make_page(out, name, f"[{label}]: images/0.png\n\n页 {name}")
+            assert page.output_dir is not None
+            (page.output_dir / "images/0.png").write_bytes(name.encode())
+            result.append(page)
+        return result
+
+    def edit(text: str) -> str:
+        return text.replace(pair, replacement)
+
+    def predict(text: str) -> str:
+        # 短文只有一段。核对整篇精修时，首轮段级模型原样返回。
+        if reply == "cached" or (phase == "final" and len(sent) == 1):
+            return text
+        return edit(text)
+
+    pipe, llm, sent, engine = _review_pipeline(pages(), monkeypatch, transform=predict)
+    llm.enable_cache = True
+    llm.enable_final_refine = phase == "final"
+    pii = PIIConfig(enable=private, ner_backend="none")
+    slides = PowerPointRestoreConfig(enable=phase == "slide", rectify=False)
+    pattern = ".llm_cache*/**/" + ("seg" if phase == "segment" else phase) + "_*.json"
+    if reply == "cached":
+        await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=slides)
+        _edit_cached_markdown(out, pattern, edit)
+        engine.ocr = AsyncMock(side_effect=pages())
+        sent.clear()
+    result = await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=slides)
+    if reply == "cached":
+        assert not sent
+    else:
+        assert len(sent) == {"segment": 1, "slide": 3, "final": 2}[phase]
+        assert pair in sent[1 if phase == "final" else 0][1]
+    body = result.output_path.read_text("utf-8")
+    crops = [
+        ((result.output_path.parent / path).read_bytes(), image.visible)
+        for _, image, path in ReadingDocument(body).images() if image is not None
+    ]
+    assert crops == [(b"b", True), (b"c", False)]
+    fallback = "pii_record_preservation_fallback" in {w.code for w in result.warnings}
+    # 私有幻灯片先逐页检查正文。未解析引用按字面保护，拒绝时只丢弃该页缓存。
+    per_page = private and phase == "slide" and reply != "unchanged"
+    assert fallback is (reply in ("swap", "cached") or per_page)
+    cached = [json.loads(p.read_text("utf-8"))["markdown"] for p in out.glob(pattern)]
+    if per_page:
+        assert len(cached) == 2
+        assert all("![图]" not in text for text in cached)
+    else:
+        assert bool(cached) is (not fallback)
+    if phase == "final":
+        assert len(list(out.glob(".llm_cache*/**/seg_*.json"))) == 1
+    assert (replacement if not fallback else pair) in body
 
 
 @pytest.mark.parametrize("private", [False, True])

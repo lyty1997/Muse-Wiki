@@ -9,6 +9,15 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-27 · 同名图片的显隐与来源 #273、#283
+
+[上一版 CI](https://github.com/lyty1997/Muse-Wiki/actions/runs/52069221016) 通过后，组合复审在
+`e578d6e` 发现精修只交换两个同名文件的显隐，暂存和固定版就会显示另一页的图。
+单独核对全部文件顺序及可见相对路径都发现不了这次替换。按[整稿规则](backend/processing.md)
+在每处用图联合核对来源和阅读可见性。校验失败保留原图并撤销相关缓存，导出仍保留两图。
+[组合回归](../../tests/library/test_pipeline_revision.py)从照片与 PDF 核对到两版修订、
+实际附件、切片与删源恢复。单页尚未解析的引用仍按[私有幻灯片规则](backend/pipeline.md)保护。
+
 ## 2026-12-27 · 组合回放复核裁图来源 #273、#283
 
 治理版 `69f6e23` 的 [CI](https://github.com/lyty1997/Muse-Wiki/actions/runs/52061031195) 通过。

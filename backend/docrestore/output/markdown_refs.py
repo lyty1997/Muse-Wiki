@@ -597,6 +597,24 @@ def _image_offsets(
 _DEFINITION_LABEL = re.compile(r"\[(?:\\[\s\S]|[^\\\]])*+\](?=:)")
 
 
+@dataclass(frozen=True)
+class _ImageUse:
+    """一次用图的原文位置与目标线索。多处引用可以共享定义，不能共享显隐。"""
+
+    row: int | None
+    start: int | None
+    end: int | None
+    src: str
+    alt: str
+    token: Token
+    delimiter: int | None
+    tag: str
+
+    @property
+    def label(self) -> str:
+        return self.token.meta.get("label") or ""
+
+
 class _SourceRows:
     """按解析器的行序核对原文后缀，跳过容器前缀，还原表格里的转义竖线。"""
 
@@ -654,15 +672,28 @@ class _SourceRows:
 
         return starts, locate
 
-    def block(
-        self, token: Token, cell: bool,
-    ) -> Iterator[tuple[int | None, int | None, int | None, str, str, Token]]:
-        starts, locate = self.positions(token, cell)
-        for start, end, src, alt, image_token in _image_offsets(token, starts):
-            row, left = locate(start)
-            _, right = locate(end - 1)
-            stop = right + 1 if right is not None else None
-            yield row, left, stop, _image_path(src), alt, image_token
+    def images(self, blocks: list[Token]) -> Iterator[_ImageUse]:
+        """阅读清单、精修核对和目标改写均从实际用图处回到原文。"""
+        cell = False
+        for block in blocks:
+            if block.type in ("tr_open", "tr_close"):
+                cell = block.type == "tr_open"
+            if block.type not in ("inline", "html_block"):
+                continue
+            if not (cell or "![" in block.content or "<img" in block.content.lower()):
+                continue
+            starts, locate = self.positions(block, cell)
+            for start, end, src, alt, token in _image_offsets(block, starts):
+                row, left = locate(start)
+                _, last = locate(end - 1)
+                stop = last + 1 if last is not None else None
+                delimiter = None
+                tag = ""
+                if token.type != "image":
+                    tag = block.content[start:end]
+                elif not token.meta.get("label"):
+                    _, delimiter = locate(start + len("![") + len(alt))
+                yield _ImageUse(row, left, stop, src, alt, token, delimiter, tag)
 
 
 def _html_at_source_offsets(raw: str, content: str) -> str:
@@ -949,18 +980,24 @@ def _crop_positions(view: PageProjection) -> dict[int, tuple[str, int]]:
 
 def _image_bindings(
     text: str, names: Collection[str],
-) -> Iterator[tuple[str, int, str | _CropKey]]:
-    """按实际用图顺序比较跨页绑定，同一条定义可以供应多处插图。"""
+) -> list[tuple[str, int, str | _CropKey, bool]] | None:
+    """逐次核对来源和可见性。定义位置只决定文件归属，不决定哪里能看到图。"""
     view = PageProjection(text, names)
     positions = _crop_positions(view)
-    for match, _ in _image_target_uses(view.body):
+    hidden = ReadingDocument(view.body).html.ranges if "<" in view.body else []
+    bindings: list[tuple[str, int, str | _CropKey, bool]] = []
+    for match, use in _image_target_uses(view.body):
+        if use.start is None or use.end is None or use.start >= use.end:
+            return None
+        visible = not overlaps(hidden, use.start, use.end)
         key = _relative_key(match)
         if key is None:
             # 目录已经确定来源，但前页的引用仍有可能被后页同名定义接管。
-            yield "", -1, match["target"]
+            bindings.append(("", -1, match["target"], visible))
         else:
             name, index = positions[match.start("raw")]
-            yield name, index, key
+            bindings.append((name, index, key, visible))
+    return bindings
 
 
 def preserves_crop_bindings(source: str, output: str, names: Collection[str]) -> bool:
@@ -969,8 +1006,8 @@ def preserves_crop_bindings(source: str, output: str, names: Collection[str]) ->
         _CROP_OCCURRENCE.search(t) for t in (source, output)
     ):
         return True
-    expected = list(_image_bindings(source, names))
-    return expected == list(_image_bindings(output, names))
+    expected = _image_bindings(source, names)
+    return expected is not None and expected == _image_bindings(output, names)
 
 
 class CrossPageCrops:
@@ -1357,20 +1394,15 @@ def placed_images(
     *, for_reading: bool = False, blocks: list[Token] | None = None,
 ) -> Iterator[tuple[int | None, int | None, int | None, str, str]]:
     """导出只取有目标的图片并保留源码。阅读清单也隔离空目标的图注，只取可见文字。"""
-    rows = _SourceRows(text)
-    cell = False
-    for block in blocks if blocks is not None else _PARSER.parse(text, env):
-        if block.type in ("tr_open", "tr_close"):
-            cell = block.type == "tr_open"
-        elif block.type in ("inline", "html_block"):
-            if not (cell or "![" in block.content or "<img" in block.content.lower()):
-                continue
-            for row, start, end, path, alt, token in rows.block(block, cell):
-                if not for_reading and not path:
-                    continue
-                if for_reading and token.type == "image":
-                    alt = _alt_text(token)
-                yield row, start, end, path, alt
+    if blocks is None:
+        blocks = _PARSER.parse(text, env)
+    for use in _SourceRows(text).images(blocks):
+        if not for_reading and not use.src:
+            continue
+        alt = use.alt
+        if for_reading and use.token.type == "image":
+            alt = _alt_text(use.token)
+        yield use.row, use.start, use.end, _image_path(use.src), alt
 
 
 def image_locations(
@@ -1431,39 +1463,24 @@ def _html_source_start(raw: str, tag: str) -> int | None:
     return None
 
 
-def _image_sources(
-    rows: _SourceRows, blocks: list[Token], definitions: dict[str, int],
-) -> Iterator[tuple[int, re.Pattern[str], str, str]]:
-    """按用图顺序定位定界符和目标类型，保留实际路径与定义键。"""
-    cell = False
-    for block in blocks:
-        if block.type in ("tr_open", "tr_close"):
-            cell = block.type == "tr_open"
-        if block.type not in ("inline", "html_block"):
-            continue
-        offsets, locate = rows.positions(block, cell)
-        for start, end, src, alt, token in _image_offsets(block, offsets):
-            if token.type == "image":
-                if label := token.meta.get("label"):
-                    yield definitions[label], _REFERENCE_IMAGE_RE, src, label
-                else:
-                    _, left = locate(start + len("![") + len(alt))
-                    if left is not None:
-                        yield left, _OCR_LINK_TARGET, src, ""
-            else:
-                _, left = locate(start)
-                _, last = locate(end - 1)
-                if left is not None and last is not None:
-                    pos = _html_source_start(
-                        rows.text[left:last + 1], block.content[start:end],
-                    )
-                    if pos is not None:
-                        yield left + pos, _HTML_IMAGE_RE, src, ""
+def _image_source(
+    text: str, use: _ImageUse, definitions: dict[str, int],
+) -> tuple[int, re.Pattern[str]] | None:
+    """按用图方式定位直接目标、首个生效定义或 HTML 来源属性。"""
+    if use.label:
+        return definitions[use.label], _REFERENCE_IMAGE_RE
+    if use.delimiter is not None:
+        return use.delimiter, _OCR_LINK_TARGET
+    if use.tag and use.start is not None and use.end is not None:
+        pos = _html_source_start(text[use.start:use.end], use.tag)
+        if pos is not None:
+            return use.start + pos, _HTML_IMAGE_RE
+    return None
 
 
 def _image_target_uses(
     text: str, start: int = 0, *, prefix: bool = False,
-) -> Iterator[tuple[re.Match[str], str]]:
+) -> Iterator[tuple[re.Match[str], _ImageUse]]:
     """先在原文上解析，再把每次用图关联到直接目标或首个生效定义。"""
     if "images/" not in text[start:].lower():
         return
@@ -1472,23 +1489,29 @@ def _image_target_uses(
     definitions: dict[str, int] = {}
     for _, label, raw in rows.definitions(blocks):
         definitions.setdefault(label, raw.end() - 1)
-    for pos, syntax, path, label in _image_sources(rows, blocks, definitions):
+    for use in rows.images(blocks):
+        source = _image_source(text, use, definitions)
+        if source is None:
+            continue
+        pos, syntax = source
         pattern = _IMAGE_PREFIX if prefix else syntax
         if pos < start or not (target := pattern.match(text, pos)):
             continue
         value = target["target"]
         if prefix:
-            if path.startswith(value):
-                yield target, label
-        elif path == value or (syntax is not _HTML_IMAGE_RE and unquote(path) == value):
-            yield target, label
+            if use.src.startswith(value):
+                yield target, use
+        elif use.src == value or (
+            syntax is not _HTML_IMAGE_RE and unquote(use.src) == value
+        ):
+            yield target, use
 
 
 def rendered_image_matches(
     text: str, start: int = 0, *, prefix: bool = False,
 ) -> Iterator[tuple[re.Match[str], str]]:
     """改写按目标的原文顺序执行，多次引用同一定义也只改写一次。"""
-    used = {m.start(): (m, label)
-            for m, label in _image_target_uses(text, start, prefix=prefix)}
+    used = {m.start(): (m, use.label)
+            for m, use in _image_target_uses(text, start, prefix=prefix)}
     for pos in sorted(used):
         yield used[pos]

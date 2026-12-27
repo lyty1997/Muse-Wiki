@@ -18,7 +18,7 @@ from docrestore.library.contracts import Principal, digest, new_id
 from docrestore.library.delivery import TaskInput
 from docrestore.library.restore import restore
 from docrestore.library.store import Store
-from docrestore.models import PageOCR, Region
+from docrestore.models import PageOCR, RefineContext, RefinedResult, Region
 from docrestore.output.exporters.base import export_to_cache
 from docrestore.output.exporters.pptx import PptxExporter
 from docrestore.persistence.database import TaskDatabase
@@ -33,6 +33,34 @@ from .restore_support import lose_primary, medium
 from .stage_support import assert_unadmitted, prepare
 from .task_support import fixture_task
 from .test_chunks import build, verify
+
+
+_HIDDEN_IMAGE = "<span hidden>![图例][y]</span>"
+_PAIR = "![图例][x] " + _HIDDEN_IMAGE
+
+
+class _SwapVisibility(_RecordingRefiner):
+    async def refine(self, text: str, context: RefineContext) -> RefinedResult:
+        reply = await super().refine(text, context)
+        reply.markdown = reply.markdown.replace(
+            _PAIR, "<span hidden>![图例][x]</span> ![图例][y]",
+        )
+        return reply
+
+
+def _paragraphs(boundary: str) -> tuple[str, str, str]:
+    visible = "可见😀<span hidden>隐藏备注</span>尾 ![图例][x]"
+    definition = "[x]: images/0.png"
+    final = f"{definition}\n\n末页"
+    if boundary == "visibility":
+        return (
+            visible + " " + _HIDDEN_IMAGE,
+            f"[y]: images/0.png\n\n次页\n\n示例 {definition}", final,
+        )
+    if boundary == "spacing":
+        return visible, f"次页\n\n\n\n示例 {definition}", final
+    button = "复制代码\n" if boundary == "button" else ""
+    return visible + "\n\n~~~md", definition, f"~~~\n{button}\n{final}"
 
 
 async def _check(
@@ -55,7 +83,7 @@ async def _check(
 
 @pytest.mark.usefixtures("stub_canvas_stages")
 @pytest.mark.parametrize("pdf", [True, False])
-@pytest.mark.parametrize("boundary", ["fence", "spacing", "button"])
+@pytest.mark.parametrize("boundary", ["fence", "spacing", "button", "visibility"])
 async def test_physical_page_to_revision(
     tmp_path: Path, desk: AsyncClient, store: Store, owner: Principal,
     library_app: FastAPI, pdf: bool, boundary: str,
@@ -79,14 +107,7 @@ async def test_physical_page_to_revision(
             crops.append(pixels.getvalue())
         if not pdf:
             Image.new("RGB", (64, 64), color).save(root / name)
-    visible = "可见😀<span hidden>隐藏备注</span>尾 ![图例][x]"
-    definition = "[x]: images/0.png"
-    final = f"{definition}\n\n末页"
-    if boundary == "spacing":
-        texts = (visible, f"次页\n\n\n\n示例 {definition}", final)
-    else:
-        button = "复制代码\n" if boundary == "button" else ""
-        texts = (visible + "\n\n~~~md", definition, f"~~~\n{button}\n{final}")
+    texts = _paragraphs(boundary)
 
     async def ocr(path: Path, work: Path) -> PageOCR:
         index = names.index(path.name)
@@ -104,7 +125,7 @@ async def test_physical_page_to_revision(
     engine = MagicMock()
     engine.ocr = AsyncMock(side_effect=ocr)
     pipeline.set_ocr_engine(engine)
-    refiner = _RecordingRefiner()
+    refiner = _SwapVisibility() if boundary == "visibility" else _RecordingRefiner()
     pipeline.set_refiner(_as_refiner(refiner))
     db = TaskDatabase(str(tmp_path / "tasks.sqlite"))
     await db.initialize()
@@ -115,6 +136,10 @@ async def test_physical_page_to_revision(
         await manager.run_task(task.task_id)
         assert task.status is TaskStatus.COMPLETED, task.error
         assert refiner.refine_inputs
+        if boundary == "visibility":
+            assert any(_PAIR in text for text in refiner.refine_inputs)
+            codes = {w.code for w in task.results[0].warnings}
+            assert "pii_record_preservation_fallback" in codes
         md, slides = output / "document.md", output / "presentation.pptx"
         assert "复制代码" not in md.read_text("utf-8")
         export_to_cache(PptxExporter(), md, output / "images", slides)
@@ -122,7 +147,8 @@ async def test_physical_page_to_revision(
             s.image.blob for p in Presentation(str(slides)).slides
             for s in p.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE
         ]
-        assert embedded == crops[2:]
+        expected = [crops[2], crops[1]] if boundary == "visibility" else [crops[2]]
+        assert embedded == expected
         request = TaskInput(kind="task_result", task_id=task.task_id, result_index=0)
         stage = await prepare(desk, request.model_dump())
         assert_unadmitted(store)
@@ -131,11 +157,15 @@ async def test_physical_page_to_revision(
         node, = unit["image_alts"]
         assert raw[node["start"]:node["end"]].decode() == "![图例][x]"
         assert node["alt"] == "图例"
-        hidden, definition = unit["hidden_ranges"]
-        assert raw[hidden["start"]:hidden["end"]].decode() == (
-            "<span hidden>隐藏备注</span>"
-        )
-        assert raw[definition["start"]:definition["end"]].startswith(b"[x]: images/")
+        hidden = [raw[r["start"]:r["end"]].decode() for r in unit["hidden_ranges"]]
+        assert hidden[0] == "<span hidden>隐藏备注</span>"
+        if boundary == "visibility":
+            assert len(hidden) == 4
+            assert hidden[1] == _HIDDEN_IMAGE
+            assert hidden[2].startswith("[y]: images/")
+        else:
+            assert len(hidden) == 2
+        assert hidden[-1].startswith("[x]: images/")
         preview = await desk.get(
             f"staged-documents/{stage['stage_id']}/assets/{node['asset_id']}",
         )
