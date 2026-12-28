@@ -515,7 +515,7 @@ class PaddleOCREngine:
 确认失败仍保留句柄和失败状态。
 
 **本地组合验收。** 准备本机 PaddleOCR-VL 1.6、PP-DocLayoutV3 和照片画布模型、
-GPU 0、DejaVu Sans 与 Office 导出依赖。在项目 Python 环境执行以下命令。
+DejaVu Sans 与 Office 导出依赖。在项目 Python 环境执行以下命令。
 普通门禁保留可控的模拟 OCR 输入，这组额外验收显式调用独立的本地 Python 环境。
 
 ```bash
@@ -526,11 +526,30 @@ export CUDA_MODULE_LOADING=EAGER CUDA_LAUNCH_BLOCKING=1
 python -m pytest -s tests/library/local_ocr_acceptance.py
 ```
 
+分别记录本次使用的推理设备。GPU 跑法使用 0 号卡。按
+[官方直接推理说明](https://www.paddleocr.ai/main/en/version3.x/pipeline_usage/PaddleOCR-VL.html)
+验证 x64 CPU 时，`DR_LOCAL_PADDLE` 指向仅安装 CPU 版 PaddlePaddle 的独立环境，
+沿用相同权重和本地 VL worker。本轮 CPU 实测为 PaddlePaddle 3.3.0、PaddleOCR 3.7.0、
+PaddleX 3.7.2。在上述 pytest 命令前额外设置以下环境，放宽验收单页时限。
+
+```bash
+export DR_LOCAL_OCR_TIMEOUT=900 CUDA_VISIBLE_DEVICES=""
+export OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 MKL_NUM_THREADS=8
+export PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=False
+export FLAGS_use_mkldnn=0 FLAGS_enable_mkldnn=0 FLAGS_use_onednn=0
+```
+
+此处直接注入引擎，不经过服务器自动档位选择，不改变产品的超时或 CPU 档位。
+
 每个顺序共享同一引擎。A 为 PNG，B 为无文字层的位图 PDF。连字符表示顺序执行，
-加号表示并发提交给同一调度器，模型调用受 GPU 锁保护。分别指定完整
+加号表示并发提交给同一调度器，模型调用受同一把锁保护。分别指定完整
 用例节点 `'tests/library/local_ocr_acceptance.py::test_local_ocr[A]'` 和对应的 B 节点，
-分两次启动可核对独立进程基线。比较同一文档的 C1 摘要和每组退出码。首次导出使用真实
-识别稿，再显式修订加入隐藏格与字面标签复验。未启用 LLM，不把修订内容当作模型输出。
+分两次启动可核对独立进程基线。用 PDFium 确认 PDF 文本页为空。对账输入像素交付摘要、
+合成批号、表格读数、同一文档的 C1 摘要和每组退出码。先用真实识别稿导出、录入并回读，
+再显式修订加入隐藏格、字面标签、跨段隐藏项和引用式表内图注。经任务源图列表选择同一页，
+用 `crop-figure` 从该页裁取数据行并登记到交付清单。两次引用同一文件，核对预标区域独立
+编码的 JPEG 字节，按[文档语义](../document-semantics.md#验收矩阵)分别验证阅读与成稿，
+并核对原版未被覆盖。未启用 LLM，修订与附图均由测试提供。
 
 **配置项**（OCRConfig）：
 

@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 from PIL import Image, ImageDraw, ImageFont
 
+from docrestore.api import routes
 from docrestore.library.contracts import Principal, digest
 from docrestore.library.delivery import TaskInput
 from docrestore.library.store import Store
@@ -24,6 +27,7 @@ from docrestore.output.exporters.base import export_to_cache
 from docrestore.output.exporters.html_table import parse_tables
 from docrestore.output.exporters.pptx import PptxExporter
 from docrestore.output.exporters.xlsx import XlsxExporter
+from docrestore.output.renderer import published_images
 from docrestore.pipeline.config import LLMConfig, OCRConfig, PIIConfig, PipelineConfig
 from docrestore.pipeline.pipeline import Pipeline, _preserves_document
 from docrestore.pipeline.scheduler import PipelineScheduler
@@ -32,12 +36,16 @@ from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
 
 from .admit_support import admit, read
+from .mixed_support import (
+    CELL, MIXED, check_append, check_mixed_preview, check_mixed_reading,
+    check_refinement,
+)
 from .stage_support import assert_unadmitted, prepare
 from .test_chunks import build, verify
 
 
 @dataclass(frozen=True)
-class _Sample:
+class Sample:
     title: str
     batch: int
     copper: float
@@ -50,7 +58,11 @@ class _Sample:
             ("Item", "Value"), ("Copper", str(self.copper)), ("Iron", str(self.iron)),
         ]
 
-    def write(self, folder: Path) -> None:
+    def write(self, folder: Path) -> bytes:
+        import cv2
+        import numpy as np
+        import pypdfium2 as pdfium
+
         folder.mkdir()
         Image.init()
         # PDF 只有一个位图，无可提取的文本层。
@@ -72,12 +84,21 @@ class _Sample:
                 # 灰度字形最多 256 色。使用无损索引色，避免 JPEG 改写数值笔画。
                 with page.convert("P", palette=Image.Palette.ADAPTIVE) as indexed:
                     indexed.save(folder / "page.pdf", resolution=200)
+                with closing(pdfium.PdfDocument(str(folder / "page.pdf"))) as pdf:
+                    assert len(pdf) == 1
+                    with closing(pdf[0]) as p, closing(p.get_textpage()) as text:
+                        assert text.count_chars() == 0
             else:
                 page.save(folder / "page.png")
+            # 从原画布单独截取第一行数据作为字节对照，交付文件必须经任务接口裁图。
+            with page.crop((90, 490, 1100, 610)) as crop:
+                ok, data = cv2.imencode(".jpg", np.asarray(crop)[:, :, ::-1])
+                assert ok
+                return data.tobytes()
 
 
-_SAMPLES = {"A": _Sample("Alpha", 3571, 112.8, 94.6, False),
-            "B": _Sample("Bravo", 6892, 365.2, 82.5, True)}
+SAMPLES = {"A": Sample("Alpha", 3571, 112.8, 94.6, False),
+           "B": Sample("Bravo", 6892, 365.2, 82.5, True)}
 
 
 class _ObservedOCR(PaddleOCREngine):
@@ -100,33 +121,63 @@ class _ObservedOCR(PaddleOCREngine):
             self.busy = False
 
 
-def _artifacts(folder: Path, sample: _Sample, edit: str = "") -> None:
+def _artifacts(folder: Path, sample: Sample, crop: bytes = b"") -> None:
     import openpyxl
     from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
 
     md = folder / "document.md"
     slides, book = folder / "slides.pptx", folder / "table.xlsx"
     export_to_cache(PptxExporter(), md, folder / "images", slides)
     export_to_cache(XlsxExporter(), md, folder / "images", book)
-    table, = [shape.table for slide in Presentation(str(slides)).slides
-              for shape in slide.shapes if shape.has_table]
+    shapes = [shape for slide in Presentation(str(slides)).slides
+              for shape in slide.shapes]
+    table, = [shape.table for shape in shapes if shape.has_table]
+    embedded = [shape.image.blob for shape in shapes
+                if shape.shape_type == MSO_SHAPE_TYPE.PICTURE]
+    assert embedded == ([crop, crop] if crop else [])
     grid = sample.grid
-    if edit:
-        grid[1] = ("隐藏", edit)
+    if crop:
+        grid[1] = ("隐藏", f"读数😀 `</td>` {sample.copper}")
     assert [tuple(c.text for c in r.cells) for r in table.rows] == grid
     wb = openpyxl.load_workbook(book, data_only=True)
     try:
         assert list(wb["Table 1"].values) == [
-            grid[0], grid[1] if edit else ("Copper", sample.copper),
+            grid[0], grid[1] if crop else ("Copper", sample.copper),
             ("Iron", sample.iron),
         ]
     finally:
         wb.close()
 
 
-async def _check(
-    task: Task, case: _Sample, desk: AsyncClient, store: Store, owner: Principal,
-    manager: TaskManager,
+async def _manual(
+    task: Task, desk: AsyncClient, manager: TaskManager, expected: bytes,
+) -> str:
+    """沿工作台手动裁图路径核对真实页、交付归属和清单登记。"""
+    result, = task.results
+    folder = result.output_path.parent
+    before = published_images(folder, folder)
+    assert before is not None
+    base = f"tasks/{task.task_id}"
+    with patch.object(routes, "_get_manager", return_value=manager):
+        sources = await desk.get(f"{base}/source-images")
+        assert sources.status_code == 200
+        name, = sources.json()["images"]
+        response = await desk.post(f"{base}/crop-figure", json={
+            "source_filename": name, "doc_dir": result.doc_dir,
+            "box": {"x0": 90, "y0": 490, "x1": 1100, "y1": 610},
+        })
+    assert response.status_code == 200
+    asset: str = response.json()["asset_path"]
+    assert asset not in before
+    assert published_images(folder, folder) == before | {asset}
+    assert (folder / asset).read_bytes() == expected
+    return asset
+
+
+async def check_revision(
+    task: Task, case: Sample, desk: AsyncClient, store: Store, owner: Principal,
+    manager: TaskManager, crop: bytes,
 ) -> str:
     assert task.status is TaskStatus.COMPLETED, task.error
     result, = task.results
@@ -136,6 +187,8 @@ async def _check(
     preview = await prepare(desk, req.model_dump())
     unit, = preview["units"]
     body = unit["text"]
+    assert body.encode() == result.output_path.read_bytes()
+    assert MIXED not in body
     saved = await admit(desk, store, preview)
     page = await read(desk, saved)
     manifest = build(store, owner, saved)
@@ -145,37 +198,42 @@ async def _check(
     for text in (body, fixed, indexed):
         assert str(case.batch) in text
         assert case.title in text
-        assert all(str(v.batch) not in text for v in _SAMPLES.values() if v != case)
+        assert all(str(v.batch) not in text for v in SAMPLES.values() if v != case)
         assert [x for row in case.grid for x in row if x not in text] == []
     # 仅对已识别稿的副本构造错误精修，原件与实际交付不变。
     changed = body.replace(str(case.copper), str(case.iron))
     assert not _preserves_document(body, changed, None, protected=False)
-    # 显式修订真实识别稿，两个 P1 同时发生在同一行。对照值仍由合成输入决定。
+    # 显式修订真实识别稿。保留上一轮的格值与显隐换位反例。
     table, = parse_tables(body)
     value = table[1][1][0]
-    hidden = "<td hidden>隐藏"
     cell = f"<td>读数😀\n\n`</td>` {value}\n\n"
-    row = hidden + cell
+    row = CELL + cell
     parts = body.split("<tr>")
     assert len(parts) == 4
     parts[2] = row + "</tr>"
-    edited = "<tr>".join(parts)
-    wrong = edited.replace(row, cell + hidden)
+    asset = await _manual(task, desk, manager, crop)
+    edited = "<tr>".join(parts) + f"\n\n{MIXED}\n\n[y]: {asset}\n\n[x]: {asset}"
+    check_refinement(edited)
+    wrong = edited.replace(row, cell + CELL)
     for protected in (True, False):
         assert not _preserves_document(edited, wrong, None, protected=protected)
     assert await manager.update_result_markdown(task.task_id, 0, edited) is None
-    _artifacts(result.output_path.parent, case, f"读数😀 `</td>` {case.copper}")
+    _artifacts(result.output_path.parent, case, crop)
     new = await prepare(desk, req.model_dump())
+    await check_mixed_preview(desk, new, crop, edited.encode())
     second = await admit(desk, store, new, saved)
-    assert second["revision_id"] != saved["revision_id"]
+    await check_append(desk, saved, second)
     revised = build(store, owner, second)
     await verify(desk, second, revised)
+    await check_mixed_reading(desk, second, revised, crop, edited.encode())
     text = "\n".join(c.text for c in revised.chunks)
     assert "隐藏" not in text
     assert "读数😀" in text
     assert text.count(str(case.copper)) == 1
     assert str(case.iron) in text
-    assert "读数😀" not in str((await read(desk, saved))["blocks"])
+    assert (await read(desk, saved))["blocks"] == page["blocks"]
+    print("原稿与修订", case.title, digest(indexed.encode()), digest(text.encode()),
+          "附图", digest(crop))
     return digest((indexed + "\0" + text).encode())
 
 
@@ -186,6 +244,7 @@ async def test_local_ocr(
 ) -> None:
     config = OCRConfig(
         paddle_python=os.environ["DR_LOCAL_PADDLE"], paddle_pipeline="vl",
+        paddle_ocr_timeout=int(os.environ.get("DR_LOCAL_OCR_TIMEOUT", "300")),
         gpu_id="0", enable_column_filter=False,
         enable_content_crop=False,
     )
@@ -201,13 +260,15 @@ async def test_local_ocr(
     })
     manager = TaskManager(pipeline, PipelineScheduler(), storage=storage)
     library_app.state.task_manager = manager
+    library_app.include_router(routes.router, prefix="/api/v1")
     keys = order.replace("+", "").replace("-", "")
     tasks = []
+    crops = []
     try:
         await pipeline.initialize()
         for i, key in enumerate(keys):
             folder = tmp_path / f"input{i}"
-            _SAMPLES[key].write(folder)
+            crops.append(SAMPLES[key].write(folder))
             out = tmp_path / "outputs" / str(i)
             tasks.append(manager.create_task(str(folder), str(out)))
         if "+" in order:
@@ -238,11 +299,13 @@ async def test_local_ocr(
         packages = ("paddleocr", "paddlex", "paddlepaddle")
         print("OCR", order, *(versions[k] for k in packages))
         for key in set(keys):
-            batch = str(_SAMPLES[key].batch)
+            batch = str(SAMPLES[key].batch)
             assert sum(batch in o.raw_text for o in engine.results) == keys.count(key)
         seen: dict[str, str] = {}
-        for task, key in reversed(list(zip(tasks, keys, strict=True))):
-            h = await _check(task, _SAMPLES[key], desk, store, owner, manager)
+        for task, key, crop in reversed(list(zip(tasks, keys, crops, strict=True))):
+            h = await check_revision(
+                task, SAMPLES[key], desk, store, owner, manager, crop,
+            )
             assert seen.setdefault(key, h) == h
             print("C1", order, key, h)
     finally:

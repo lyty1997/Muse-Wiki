@@ -40,7 +40,7 @@ from collections.abc import Callable, Collection
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -3467,22 +3467,48 @@ async def test_final_refine_preserves_literal_spacing_and_chunk_boundaries(
     assert refiner.final_refine.await_count == chunks
 
 
+_CacheMode = Literal["disabled", "miss", "hit"]
+_cache_modes = pytest.mark.parametrize("cache_mode", ["disabled", "miss", "hit"])
+
+
 @pytest.mark.parametrize("private", [False, True])
-@pytest.mark.parametrize("cached", [False, True])
+@_cache_modes
 @pytest.mark.parametrize(("value", "replacement"), [
     ("6", "99"),
     (r"![1\~2 mg、3\~4 mg](images/0.png)", "![1~2 mg、3~4 mg](images/0.png)"),
     ("![1~2~~3~4~5](images/0.png)", r"![1\~2\~\~345](images/0.png)"),
 ])
 async def test_merged_table_survives_final_refine(
-    tmp_path: Path, *, private: bool, cached: bool, value: str, replacement: str,
+    tmp_path: Path, *, private: bool, cache_mode: _CacheMode,
+    value: str, replacement: str,
 ) -> None:
-    """真实重叠归并的页标分隔了表头和表体，交付删标后它们仍是一张表。"""
+    """精修不得改写仅在第二页出现的尾行读数或图注。"""
+    await _check_merged_table_edit(
+        tmp_path, value, f"| 5 | {value} |", f"| 5 | {replacement} |",
+        private=private, cache_mode=cache_mode,
+    )
+
+
+@pytest.mark.parametrize("private", [False, True])
+@_cache_modes
+async def test_final_refine_preserves_overlap_row(
+    tmp_path: Path, *, private: bool, cache_mode: _CacheMode,
+) -> None:
+    """重叠行在去重后只剩一份。保留最初将该行 4 改成 99 的反例。"""
+    await _check_merged_table_edit(
+        tmp_path, "6", "| 3 | 4 |", "| 3 | 99 |",
+        private=private, cache_mode=cache_mode,
+    )
+
+
+async def _check_merged_table_edit(
+    tmp_path: Path, value: str, before: str, after: str, *,
+    private: bool, cache_mode: _CacheMode,
+) -> None:
+    """真实归并的页标分隔了表头和表体，交付删标后它们仍是一张表。"""
     from docrestore.output.renderer import strip_page_markers
 
-    config = LLMConfig(model="stub", enable_final_refine=True, final_refine_min_chars=1)
-    pipeline = Pipeline(PipelineConfig(llm=config))
-    merger = IncrementalMerger(pipeline.config.dedup)
+    merger = IncrementalMerger(PipelineConfig().dedup)
     rows = "| 1 | 2 |\n| 3 | 4 |"
     last = f"| 5 | {value} |"
     header = "| A | B |\n|---|---|"
@@ -3493,32 +3519,18 @@ async def test_merged_table_survives_final_refine(
     merged = strip_page_markers(source, names).strip()
     original = value.replace("images/", "b_OCR/images/")
     assert merged == f"{header}\n{rows}\n| 5 | {original} |"
-    changed = RefinedResult(markdown=source.replace(
-        original, replacement.replace("images/", "b_OCR/images/"),
-    ))
-    cache = LLMCache(tmp_path / "cache", enabled=cached)
-    if cached:
-        cache.put_final(
-            model=config.model, api_base=config.api_base, markdown=source,
-            result=changed,
-        )
-    refiner = AsyncMock()
-    refiner.final_refine = AsyncMock(return_value=changed)
-    guard = PIIGuard(PIIConfig(enable=True, ner_backend="none")) if private else None
-    policy = CloudEgressPolicy(guard=guard, pii_enabled=private, document_mode=True)
-    with egress_scope(policy):
-        result, _ = await pipeline._final_refine(
-            refiner, MergedDocument(markdown=source), tmp_path, _report, cache,
-            config, page_names=names,
-        )
-    assert refiner.final_refine.await_count == int(not cached)
-    assert result.markdown == source
-    assert policy.record_preservation_failed
-    assert not list((tmp_path / "cache").rglob("final_*.json"))
+    target = before.replace("images/", "b_OCR/images/")
+    assert source.count(target) == 1
+    changed = source.replace(target, after.replace("images/", "b_OCR/images/"))
+    assert changed != source
+    await _verify_record_refinement(
+        tmp_path, source, changed, private=private, cache_mode=cache_mode,
+        accepted=False, page_names=names,
+    )
 
 
 @pytest.mark.parametrize("private", [False, True])
-@pytest.mark.parametrize("cached", [False, True])
+@_cache_modes
 @pytest.mark.parametrize(("source", "result", "accepted"), [
     ("前\n\n密![内](images/a.png)尾![外](images/a.png)",
      "前<strong hidden>甲\n\n密![内](images/a.png)</strong>尾![外](images/a.png)",
@@ -3546,24 +3558,26 @@ async def test_merged_table_survives_final_refine(
      '**前**<p hidden>甲</p>\n\n<img src="images/a.png">\n乙\n\n尾', True),
 ])
 async def test_record_scope_survives_cached_and_fresh_refinement(
-    tmp_path: Path, *, private: bool, cached: bool, source: str, result: str,
+    tmp_path: Path, *, private: bool, cache_mode: _CacheMode, source: str, result: str,
     accepted: bool,
 ) -> None:
     """从同一来源校验精修响应和旧缓存。拒绝时返回原稿、发出警告并移除错误缓存。"""
     await _verify_record_refinement(
-        tmp_path, source, result, private=private, cached=cached, accepted=accepted,
+        tmp_path, source, result,
+        private=private, cache_mode=cache_mode, accepted=accepted,
     )
 
 
 async def _verify_record_refinement(
-    tmp_path: Path, source: str, result: str, *, private: bool, cached: bool,
-    accepted: bool,
+    tmp_path: Path, source: str, result: str, *, private: bool, cache_mode: _CacheMode,
+    accepted: bool, page_names: Collection[str] = ("page",),
 ) -> None:
     config = LLMConfig(model="stub", enable_final_refine=True, final_refine_min_chars=1)
     pipeline = Pipeline(PipelineConfig(llm=config))
-    cache = LLMCache(tmp_path / "cache", enabled=cached)
+    folder = tmp_path / "cache"
+    cache = LLMCache(folder, enabled=cache_mode != "disabled")
     reply = RefinedResult(markdown=result)
-    if cached:
+    if cache_mode == "hit":
         cache.put_final(
             model=config.model, api_base=config.api_base, markdown=source, result=reply,
         )
@@ -3574,24 +3588,28 @@ async def _verify_record_refinement(
     with egress_scope(policy):
         final, truncated = await pipeline._final_refine(
             refiner, MergedDocument(markdown=source), tmp_path, _report, cache, config,
-            page_names={"page"},
+            page_names=page_names,
         )
     assert not truncated
-    assert refiner.final_refine.await_count == int(not cached)
+    assert refiner.final_refine.await_count == int(cache_mode != "hit")
     assert final.markdown == (result if accepted else source)
     assert policy.record_preservation_failed is not accepted
-    retained = list((tmp_path / "cache").rglob("final_*.json"))
-    assert bool(retained) == (accepted and cached)
+    expected = accepted and cache_mode != "disabled"
+    assert len(list(folder.rglob("final_*.json"))) == int(expected)
+    stored = LLMCache(folder, enabled=True).get_final(
+        model=config.model, api_base=config.api_base, markdown=source,
+    )
+    assert (stored.markdown if stored else None) == (result if expected else None)
 
 
-@pytest.mark.parametrize("cached", [False, True])
+@_cache_modes
 async def test_record_scope_final_keeps_spaces_between_readings(
-    tmp_path: Path, *, cached: bool,
+    tmp_path: Path, *, cache_mode: _CacheMode,
 ) -> None:
     await _verify_record_refinement(
         tmp_path, "读数 12 <span hidden>密</span>34 mg",
         "读数 12<span hidden>密</span>34 mg",
-        private=True, cached=cached, accepted=False,
+        private=True, cache_mode=cache_mode, accepted=False,
     )
 
 

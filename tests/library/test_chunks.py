@@ -43,7 +43,13 @@ def build(
 
 
 async def verify(desk: AsyncClient, saved: Json, result: Manifest) -> None:
+    """普通记录的清单、证据根和阅读块必须属于同一份回执。"""
     page = await read(desk, saved)
+    assert result.source == page["source_id"] == saved["source_id"]
+    assert result.revision == page["revision_id"] == saved["revision_id"]
+    assert result.kind == "record"
+    root = Root(source=saved["source_id"], evidence=saved["revision_id"])
+    assert result.roots == {root}
     blocks = {b["block_id"]: b for b in page["blocks"]}
     for ordinal, chunk in enumerate(result.chunks):
         assert chunk.ordinal == ordinal

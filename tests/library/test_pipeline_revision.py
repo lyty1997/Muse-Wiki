@@ -14,6 +14,7 @@ from httpx import AsyncClient
 from PIL import Image
 import pytest
 
+from docrestore.api import routes
 from docrestore.library.contracts import Principal, digest, new_id
 from docrestore.library.delivery import TaskInput
 from docrestore.library.restore import restore
@@ -29,6 +30,11 @@ from tests.support.pdf_fixtures import make_pdf
 
 from .admit_support import Json, admit, read, url
 from .conftest import make_app, make_desk
+from .local_ocr_acceptance import SAMPLES, Sample, check_revision
+from .mixed_support import (
+    MIXED, UNESCAPED, USE, check_append, check_mixed_preview, check_mixed_reading,
+    check_refinement,
+)
 from .restore_support import lose_primary, medium
 from .stage_support import assert_unadmitted, prepare
 from .task_support import fixture_task
@@ -41,9 +47,13 @@ _RAW_IMAGE = '<img alt="图例" src="images/0.png">'
 _NEXT_ITEM = "<li>可见😀尾"
 
 
-class _SwapVisibility(_RecordingRefiner):
+class _BrokenRefiner(_RecordingRefiner):
     async def refine(self, text: str, context: RefineContext) -> RefinedResult:
         reply = await super().refine(text, context)
+        if USE in text:
+            # 只改变图注的转义，保留显隐顺序和目标作为对照。
+            reply.markdown = text.replace(USE, UNESCAPED)
+            return reply
         reply.markdown = reply.markdown.replace(
             _PAIR, "<span hidden>![图例][x]</span> ![图例][y]",
         ).replace(_NEXT_ITEM, _NEXT_ITEM.replace("<li>", "<li hidden>"))
@@ -60,9 +70,9 @@ def _paragraphs(boundary: str) -> tuple[str, str, str]:
             f"<ul><li hidden>隐藏备注{_RAW_IMAGE}",
             f"{_NEXT_ITEM}{_RAW_IMAGE}</li></ul>\n\n示例 {definition}", final,
         )
-    if boundary == "visibility":
+    if boundary in {"visibility", "mixed"}:
         return (
-            visible + " " + _HIDDEN_IMAGE,
+            MIXED if boundary == "mixed" else visible + " " + _HIDDEN_IMAGE,
             f"[y]: images/0.png\n\n次页\n\n示例 {definition}", final,
         )
     if boundary == "spacing":
@@ -73,6 +83,7 @@ def _paragraphs(boundary: str) -> tuple[str, str, str]:
 
 async def _check(
     desk: AsyncClient, store: Store, owner: Principal, saved: Json, crop: bytes,
+    mixed: bytes | None = None,
 ) -> None:
     manifest = build(store, owner, saved)
     await verify(desk, saved, manifest)
@@ -80,6 +91,9 @@ async def _check(
     assert "可见😀" in body
     assert "隐藏备注" not in body
     assert "[x]: images/0.png" in body  # 围栏或行中示例必须保留
+    if mixed is not None:
+        await check_mixed_reading(desk, saved, manifest, crop, mixed)
+        return
     image, = manifest.figures
     assert image.caption == "图例"
     attachment = await desk.get(
@@ -92,7 +106,7 @@ async def _check(
 @pytest.mark.usefixtures("stub_canvas_stages")
 @pytest.mark.parametrize("pdf", [True, False])
 @pytest.mark.parametrize("boundary", [
-    "fence", "spacing", "button", "visibility", "implicit",
+    "fence", "spacing", "button", "visibility", "implicit", "mixed",
 ])
 async def test_physical_page_to_revision(
     tmp_path: Path, desk: AsyncClient, store: Store, owner: Principal,
@@ -135,8 +149,8 @@ async def test_physical_page_to_revision(
     engine = MagicMock()
     engine.ocr = AsyncMock(side_effect=ocr)
     pipeline.set_ocr_engine(engine)
-    swap = boundary in {"visibility", "implicit"}
-    refiner = _SwapVisibility() if swap else _RecordingRefiner()
+    mutation = {"implicit": _NEXT_ITEM, "visibility": _PAIR, "mixed": USE}.get(boundary)
+    refiner = _BrokenRefiner() if mutation else _RecordingRefiner()
     pipeline.set_refiner(_as_refiner(refiner))
     db = TaskDatabase(str(tmp_path / "tasks.sqlite"))
     await db.initialize()
@@ -147,13 +161,14 @@ async def test_physical_page_to_revision(
         await manager.run_task(task.task_id)
         assert task.status is TaskStatus.COMPLETED, task.error
         assert refiner.refine_inputs
-        if swap:
-            before = _NEXT_ITEM if boundary == "implicit" else _PAIR
-            assert any(before in text for text in refiner.refine_inputs)
+        if mutation:
+            assert any(mutation in text for text in refiner.refine_inputs)
             codes = {w.code for w in task.results[0].warnings}
             assert "pii_record_preservation_fallback" in codes
         md, slides = output / "document.md", output / "presentation.pptx"
         assert "复制代码" not in md.read_text("utf-8")
+        if boundary == "mixed":
+            check_refinement(md.read_text("utf-8"))
         export_to_cache(PptxExporter(), md, output / "images", slides)
         embedded = [
             s.image.blob for p in Presentation(str(slides)).slides
@@ -161,50 +176,29 @@ async def test_physical_page_to_revision(
         ]
         expected = {
             "visibility": [crops[2], crops[1]], "implicit": crops[:2],
+            "mixed": [crops[1], crops[2]],
         }.get(boundary, [crops[2]])
         visible = crops[1] if boundary == "implicit" else crops[2]
         assert embedded == expected
         request = TaskInput(kind="task_result", task_id=task.task_id, result_index=0)
         stage = await prepare(desk, request.model_dump())
         assert_unadmitted(store)
-        unit, = stage["units"]
-        raw = unit["text"].encode()
-        node, = unit["image_alts"]
-        use = raw[node["start"]:node["end"]].decode()
-        if boundary == "implicit":
-            assert use.startswith('<img alt="图例"')
-            assert raw[:node["start"]].endswith(_NEXT_ITEM.encode())
-        else:
-            assert use == "![图例][x]"
-        assert node["alt"] == "图例"
-        hidden = [raw[r["start"]:r["end"]].decode() for r in unit["hidden_ranges"]]
-        if boundary == "implicit":
-            assert hidden[0] == unit["text"].split("<ul>")[1].split(_NEXT_ITEM)[0]
-        else:
-            assert hidden[0] == "<span hidden>隐藏备注</span>"
-        if boundary == "visibility":
-            assert len(hidden) == 4
-            assert hidden[1] == _HIDDEN_IMAGE
-            assert hidden[2].startswith("[y]: images/")
-        else:
-            assert len(hidden) == 2
-        assert hidden[-1].startswith("[x]: images/")
-        preview = await desk.get(
-            f"staged-documents/{stage['stage_id']}/assets/{node['asset_id']}",
-        )
-        assert preview.status_code == 200
-        assert preview.content == visible
+        original = md.read_bytes() if boundary == "mixed" else None
+        await _check_preview(desk, stage, boundary, visible, original)
         first = await admit(desk, store, stage)
-        await _check(desk, store, owner, first, visible)
+        await _check(desk, store, owner, first, visible, original)
         updated = md.read_text("utf-8") + "\n修订补记\n"
         assert await manager.update_result_markdown(task.task_id, 0, updated) is None
         edit = await prepare(desk, request.model_dump())
+        revised = updated.encode() if boundary == "mixed" else None
+        await _check_preview(desk, edit, boundary, visible, revised)
         second = await admit(desk, store, edit, first)
-        assert first["revision_id"] != second["revision_id"]
+        await check_append(desk, first, second)
         assert "修订补记" not in str((await read(desk, first))["blocks"])
         assert "修订补记" in str((await read(desk, second))["blocks"])
-        await _check(desk, store, owner, second, visible)
+        await _check(desk, store, owner, second, visible, revised)
         other = await admit(desk, store, await prepare(desk, request.model_dump()))
+        assert other["source_id"] != second["source_id"]
         media = medium(store, owner, tmp_path)
         deleted = await desk.delete(
             "sources/" + second["source_id"],
@@ -222,6 +216,78 @@ async def test_physical_page_to_revision(
         async with make_desk(make_app(recovered, owner)) as client:
             for old in (first, second):
                 assert (await client.get(url(old) + "/blocks")).status_code == 404
-            await _check(client, recovered, owner, other, visible)
+            await _check(client, recovered, owner, other, visible, revised)
     finally:
         recovered.close()
+
+
+async def _check_preview(
+    desk: AsyncClient, stage: Json, boundary: str, visible: bytes, mixed: bytes | None,
+) -> None:
+    if mixed is not None:
+        await check_mixed_preview(desk, stage, visible, mixed)
+        return
+    unit, = stage["units"]
+    raw = unit["text"].encode()
+    node, = unit["image_alts"]
+    use = raw[node["start"]:node["end"]].decode()
+    if boundary == "implicit":
+        assert use.startswith('<img alt="图例"')
+        assert raw[:node["start"]].endswith(_NEXT_ITEM.encode())
+    else:
+        assert use == "![图例][x]"
+    assert node["alt"] == "图例"
+    hidden = [raw[r["start"]:r["end"]].decode() for r in unit["hidden_ranges"]]
+    if boundary == "implicit":
+        assert hidden[0] == unit["text"].split("<ul>")[1].split(_NEXT_ITEM)[0]
+    else:
+        assert hidden[0] == "<span hidden>隐藏备注</span>"
+    if boundary == "visibility":
+        assert len(hidden) == 4
+        assert hidden[1] == _HIDDEN_IMAGE
+        assert hidden[2].startswith("[y]: images/")
+    else:
+        assert len(hidden) == 2
+    assert hidden[-1].startswith("[x]: images/")
+    preview = await desk.get(
+        f"staged-documents/{stage['stage_id']}/assets/{node['asset_id']}",
+    )
+    assert preview.status_code == 200
+    assert preview.content == visible
+
+
+@pytest.mark.usefixtures("stub_canvas_stages")
+@pytest.mark.parametrize("case", SAMPLES.values(), ids=SAMPLES.keys())
+async def test_manual_crop_after_recognition(
+    tmp_path: Path, desk: AsyncClient, store: Store, owner: Principal,
+    library_app: FastAPI, case: Sample,
+) -> None:
+    """普通门禁模拟表格识别，真实源页、裁图发布、读数及两版导出与模型专项共用。"""
+    root = tmp_path / "inputs"
+    crop = case.write(root)
+    rows = "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in case.grid)
+    body = (f"# {case.title} Sample Report\n\nReadings for batch {case.batch}"
+            f"\n\n<table>{rows}</table>")
+
+    async def ocr(path: Path, work: Path) -> PageOCR:
+        return PageOCR(
+            path, (1200, 900), body, output_dir=work / f"{path.stem}_OCR",
+            ocr_input_sha256=digest(path.read_bytes()),
+        )
+
+    pipeline = _build_pipeline()
+    engine = MagicMock()
+    engine.ocr = AsyncMock(side_effect=ocr)
+    pipeline.set_ocr_engine(engine)
+    fx = fixture_task(tmp_path)
+    manager = TaskManager(pipeline, storage=fx.manager.storage)
+    library_app.state.task_manager = manager
+    library_app.include_router(routes.router, prefix="/api/v1")
+    try:
+        output = fx.sample.result.parent.parent / "book"
+        task = manager.create_task(str(root), str(output))
+        await manager.run_task(task.task_id)
+        assert_unadmitted(store)
+        await check_revision(task, case, desk, store, owner, manager, crop)
+    finally:
+        await manager.shutdown()
