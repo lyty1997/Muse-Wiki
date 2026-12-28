@@ -36,5 +36,6 @@
     "noUncheckedSideEffectImports": true,
     "noPropertyAccessFromIndexSignature": true
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests"],
+  "exclude": ["tests/semantics/oracle.ts", "tests/semantics/vitest.config.ts"]
 }

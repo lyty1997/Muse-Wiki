@@ -26,6 +26,7 @@ from typing import IO
 
 Command = tuple[str, ...]
 CHECKOUT = ("python3", "scripts/check_python_checkout.py")
+SEMANTICS = ("python3", "-m", "tests.semantics")
 PYTEST = ("python3", "-m", "pytest", "--tb=short", "--durations=10")
 
 
@@ -94,9 +95,10 @@ def plan(args: list[str], configured: str | None) -> Plan:
     free = slots - workers
     jobs = 1 if workers == 1 or free < 2 else (2 if free < 6 else 4)
     options = ("-n", str(workers), "--dist", "loadfile", "--max-worker-restart=0")
-    tests: list[Command] = [CHECKOUT, PYTEST + (options if workers > 1 else ())] if backend else []
+    tests: list[Command] = [CHECKOUT, SEMANTICS] if backend or frontend else []
     static: list[Command] = []
     if backend:
+        tests.append(PYTEST + (options if workers > 1 else ()))
         static.extend([
             ("mypy", "--strict", "backend", "tests", "scripts"),
             ("ruff", "check", "backend", "tests", "scripts"),
@@ -137,7 +139,7 @@ def _launch(queue: deque[Command], stack: ExitStack, parallel: bool) -> Running:
     cmd = queue[0]
     print("==>", *cmd, flush=True)
     env = None
-    if cmd == CHECKOUT or cmd[:len(PYTEST)] == PYTEST:
+    if cmd in (CHECKOUT, SEMANTICS) or cmd[:len(PYTEST)] == PYTEST:
         path = str(Path.cwd() / "backend")
         if os.environ.get("PYTHONPATH"):
             path += os.pathsep + os.environ["PYTHONPATH"]
@@ -239,7 +241,7 @@ def main() -> int:
         print(exc, file=sys.stderr)
         return 2
     print(f"quality jobs={schedule.jobs}", flush=True)
-    if any(lane[0] == CHECKOUT for lane in schedule.lanes):
+    if any(cmd[:len(PYTEST)] == PYTEST for lane in schedule.lanes for cmd in lane):
         print(f"pytest workers={schedule.workers}", flush=True)
     return run(schedule)
 

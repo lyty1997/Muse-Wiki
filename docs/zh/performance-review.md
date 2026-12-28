@@ -30,6 +30,10 @@ CI 在完整检出上用推送前版本或 PR 的目标提交与实际检出的�
 
 Python 3.12 额外安装前端依赖，确保 GFM 与数学公式跨解析器的脱敏用例能运行。
 Web 的 package.json、锁文件或 npm 配置改动也跑 Python 门禁。
+任一后端或 Web 路由都安装两侧依赖，先验证 Python 检出身份，再执行
+[文档语义组合](document-semantics.md#验收矩阵)。仅 Web 源码变化时无需额外触发
+全量 Python 单测和 3.11 兼容作业。组合命令在 3.12 作业单独计算退出状态，
+不会被 pytest 的过滤、跳过或已有前端单测代替。
 两个 Python 作业分别输出测试解释器实际加载的 SQLite 版本，便于复核不同运行环境的编码行为。
 
 ### Android 增量构建与重复验证
@@ -222,7 +226,7 @@ pytest-xdist 3.8.0。另在 3.11.18、pytest 9.2.0、pytest-xdist 3.9.0 下复�
 
 | 分组 | 执行顺序 |
 |---|---|
-| Python 测试 | 核验当前检出的源码、发行信息及命令入口，成功后执行 pytest |
+| Python 测试 | 核验当前检出的源码、发行信息及命令入口，成功后执行文档语义组合和 pytest |
 | Web | TypeScript 类型检查、ESLint、Vitest |
 | 移动端 | `npm --prefix mobile run quality` |
 | 静态与公共检查 | 严格 mypy、Ruff、typos、密钥扫描、文档链接、许可边界 |

@@ -135,6 +135,9 @@ cmd="$tool $*"
 printf 'probe %s\n' "$cmd"
 case "$cmd" in
     "python3 scripts/check_python_checkout.py") touch checkout ;;
+    "python3 -m tests.semantics")
+        test -f checkout
+        test "${PYTHONPATH%%:*}" = "$PWD/backend" ;;
     "python3 -m pytest"*) test -f checkout ;;
 esac
 if [ "$BARRIER" = 1 ]; then
@@ -192,7 +195,7 @@ def test_local_parallel_checks_overlap_and_keep_failure(gate: Path) -> None:
     parallel = [c for c in full if c.startswith("python3 -m pytest")]
     assert len(parallel) == 1
     assert " --dist loadfile --max-worker-restart=0" in parallel[0]
-    assert len(full) == len(set(full)) == 12
+    assert len(full) == len(set(full)) == 13
     status, failed = _quality(
         gate, fail="npm --prefix mobile run quality", workers="12",
     )
@@ -210,11 +213,12 @@ def test_quality_executes_selected_commands_and_fails_closed(gate: Path) -> None
     serial = "python3 -m pytest --tb=short --durations=10"
     parallel = f"{serial} -n 4 --dist loadfile --max-worker-restart=0"
     identity = "python3 scripts/check_python_checkout.py"
+    semantics = "python3 -m tests.semantics"
     web = "npm --prefix frontend run test"
     mobile = "npm --prefix mobile run quality"
     status, full = _quality(gate, workers="1")
     assert status == 0
-    assert {serial, identity, mobile} <= set(full)
+    assert {serial, identity, semantics, mobile} <= set(full)
     assert any(cmd.startswith(web + " -- --maxWorkers=") for cmd in full)
     common = {
         "typos", "python3 scripts/check_secrets.py",
@@ -230,7 +234,7 @@ def test_quality_executes_selected_commands_and_fails_closed(gate: Path) -> None
     status, commands = _quality(gate, "--ci", "false", "true", "false", fail=web)
     assert status == 1
     assert set(commands) == {
-        *common, "npm --prefix frontend run typecheck",
+        *common, identity, semantics, "npm --prefix frontend run typecheck",
         "npm --prefix frontend run lint", web,
     }
     status, commands = _quality(gate, "--ci", "false", "false", "true")
@@ -240,18 +244,39 @@ def test_quality_executes_selected_commands_and_fails_closed(gate: Path) -> None
     status, commands = _quality(gate, *backend, workers="4", fail=parallel)
     assert status == 1
     assert set(commands) == {
-        *common, identity, parallel, "mypy --strict backend tests scripts",
+        *common, identity, semantics, parallel, "mypy --strict backend tests scripts",
         "ruff check backend tests scripts",
     }
-    assert commands.index(identity) < commands.index(parallel)
+    assert commands.index(identity) < commands.index(semantics)
+    assert commands.index(semantics) < commands.index(parallel)
     status, commands = _quality(gate, *backend, workers="4", fail=identity)
     assert status == 1
     assert parallel not in commands
+    assert semantics not in commands
     assert _quality(gate, *backend, workers="8") == (2, [])
     assert _quality(gate, workers="65") == (2, [])
     assert _quality(gate, *backend, workers="0") == (2, [])
     assert _quality(gate, "--ci", "true", "", "false") == (2, [])
     assert _quality(gate, "--ci", "false", "false") == (2, [])
+
+
+@pytest.mark.parametrize("path", [
+    "frontend/src/features/library/Reader.tsx", "frontend/src/api/revisions.ts",
+    "frontend/tests/semantics/oracle.ts", "frontend/vitest.config.ts",
+    "frontend/package.json", "frontend/package-lock.json", "pyproject.toml",
+    "backend/docrestore/output/markdown_refs.py", "tests/semantics/__main__.py",
+    "scripts/check_quality.py", ".github/workflows/ci.yml",
+])
+def test_semantic_failure_blocks_each_route(gate: Path, path: str) -> None:
+    selected = routes([path])
+    flags = [str(key in selected).lower() for key in ("backend", "frontend", "mobile")]
+    semantics = "python3 -m tests.semantics"
+    status, commands = _quality(gate, "--ci", *flags, fail=semantics)
+    assert status == 1
+    assert commands.count(semantics) == 1
+    assert commands.index("python3 scripts/check_python_checkout.py") < commands.index(
+        semantics,
+    )
 
 
 def test_git_rename_and_late_path(
