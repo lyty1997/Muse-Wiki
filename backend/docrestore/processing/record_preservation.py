@@ -16,7 +16,7 @@ from markdown_it import MarkdownIt
 from docrestore.output.html_visibility import HTMLScope, hidden_element
 from docrestore.output.markdown_refs import (
     configure_markdown, html_image_attributes, local_image_reference,
-    markdown_lines, page_marker_sections, rendered_inline_text,
+    markdown_lines, page_marker_sections, render_table_records, rendered_inline_text,
 )
 from docrestore.processing.cleaner import ui_button_lines
 from docrestore.processing.table_dedup import HTMLTableRecords
@@ -25,7 +25,7 @@ _PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 _NON_TEXT_TAGS = frozenset({"script", "style", "template", "head", "title", "iframe"})
 _FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
 _Section = tuple[str, int] | None
-_Asset = tuple[_Section, str, str | tuple[str, int, int, int]]
+_Asset = tuple[_Section, str, str]
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _GRID = frozenset({"table", "tr", "td", "th"})
 
@@ -177,7 +177,6 @@ class _ReadingOrder(_VisibleProse):
         super().opened(tag, attrs)
         if tag == "table" and self.table is None and not self.hidden:
             self.table = HTMLTableRecords()
-            self.records.append((self.section, "table_start", ""))
         # 直接复用外层已经配对的开闭事件。隐藏内容不参与比较，行格仍须占位。
         if self.table is not None and (not self.hidden or tag in _GRID):
             self.table.opened(tag, attrs)
@@ -185,20 +184,11 @@ class _ReadingOrder(_VisibleProse):
             return
         if tag in _HEADINGS or tag == "p":
             self.parts.clear()
-        elif tag == "img":
+        elif tag == "img" and self.table is None:
             attributes = html_image_attributes(attrs)
             src = attributes.get("src") or ""
             if local_image_reference(src, include_ocr=True):
-                self._image(unquote(src))
-
-    def _image(self, src: str) -> None:
-        table = self.table
-        if table is None or table.row is None or table.cell is None:
-            self.records.append((self.section, "image", src))
-            return
-        # 表内的空图注不占正文。外表行列和内表事件序号仍能区分同形空格。
-        location = (src, len(table.rows), len(table.row), len(table.nested))
-        self.records.append((self.section, "image", location))
+                self.records.append((self.section, "image", unquote(src)))
 
     def closing(self, tag: str, _explicit: bool, /) -> None:
         if self.hidden and tag not in _GRID:
@@ -206,6 +196,7 @@ class _ReadingOrder(_VisibleProse):
         if self.table is not None:
             self.table.closing(tag, _explicit)
             if self.table.depth == 0:
+                # 图和行格必须由同一张表承接，不能跨表分别匹配。
                 self.records.append((self.section, "table", self.table.signature()))
                 self.table = None
         elif self.hidden:
@@ -224,9 +215,9 @@ class _ReadingOrder(_VisibleProse):
     @classmethod
     def read(cls, markdown: str) -> list[_Asset]:
         parser = cls()
-        parser.feed(_PARSER.render(markdown))
+        parser.feed(render_table_records(markdown))
         parser.close()
-        # 截断的识别稿也要比较末格，不能只留下 table_start。
+        # 截断的识别稿也要提交整张表，包括末格及其图片。
         while "table" in parser.stack:
             parser.handle_endtag("table")
         parser.finish_optional(0)

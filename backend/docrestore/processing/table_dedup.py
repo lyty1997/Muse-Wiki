@@ -47,15 +47,15 @@ import logging
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from urllib.parse import unquote
 
-from markdown_it import MarkdownIt
-
+from docrestore.output.html_visibility import HTMLScope
 from docrestore.output.markdown_refs import (
     HTMLTableRows,
     TableText,
-    configure_markdown,
     html_image_attributes,
-    rendered_inline_text,
+    local_image_reference,
+    render_table_records,
     table_contents,
 )
 
@@ -71,27 +71,31 @@ class _TableEntry:
     cell_count: int
 
 
-_TABLE_PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
-
-
 class HTMLTableRecords(HTMLTableRows):
     """表题和行格共享开闭事件。表题归属当前表，不占单元格。"""
 
     def __init__(self) -> None:
         super().__init__(image_alt=False)
-        self.captions: list[tuple[int, str, str | None]] = []
+        self.captions: list[tuple[int, str, int | None]] = []
+        self.images: list[tuple[str | None, str]] = []
         self.caption: TableText | None = None
 
     def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
         super().opened(tag, attrs)
         if tag == "img":
-            # 同图的替代文字不能承接被删的可见文字。分别保存图前一段和替代文字。
-            alt = html_image_attributes(attrs).get("alt") or ""
+            # 每次出现都占位，包括缺图。表题与行格按相同顺序绑定目标和替代文字。
+            values = html_image_attributes(attrs)
+            src = values.get("src") or ""
+            local = local_image_reference(src, include_ocr=True)
+            target = unquote(src) if local else None
+            self.images.append((target, values.get("alt") or ""))
             if self.caption is not None:
-                self.captions.append((len(self.nested), self.caption.text(), alt))
+                self.captions.append(
+                    (len(self.nested), self.caption.text(), len(self.images) - 1)
+                )
                 self.caption.parts.clear()
             elif self.cell is not None:
-                self._nested_boundary(tag, (alt, ""))
+                self._nested_boundary(tag)
         elif tag == "caption":
             self.caption = TableText()
         elif self.caption is not None:
@@ -114,9 +118,10 @@ class HTMLTableRecords(HTMLTableRows):
 
     def signature(self) -> str:
         """无表题和内表时仍与 Markdown 表格签名互通。"""
-        if self.captions or self.nested:
+        if self.captions or self.nested or self.images:
             return json.dumps(
-                {"captions": self.captions, "rows": self.rows, "nested": self.nested},
+                {"captions": self.captions, "rows": self.rows, "nested": self.nested,
+                 "images": self.images},
                 ensure_ascii=False, separators=(",", ":"),
             )
         return _record_signature(self.rows)
@@ -154,34 +159,41 @@ def _build_entries(markdown: str) -> list[_TableEntry]:
     return entries
 
 
-def table_signature_counts(markdown: str) -> Counter[str]:
-    """统计实际渲染的 HTML 和 Markdown 表格，允许两种形式互转。"""
-    counts: Counter[str] = Counter()
-    for _, html in table_contents(markdown):
-        parser = HTMLTableRecords()
-        parser.feed(html)
-        parser.close()
-        if parser.rows or parser.captions:
-            counts[parser.signature()] += 1
+class _SourceTables(HTMLScope):
+    """计数保留原表全部行格，包括隐藏内容。只在外表闭合后登记一次。"""
 
-    rows: list[list[tuple[str, str, str]]] | None = None
-    row: list[tuple[str, str, str]] | None = None
-    env: dict[str, object] = {}
-    for token in _TABLE_PARSER.parse(markdown, env):
-        if token.type == "table_open":
-            rows = []
-        elif token.type == "tr_open" and rows is not None:
-            row = []
-        elif token.type == "inline" and row is not None:
-            row.append((rendered_inline_text(token.content, env=env), "1", "1"))
-        elif token.type == "tr_close" and rows is not None and row is not None:
-            rows.append(row)
-            row = None
-        elif token.type == "table_close" and rows is not None:
-            if rows:
-                counts[_record_signature(rows)] += 1
-            rows = None
-    return counts
+    def __init__(self) -> None:
+        super().__init__()
+        self.table: HTMLTableRecords | None = None
+        self.counts: Counter[str] = Counter()
+
+    def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
+        if tag == "table" and self.table is None:
+            self.table = HTMLTableRecords()
+        if self.table is not None:
+            self.table.opened(tag, attrs)
+
+    def closing(self, tag: str, explicit: bool, /) -> None:
+        if self.table is None:
+            return
+        self.table.closing(tag, explicit)
+        if self.table.depth == 0:
+            if self.table.rows or self.table.captions or self.table.images:
+                self.counts[self.table.signature()] += 1
+            self.table = None
+
+    def handle_data(self, data: str) -> None:
+        super().handle_data(data)
+        if self.table is not None:
+            self.table.handle_data(data)
+
+
+def table_signature_counts(markdown: str) -> Counter[str]:
+    """表内可能跨段引用表外定义，先解析整篇，再按实际出现位置计数。"""
+    parser = _SourceTables()
+    parser.feed(render_table_records(markdown))
+    parser.close()
+    return parser.counts
 
 
 def _find_similar_pairs(

@@ -9,7 +9,7 @@ import hashlib
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
 from heapq import merge
@@ -33,6 +33,7 @@ from markdown_it.rules_inline import (
     image as parse_image, link as parse_link,
 )
 from markdown_it.token import Token
+from markdown_it.utils import EnvType, OptionsDict
 
 from docrestore.output.html_visibility import (
     HTMLScope, HiddenHTML, byte_ranges, overlaps,
@@ -1439,6 +1440,25 @@ def _alt_text(token: Token) -> str:
         parts.append(escape(value, quote=False) if markup else value)
     text = "".join(parts)
     return "".join(_Caption(text).parts) if markup else text
+
+
+def _record_image(
+    renderer: RendererHTML, tokens: Sequence[Token], idx: int,
+    options: OptionsDict, env: EnvType,
+) -> str:
+    """默认渲染器省略代码和公式。精修与来源计数采用阅读清单的图注语义。"""
+    token = tokens[idx]
+    token.attrSet("alt", _alt_text(token))
+    return renderer.renderToken(tokens, idx, options, env)
+
+
+_RECORDS = configure_markdown(MarkdownIt("commonmark").enable("table"))
+_RECORDS.add_render_rule("image", _record_image)
+
+
+def render_table_records(markdown: str) -> str:
+    """用独立的渲染规则保留全稿中真实表格、用图与替代文字。"""
+    return cast(str, _RECORDS.render(markdown))
 
 
 def _body_runs(block: Token) -> Iterator[tuple[int, int]]:

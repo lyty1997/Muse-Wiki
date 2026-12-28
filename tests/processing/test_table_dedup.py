@@ -63,6 +63,7 @@ class TestSignature:
         )
         a, b = raw.replace("@", "&lt;/td>"), raw.replace("@", "</td>")
         assert table_signature_counts(a) != table_signature_counts(b)
+        assert not _preserves_document(a, b, None, protected=True)
         assert not dedup_html_tables(a + "\n\n" + b, sim_threshold=1)[1]
 
     @pytest.mark.parametrize("quote", ["", "> ", "> > "])
@@ -158,6 +159,79 @@ class TestSignature:
             assert _preserves_document(source, separate, None, protected=protected)
             assert not _preserves_document(source, joined, None, protected=protected)
             assert _preserves_document(hidden, joined, None, protected=protected)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("end", ["", "</caption>"])
+    def test_table_picture_target_keeps_its_caption_slot(
+        self, end: str, *, nested: bool,
+    ) -> None:
+        template = (
+            '<table><caption>3571<img src="{}" alt="甲">'
+            '6892<img src="{}" alt="乙">' + end + '<tr><td>112.8<td hidden>0</table>'
+        )
+        if nested:
+            template = "<table><tr><td>前" + template + "后</table>"
+        src = "images/a.jpg"
+        a, b = template.format(src, ""), template.format("", src)
+        assert table_signature_counts(a) != table_signature_counts(b)
+        for before, after in ((a, b), (b, a)):
+            for protected in (False, True):
+                for names in (None, ["a"]):
+                    assert not _preserves_document(
+                        before, after, names, protected=protected,
+                    )
+                    assert _preserves_document(
+                        before, before.replace(src, f" {src} "), names,
+                        protected=protected,
+                    )
+
+    @pytest.mark.parametrize("owner", ["caption", "cell"])
+    def test_table_picture_cannot_come_from_another_table(self, owner: str) -> None:
+        img = '<img src="images/a.jpg" alt="表图">'
+        caption = "3571" + (img if owner == "caption" else "")
+        cell = "112.8" + (img if owner == "cell" else "")
+        source = f"<table><caption>{caption}<tr><td>{cell}<td hidden>0</table>"
+        extra = source.replace("3571", "6892").replace("112.8", "365.2")
+        wrong = extra + source.replace("images/a.jpg", "")
+        assert table_signature_counts(source) - table_signature_counts(wrong)
+        for protected in (False, True):
+            for names in (None, ["a"]):
+                assert not _preserves_document(
+                    source, wrong, names, protected=protected,
+                )
+            assert _preserves_document(
+                source, extra.replace("images/a.jpg", "") + source,
+                None, protected=protected,
+            )
+
+    @pytest.mark.parametrize("tag", ["caption", "td"])
+    def test_table_picture_reference_in_html(self, tag: str) -> None:
+        start = "<caption>" if tag == "caption" else "<tr><td>"
+        end = "</caption><tr>" if tag == "caption" else ""
+        table = f"<table>{start}\n\n![图][x]\n\n{end}<td>1<td>2<td>3</table>\n\n"
+        source = table + "[x]: images/a.png"
+        other = source.replace("a.png", "b.png")
+        assert table_signature_counts(source) != table_signature_counts(other)
+        assert table_signature_counts(source) == table_signature_counts(
+            source.replace("[x]", "[y]"),
+        )
+        assert not _preserves_document(source, other, None, protected=False)
+        if tag == "caption":
+            extra = table + table.replace("[x]", "[y]") + "[x]: <>\n[y]: images/a.png"
+            candidate, removed = dedup_html_tables(extra)
+            assert removed
+            assert table_signature_counts(source) - table_signature_counts(candidate)
+
+    def test_table_picture_markdown_destination(self) -> None:
+        md = "|A|B|\n|---|---|\n|![图][x]|112.8|\n\n[x]: images/a.jpg"
+        html = (
+            '<table><tr><th>A<th>B<tr><td><img src="images/a.jpg" alt="图">'
+            '<td>112.8</table>'
+        )
+        assert table_signature_counts(md) == table_signature_counts(html)
+        assert table_signature_counts(md) != table_signature_counts(
+            md.replace("a.jpg", "z.jpg")
+        )
 
     def test_caption_visibility_and_ownership(self) -> None:
         a = "<table><caption>甲<span hidden>0</span><tr><td>1</table>"
