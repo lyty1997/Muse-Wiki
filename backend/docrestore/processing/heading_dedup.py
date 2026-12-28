@@ -52,7 +52,7 @@ from itertools import accumulate
 from markdown_it import MarkdownIt
 
 from docrestore.output.markdown_refs import (
-    configure_markdown, html_example_rows, markdown_lines, rendered_inline_text,
+    MarkdownDocument, configure_markdown, html_example_rows, markdown_lines,
 )
 
 logger = logging.getLogger(__name__)
@@ -166,11 +166,11 @@ def h2_title_counts(markdown: str) -> Counter[str]:
 
 def rendered_heading_counts(markdown: str, *, level: int | None = None) -> Counter[str]:
     """统计真实标题文字；层级可变更，代码和 HTML 示例不计入。"""
-    env: dict[str, object] = {}
-    tokens = _BLOCKS.parse(markdown, env)
+    document = MarkdownDocument(markdown)
+    tokens = document.blocks
     examples = html_example_rows(markdown)
     return Counter(
-        _normalize_title(rendered_inline_text(tokens[i + 1].content, env=env))
+        _normalize_title(document.text_of(tokens[i + 1]))
         for i, token in enumerate(tokens[:-1])
         if token.type == "heading_open" and token.tag.startswith("h")
         and token.map and token.map[0] not in examples

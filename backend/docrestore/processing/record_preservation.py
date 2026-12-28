@@ -11,17 +11,14 @@ from collections import Counter, defaultdict
 from itertools import zip_longest
 from urllib.parse import unquote
 
-from markdown_it import MarkdownIt
-
 from docrestore.output.html_visibility import HTMLScope, hidden_element
 from docrestore.output.markdown_refs import (
-    configure_markdown, html_image_attributes, local_image_reference,
-    markdown_lines, page_marker_sections, render_table_records, rendered_inline_text,
+    MarkdownDocument, html_image_attributes, local_image_reference,
+    markdown_lines, page_marker_sections, rendered_inline_text,
 )
 from docrestore.processing.cleaner import ui_button_lines
 from docrestore.processing.table_dedup import HTMLTableRecords
 
-_PARSER = configure_markdown(MarkdownIt("commonmark").enable("table"))
 _NON_TEXT_TAGS = frozenset({"script", "style", "template", "head", "title", "iframe"})
 _FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
 _Section = tuple[str, int] | None
@@ -69,16 +66,17 @@ class _VisibleProse(HTMLScope):
         return " ".join("".join(self.parts).split())
 
 
-def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, int]]:
+def _paragraphs(
+    document: MarkdownDocument, *, output: bool,
+) -> list[tuple[str, str, bool, int]]:
     """读取真实段落和展示公式，标题、表格和代码块不能冒充正文。"""
-    env: dict[str, object] = {}
-    tokens = _PARSER.parse(markdown, env)
+    tokens = document.blocks
     result: list[tuple[str, str, bool, int]] = []
     parser = _VisibleProse(output=output)
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        parser.feed(_PARSER.renderer.render([token], _PARSER.options, env))
+        parser.feed(document.render(token))
         if token.type == "math_flow" and token.map and not parser.in_table_record:
             # 完整公式算一条记录。内部图片或标题写法不能再作为独立证据。
             raw = f"$$\n{token.content}$$"
@@ -87,11 +85,11 @@ def _paragraphs(markdown: str, *, output: bool) -> list[tuple[str, str, bool, in
         elif (token.type == "paragraph_open" and index + 1 < len(tokens)
               and tokens[index + 1].type == "inline"):
             index += 1
-            raw = tokens[index].content
+            raw = tokens[index].meta.get("source_content", tokens[index].content)
             available = not parser.hidden
             in_table = parser.in_table_record
             parser.parts.clear()
-            parser.feed(_PARSER.renderer.render([tokens[index]], _PARSER.options, env))
+            parser.feed(document.render(tokens[index]))
             visible = parser.text()
             if visible or (output and not in_table and not parser.in_table_record):
                 result.append((raw, visible, available, (tokens[index].map or [0])[0]))
@@ -104,11 +102,12 @@ def preserves_prose_paragraphs(source: str, output: str) -> bool:
     """每个来源段落须由原所属标题下的不同输出段落按序承接。"""
     if source == output:
         return True
-    source_lines, source_titles = _sections(source, h2_only=False)
+    original, proposed = MarkdownDocument(source), MarkdownDocument(output)
+    source_lines, source_titles = _sections(original, h2_only=False)
     titles = {title for title, _ in source_titles}
-    lines, sections = _sections(output, h2_only=False, titles=titles)
-    remaining = iter(_paragraphs(output, output=True))
-    for source_raw, source_visible, _, line in _paragraphs(source, output=False):
+    lines, sections = _sections(proposed, h2_only=False, titles=titles)
+    remaining = iter(_paragraphs(proposed, output=True))
+    for source_raw, source_visible, _, line in _paragraphs(original, output=False):
         pos = bisect_right(source_lines, line) - 1
         section = source_titles[pos] if pos >= 0 else None
         for raw, visible, available, row in remaining:
@@ -125,29 +124,28 @@ def preserves_prose_paragraphs(source: str, output: str) -> bool:
 def _visible_inline(markdown: str) -> str:
     """读取行内可见文字，隐藏节点、代码和图片不能冒充记录字段。"""
     parser = _VisibleProse(output=True)
-    parser.feed(_PARSER.renderInline(markdown))
+    parser.feed(MarkdownDocument.render_inline(markdown))
     parser.close()
     return parser.text()
 
 
 def _sections(
-    markdown: str, *, h2_only: bool, titles: set[str] | None = None,
+    document: MarkdownDocument, *, h2_only: bool, titles: set[str] | None = None,
 ) -> tuple[list[int], list[tuple[str, int]]]:
     """同名标题按出现次序区分，只接受可见标题作为位置依据。"""
-    env: dict[str, object] = {}
-    tokens = _PARSER.parse(markdown, env)
+    tokens = document.blocks
     parser = _VisibleProse(output=True)
     counts: Counter[str] = Counter()
     lines: list[int] = []
     sections: list[tuple[str, int]] = []
     for index, token in enumerate(tokens[:-1]):
-        parser.feed(_PARSER.renderer.render([token], _PARSER.options, env))
+        parser.feed(document.render(token))
         if (token.type != "heading_open" or (h2_only and token.tag != "h2")
                 or token.map is None
                 or tokens[index + 1].type != "inline"
                 or parser.hidden or "table" in parser.stack):
             continue
-        title = rendered_inline_text(tokens[index + 1].content, env=env)
+        title = document.text_of(tokens[index + 1])
         if not title or (titles is not None and title not in titles):
             continue
         counts[title] += 1
@@ -215,7 +213,19 @@ class _ReadingOrder(_VisibleProse):
     @classmethod
     def read(cls, markdown: str) -> list[_Asset]:
         parser = cls()
-        parser.feed(render_table_records(markdown))
+        for checked, html in MarkdownDocument(markdown).records():
+            if checked is None or parser.hidden:
+                parser.feed(html)
+            elif parser.table is not None:
+                parser.table.feed_task(parser, checked, html)
+            else:
+                section = parser.section
+                # 两端界定首段内的图位，文字和状态不能与相邻普通项交换。
+                kind = "checked" if checked else "unchecked"
+                parser.records.append((section, kind, ""))
+                parser.parts.clear()
+                parser.feed(html)
+                parser.records.append((section, "/task", parser.text()))
         parser.close()
         # 截断的识别稿也要提交整张表，包括末格及其图片。
         while "table" in parser.stack:
@@ -225,14 +235,22 @@ class _ReadingOrder(_VisibleProse):
 
 
 def preserves_tables_and_images(source: str, output: str) -> bool:
-    """每张来源表及插图在原来的标题下按序出现，同形记录分次匹配。"""
-    if (source == output or ("|" not in source and "images/" not in source
-                             and "<table" not in source.lower())):
+    """表、插图及任务首段在原来的标题下按序出现，同形记录分次匹配。"""
+    if source == output:
+        return True
+    has_task = any(MarkdownDocument.may_have_task(text) for text in (source, output))
+    if (not has_task and "|" not in source and "images/" not in source
+            and "<table" not in source.lower()):
         return True
     records = _ReadingOrder.read(source)
-    if not any(kind != "paragraph" for _, kind, _ in records):
+    if not has_task and not any(kind != "paragraph" for _, kind, _ in records):
         return True
     proposed = _ReadingOrder.read(output)
+    if has_task:
+        states = {"checked", "unchecked", "/task"}
+        if ([r for r in records if r[1] in states]
+                != [r for r in proposed if r[1] in states]):
+            return False
     anchors = {r for r in proposed if r[1] == "paragraph"}
     remaining = iter(proposed)
     return all(r in remaining for r in records if r[1] != "paragraph" or r in anchors)
@@ -244,10 +262,11 @@ _Paragraphs = dict[_Section, list[tuple[str, str]]]
 def _section_paragraphs(
     markdown: str, *, output: bool, titles: set[str] | None = None,
 ) -> _Paragraphs:
-    headings, sections = _sections(markdown, h2_only=titles is None, titles=titles)
+    document = MarkdownDocument(markdown)
+    headings, sections = _sections(document, h2_only=titles is None, titles=titles)
     paragraphs: _Paragraphs = {section: [] for section in sections}
     paragraphs[None] = []
-    for raw, visible, available, line_no in _paragraphs(markdown, output=output):
+    for raw, visible, available, line_no in _paragraphs(document, output=output):
         if not available:
             continue
         section_index = bisect_right(headings, line_no) - 1
@@ -368,7 +387,7 @@ def _line_pages(parts: list[str]) -> dict[str, set[int]]:
             line = raw.strip()
             if not any(c.isalnum() for c in line):
                 continue
-            if any(mark in line for mark in "*_`[<&\\"):
+            if any(mark in line for mark in "*_~`[<&\\"):
                 line = rendered_inline_text(line) or line
             positions[" ".join(line.split())].add(index)
     return positions

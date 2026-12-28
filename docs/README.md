@@ -77,6 +77,7 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
   [各工作包详细设计与验收总表](zh/wiki-rag-verification.md)，可试用[离线原型](zh/wiki-rag-prototype.html)。
   桌面暂存和准入的执行与验证见 [#173 验收记录](zh/wiki-admission-acceptance.md)。
   另见 [#150 来源归并验收](zh/issue-150-acceptance.md)。
+  [文档语义与跨模块验收](zh/document-semantics.md)约定整篇语法、可见性、图文归属与停止条件。
 - 当前实现文档以 `docs/zh/` 为主；开发前优先查看 `architecture.md` 和对应模块文档。
 - `docs/zh/personal-library-product.md` 定义已确认的目标产品与路线，不代表其中能力已经实现。
 - `docs/zh/mobile-connectivity.md` 定义局域网配对/传输安全及未来用户自管远程接入边界。

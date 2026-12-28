@@ -38,6 +38,7 @@ from markdown_it.utils import EnvType, OptionsDict
 from docrestore.output.html_visibility import (
     HTMLScope, HiddenHTML, byte_ranges, overlaps,
 )
+from docrestore.output.inline_marks import configure_marks, in_label
 from docrestore.source_formats import preview_key
 
 
@@ -263,7 +264,7 @@ def configure_markdown(parser: MarkdownIt) -> MarkdownIt:
     return configure_html_tables(parser)
 
 
-_TASK = re.compile(r"\[[ xX\t]\](?=[ \t\n])")
+_TASK = re.compile(r"\[[ xX\t]\](?=[ \t\r\n])")
 
 
 def _task_markers(state: StateCore) -> None:
@@ -275,40 +276,35 @@ def _task_markers(state: StateCore) -> None:
                 and _TASK.match(block.content)):
             # 等长遮蔽。行内令牌仍按原位定位，也不会误绑定同名的 [x] 引用。
             block.meta["source_content"] = block.content
+            block.meta["checked"] = block.content[1] in "xX"
             block.content = "   " + block.content[3:]
 
 
-def _source_parser(*, reading: bool, definitions: bool = False) -> MarkdownIt:
-    """阅读投影需要定义和删除线令牌，不能改变普通渲染器的规则或选项。"""
+def _source_parser(*, definitions: bool = False) -> MarkdownIt:
+    """实际文档统一按阅读语法识别。派生视图只决定保留哪些位置和如何输出。"""
     parser = configure_markdown(MarkdownIt(
         "commonmark", {
-            "store_labels": True, "inline_definitions": reading or definitions,
-            "strikethrough_single_tilde": reading,
+            "store_labels": True, "inline_definitions": definitions,
         },
     ).enable("table"))
-    if reading:
-        parser.enable("strikethrough")
-        parser.core.ruler.before("inline", "task_markers", _task_markers)
+    configure_marks(parser)
+    parser.core.ruler.before("inline", "task_markers", _task_markers)
     for name, rule in (
-        ("image", image), ("link", link), ("html_inline", html_inline),
+        ("image", in_label(image)), ("link", link), ("html_inline", html_inline),
         ("backticks", backtick), ("math_inline", _inline_formula),
     ):
         parser.inline.ruler.at(name, _with_position(rule))
     return parser
 
 
-_PARSER = _source_parser(reading=False)
+_PARSER = _source_parser()
+# 定义只在定位时占原文区间，不是普通渲染或块枚举的一部分。
+_READING = _source_parser(definitions=True)
 # 取格时须在 text_join 把转义并入普通文字之前保留它的原文位置。
-_TABLE_LITERALS = _source_parser(reading=False).disable("text_join")
+_TABLE_LITERALS = _source_parser().disable("text_join")
 _TABLE_LITERALS.inline.ruler.at("escape", _with_position(parse_escape))
-_TARGETS = _source_parser(reading=False, definitions=True)
-_READING = _source_parser(reading=True)
-_EVIDENCE = configure_markdown(MarkdownIt("commonmark"))
-for _name, _rule in (
-    ("backticks", backtick), ("autolink", autolink), ("html_inline", html_inline),
-    ("link", link), ("image", image),
-):
-    _EVIDENCE.inline.ruler.at(_name, _with_position(_rule))
+_EVIDENCE = _source_parser()
+_EVIDENCE.inline.ruler.at("autolink", _with_position(autolink))
 _LITERAL = re.compile(r"^<(/?)(code|pre|textarea|template|title|script|style)\b", re.I)
 _TABLE_CLOSE = r"</table[ \t\r\n\f]*>"
 TABLE_RE = re.compile(r"<table\b[^>]*>.*?" + _TABLE_CLOSE, re.DOTALL | re.IGNORECASE)
@@ -436,12 +432,16 @@ class HTMLTableRows(HTMLScope):
             self.cell.handle_data(data)
 
 
-def rendered_inline_text(text: str, *, env: dict[str, object] | None = None) -> str:
-    """以整篇文档的引用定义解析行内格式，再比较实际显示文本。"""
+def _rendered_text(html: str) -> str:
     parser = VisibleHTMLText()
-    parser.feed(_PARSER.renderInline(text, env))
+    parser.feed(html)
     parser.close()
     return parser.text()
+
+
+def rendered_inline_text(text: str, *, env: dict[str, object] | None = None) -> str:
+    """独立行内片段沿用完整文档的语法。已有令牌的调用方直接用原节点。"""
+    return _rendered_text(_PARSER.renderInline(text, env))
 
 
 def inline_text_ranges(
@@ -457,7 +457,8 @@ def inline_text_ranges(
     cursor = offset = 0
     literal: list[str] = []
     for token in tokens:
-        if "source_start" not in token.meta:
+        # 公式本身仍是待定位的证据，只屏蔽其中看似图片或标签的内容。
+        if token.type == "math_inline" or "source_start" not in token.meta:
             continue
         start, end = token.meta["source_start"], token.meta["source_end"]
         if end <= start:
@@ -1032,7 +1033,7 @@ def _reference_crops(text: str, start: int = 0) -> Iterator[re.Match[str]]:
     """目录名可含空格和方括号，只在真正的定义起点匹配，避免吞掉后续目标。"""
     if _REFERENCE_IMAGE_RE.search(text, start) is None:
         return
-    for _, _, token in _SourceRows(text).definitions(_TARGETS.parse(text)):
+    for _, _, token in _SourceRows(text).definitions(_READING.parse(text)):
         pos = token.end() - 1
         if pos >= start and (match := _REFERENCE_IMAGE_RE.match(text, pos)):
             yield match
@@ -1448,17 +1449,57 @@ def _record_image(
 ) -> str:
     """默认渲染器省略代码和公式。精修与来源计数采用阅读清单的图注语义。"""
     token = tokens[idx]
-    token.attrSet("alt", _alt_text(token))
-    return renderer.renderToken(tokens, idx, options, env)
+    image = token.copy(attrs={**token.attrs, "alt": _alt_text(token)})
+    return renderer.renderToken([image], 0, options, env)
 
 
-_RECORDS = configure_markdown(MarkdownIt("commonmark").enable("table"))
-_RECORDS.add_render_rule("image", _record_image)
+_PARSER.add_render_rule("image", _record_image)
 
 
-def render_table_records(markdown: str) -> str:
-    """用独立的渲染规则保留全稿中真实表格、用图与替代文字。"""
-    return cast(str, _RECORDS.render(markdown))
+class MarkdownDocument:
+    """每份原稿拥有自己的定义环境和令牌。各投影不得从已解码文字重猜语法。"""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.env: EnvType = {}
+        self.blocks = _READING.parse(text, self.env)
+
+    @staticmethod
+    def may_have_task(text: str) -> bool:
+        """仅供跳过无关文档。真实状态由列表项首段决定。"""
+        return _TASK.search(text) is not None
+
+    def _render(self, blocks: list[Token]) -> str:
+        return cast(str, _PARSER.renderer.render(blocks, _PARSER.options, self.env))
+
+    def records(self) -> Iterator[tuple[bool | None, str]]:
+        """任务框与它所在的首段一起传递。字面文本、实体及原生标签不能伪造任务状态。"""
+        pending: list[Token] = []
+        for block in self.blocks:
+            if block.type == "definition":
+                continue
+            if "checked" not in block.meta:
+                pending.append(block)
+                continue
+            if pending:
+                yield None, self._render(pending)
+                pending.clear()
+            yield block.meta["checked"], self._render([block])
+        if pending:
+            yield None, self._render(pending)
+
+    def render(self, block: Token | None = None) -> str:
+        """整篇或单个原节点按同一语法投影，保留跨段引用和图片的可见替代文字。"""
+        nodes = self.blocks if block is None else [block]
+        return self._render([b for b in nodes if b.type != "definition"])
+
+    def text_of(self, block: Token) -> str:
+        return _rendered_text(self.render(block))
+
+    @staticmethod
+    def render_inline(text: str) -> str:
+        """无外部定义的独立字段也沿用同一套行内语法。"""
+        return cast(str, _PARSER.renderInline(text))
 
 
 def _body_runs(block: Token) -> Iterator[tuple[int, int]]:
@@ -1515,12 +1556,11 @@ def _block_boundaries(
             yield start, None
 
 
-class ReadingDocument:
+class ReadingDocument(MarkdownDocument):
     """一次整篇解析。先判定图片所在的语法范围和可见性，再由调用方选择附件或占位。"""
 
     def __init__(self, text: str) -> None:
-        self.text = text
-        self.blocks = _READING.parse(text)
+        super().__init__(text)
         rows = _SourceRows(text)
         html = markdown_html(text, blocks=self.blocks)
         self.html = HiddenHTML(
@@ -1712,7 +1752,7 @@ def _image_target_uses(
     if "images/" not in text[start:].lower():
         return
     rows = _SourceRows(text)
-    blocks = _TARGETS.parse(text)
+    blocks = _READING.parse(text)
     definitions: dict[str, int] = {}
     for _, label, raw in rows.definitions(blocks):
         definitions.setdefault(label, raw.end() - 1)

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import pytest
 
+from docrestore.output.markdown_refs import placed_images, reading_markup
 from docrestore.processing.table_dedup import (
     _table_signature,
     dedup_html_tables,
@@ -50,6 +51,209 @@ def test_signatures_distinguish_real_tables_from_display_examples() -> None:
     expected = table_signature_counts(first) + table_signature_counts(second)
     assert table_signature_counts(f"{first}\n{second}") == expected
     assert not table_signature_counts(f"$$\n\n{second}\n\n$$")
+
+
+@pytest.mark.parametrize("layout", [
+    "|读数|标签|\n|---|---|\n|甲|{}|",
+    "<table><tr><td>甲\n\n{}\n\n</td></tr></table>",
+    "<table><caption>甲\n\n{}\n\n</caption><tr><td>乙</table>",
+    "<table><tr><td>外<table><tr><td>内\n\n{}\n\n</table></table>",
+])
+@pytest.mark.parametrize("role", ["value", "direct", "reference"])
+@pytest.mark.parametrize("width", [1, 2])
+def test_record_uses_full_document_inline_grammar(
+    layout: str, role: str, width: int,
+) -> None:
+    path, label = "images/0.png", "读　数"
+    target = f"({path})" if role == "direct" else f"[{label}]"
+    suffix = f"\n\n[{label}]: {path}" if role == "reference" else ""
+
+    parts = ("1", "2 mg、3", "4 mg")
+
+    def make(delimiter: str) -> str:
+        value = (delimiter * width).join(parts)
+        slot = value if role == "value" else f"![{value}]{target}"
+        return (layout.format(slot) + suffix).replace("\n", "\r\n")
+
+    literal, formatted, entity = make(r"\~"), make("~"), make("&#126;")
+    for raw in (literal, formatted, entity):
+        if role != "value":
+            expected = ("~" * width if raw != formatted else "").join(parts)
+            images, _ = reading_markup(raw)
+            image, = [im for row in images.values() for im in row]
+            use, = placed_images(raw, for_reading=True)
+            assert image.display_alt == use[-1] == expected
+            assert image.path == use[-2] == path
+    original = table_signature_counts(literal)
+    assert original
+    assert original == table_signature_counts(entity)
+    assert original != table_signature_counts(formatted)
+    for protected in (False, True):
+        for pages in (None, ["sample"]):
+            assert _preserves_document(literal, entity, pages, protected=protected)
+            for before, after in ((literal, formatted), (formatted, literal)):
+                assert not _preserves_document(
+                    before, after, pages, protected=protected,
+                )
+
+
+@pytest.mark.parametrize("syntax", [
+    '<img src="images/a.png" alt="{}">',
+    "\n\n![`{}`](images/a.png)\n\n",
+    "\n\n![${}$](images/a.png)\n\n",
+])
+def test_literal_alt_is_not_reparsed_as_markdown(syntax: str) -> None:
+    value = "1~2 mg、3~4 mg"
+    raw = _table([syntax.format(value)])
+    use, = placed_images(raw, for_reading=True)
+    assert value in use[-1]
+    changed = raw.replace("~", "")
+    assert table_signature_counts(raw) != table_signature_counts(changed)
+    assert not _preserves_document(raw, changed, None, protected=True)
+
+
+@pytest.mark.parametrize(("value", "visible"), [
+    ("1~2~~3~4", "12~~34"),
+    ("1~~2~3~~4", "12~34"),
+    ("1~2~~3~4~5", "12~~34~5"),
+    ("1~2~~3~~4~5", "12345"),
+    ("1~😀~4", "1😀4"),
+    ("1***2~*3*5", "1**2~3*5"),
+])
+@pytest.mark.parametrize("wrap", ["{}", "![{}](images/a.png)", "[{}](/guide)"])
+def test_mixed_markers_keep_rendered_value(
+    value: str, visible: str, wrap: str,
+) -> None:
+    def table(content: str) -> str:
+        return "|A|B|\n|---|---|\n|甲|" + wrap.format(content) + "|"
+
+    def literal(content: str) -> str:
+        return table(content.replace("~", "&#126;").replace("*", "&#42;"))
+
+    source, same, other = table(value), literal(visible), literal(value)
+    assert table_signature_counts(source) == table_signature_counts(same)
+    assert table_signature_counts(source) != table_signature_counts(other)
+    for protected in (False, True):
+        assert _preserves_document(source, same, None, protected=protected)
+        assert not _preserves_document(source, other, None, protected=protected)
+
+
+@pytest.mark.parametrize("layout", [
+    "<table><tr><td>\n\n{}\n\n</td></tr></table>",
+    "<table><caption>\n\n{}\n\n</caption><tr><td>甲</table>",
+])
+def test_task_state_is_part_of_the_table_record(layout: str) -> None:
+    def task(mark: str) -> str:
+        return layout.format(f"- [{mark}] 12 mg") + "\n\n[x]: images/b.png"
+
+    checked, same, empty = task("x"), task("X"), task(" ")
+    assert table_signature_counts(checked) != table_signature_counts(empty)
+    assert table_signature_counts(checked) == table_signature_counts(same)
+    for protected in (False, True):
+        assert not _preserves_document(checked, empty, ["p"], protected=protected)
+        assert _preserves_document(checked, same, ["p"], protected=protected)
+    assert not _preserves_protected_records("- [x] 12 mg", "- [ ] 12 mg")
+
+
+@pytest.mark.parametrize("layout", [
+    "|A|B|\n|---|---|\n|甲|{}|",
+    "<table><tr><td>\n\n{}\n\n</td></table>",
+    "<table><caption>\n\n{}\n\n</caption><tr><td>甲</table>",
+])
+@pytest.mark.parametrize(("prefix", "value", "expected", "other"), [
+    ("![*a*](images/a.png)", "1~2*3~4*5", "1~23~45", "12*34*5"),
+    ("[_a_][q]", "1~2*3~4*5", "1~23~45", "12*34*5"),
+    ("![a_*][q]", "1~2*3~4*5", "1~23~45", "12*34*5"),
+    ("![~a~](images/a.png)", "1*2~3*4~5", "1*23*45", "12~34~5"),
+    ("[~a~](/guide)", "1*2~3*4~5", "1*23*45", "12~34~5"),
+    ('![`*` &#42;](images/a.png "*")', "1~2*3~4*5", "12*34*5", "1~23~45"),
+    (r"[\~](/~guide)", "1*2~3*4~5", "12~34~5", "1*23*45"),
+])
+def test_label_scope_registers_only_real_markers(
+    layout: str, prefix: str, value: str, expected: str, other: str,
+) -> None:
+    def table(text: str) -> str:
+        return layout.format(prefix + text) + "\n\n[q]: images/a.png"
+
+    def literal(text: str) -> str:
+        return table(text.replace("~", "&#126;").replace("*", "&#42;"))
+
+    source, same, changed = table(value), literal(expected), literal(other)
+    assert table_signature_counts(source) == table_signature_counts(same)
+    assert table_signature_counts(source) != table_signature_counts(changed)
+    for protected in (False, True):
+        for pages in (None, ["p"]):
+            assert _preserves_document(source, same, pages, protected=protected)
+            assert not _preserves_document(source, changed, pages, protected=protected)
+
+
+@pytest.mark.parametrize("layout", [
+    "{}", "<table><tr><td>\n\n{}\n\n</td></table>",
+    "<table><caption>\n\n{}\n\n</caption><tr><td>甲</table>",
+])
+@pytest.mark.parametrize("definition", ["", "\n\n[x]: images/b.png"])
+@pytest.mark.parametrize("other", [r"\[x]", "&#91;x]", "[ ]"])
+def test_task_state_cannot_be_replaced_by_text(
+    layout: str, definition: str, other: str,
+) -> None:
+    def task(mark: str) -> str:
+        return layout.format(f"- {mark} 12 mg") + definition
+
+    source, same, changed = task("[x]"), task("[X]"), task(other)
+    if layout != "{}":
+        assert table_signature_counts(source) != table_signature_counts(changed)
+    for protected in (False, True):
+        for pages in (None, ["p"]):
+            assert _preserves_document(source, same, pages, protected=protected)
+            for before, after in ((source, changed), (changed, source)):
+                assert not _preserves_document(
+                    before, after, pages, protected=protected,
+                )
+
+
+def test_task_state_binds_to_its_own_first_paragraph() -> None:
+    source = "- [x] 12 mg\n- [ ] 13 mg"
+    changed = "- [x] 13 mg\n- [ ] 12 mg"
+    for protected in (False, True):
+        assert _preserves_document(
+            source, source.replace("12", "**12**"), None, protected=protected,
+        )
+        assert not _preserves_document(source, changed, None, protected=protected)
+
+
+@pytest.mark.parametrize("layout", [
+    "{}", "<table><tr><td>\n\n{}\n\n</td></table>",
+    "<table><caption>\n\n{}\n\n</caption><tr><td>甲</table>",
+])
+@pytest.mark.parametrize("value", ["12 mg", "![图](images/a.png)", "![图][q]"])
+@pytest.mark.parametrize("previous", [False, True])
+def test_task_state_owns_text_and_images_until_paragraph_end(
+    layout: str, value: str, *, previous: bool,
+) -> None:
+    if previous:
+        original = f"- 甲\n- [x] {value} 乙"
+        moved = f"- 甲 {value}\n- [x] 乙"
+    else:
+        original = f"- [x] 甲 {value}\n- 乙"
+        moved = f"- [x] 甲\n- {value} 乙"
+    suffix = "\n\n[q]: images/a.png" if "[q]" in value else ""
+    source, changed = layout.format(original) + suffix, layout.format(moved) + suffix
+    if layout != "{}":
+        assert table_signature_counts(source) != table_signature_counts(changed)
+    for protected in (False, True):
+        for pages in (None, ["p"]):
+            assert not _preserves_document(source, changed, pages, protected=protected)
+
+
+def test_label_scope_does_not_escape_to_the_next_cell() -> None:
+    value = "1*2~3*4~5"
+    template = "|图|值|\n|---|---|\n|![{}](images/a.png)|{}|"
+    source = template.format(value, value)
+    alt, body = "1*23*45", "12~34~5"
+    expected = template.format(alt.replace("*", "&#42;"), body.replace("~", "&#126;"))
+    assert table_signature_counts(source) == table_signature_counts(expected)
+    use, = placed_images(source, for_reading=True)
+    assert use[-1] == alt
 
 
 class TestSignature:

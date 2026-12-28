@@ -182,6 +182,7 @@ docs/zh/
 - [CPU structure 内容级调优报告](issue-40-cpu-structure-report.md) - issue #40：CPU/GPU 联合参数、UVDoc 坐标真相源、多路线实测
 - [identity 几何缓存验收报告](issue-41-geometry-cache-acceptance.md) - issue #41：五页 bbox/正文非回归与零复制存储证据
 - [处理层](backend/processing.md) - 清洗与去重算法
+- [文档语义与跨模块验收](document-semantics.md) - 整篇解析、原文定位与 #269 验收边界
 - [#150 来源归并验收](issue-150-acceptance.md) - 按样本和模式核对来源、修复、评测及放行
 - [LLM 层](backend/llm.md) - 精修接口与 prompt
 - [PII 脱敏层](backend/privacy.md) - PII 检测与脱敏总览

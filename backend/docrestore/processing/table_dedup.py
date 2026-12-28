@@ -52,10 +52,10 @@ from urllib.parse import unquote
 from docrestore.output.html_visibility import HTMLScope
 from docrestore.output.markdown_refs import (
     HTMLTableRows,
+    MarkdownDocument,
     TableText,
     html_image_attributes,
     local_image_reference,
-    render_table_records,
     table_contents,
 )
 
@@ -76,9 +76,23 @@ class HTMLTableRecords(HTMLTableRows):
 
     def __init__(self) -> None:
         super().__init__(image_alt=False)
-        self.captions: list[tuple[int, str, int | None]] = []
+        self.captions: list[tuple[int, str, int | str | None]] = []
         self.images: list[tuple[str | None, str]] = []
         self.caption: TableText | None = None
+
+    def _boundary(self, tag: str, index: int | str) -> None:
+        if self.caption is not None:
+            self.captions.append((len(self.nested), self.caption.text(), index))
+            self.caption.parts.clear()
+        elif self.cell is not None:
+            self._nested_boundary(tag)
+
+    def feed_task(self, parser: HTMLScope, checked: bool, html: str) -> None:
+        """首段两端都要定位。图片索引为整数，不能与任务边界相撞。"""
+        state = "checked" if checked else "unchecked"
+        self._boundary(state, state)
+        parser.feed(html)
+        self._boundary("/task", "/task")
 
     def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
         super().opened(tag, attrs)
@@ -89,13 +103,7 @@ class HTMLTableRecords(HTMLTableRows):
             local = local_image_reference(src, include_ocr=True)
             target = unquote(src) if local else None
             self.images.append((target, values.get("alt") or ""))
-            if self.caption is not None:
-                self.captions.append(
-                    (len(self.nested), self.caption.text(), len(self.images) - 1)
-                )
-                self.caption.parts.clear()
-            elif self.cell is not None:
-                self._nested_boundary(tag)
+            self._boundary(tag, len(self.images) - 1)
         elif tag == "caption":
             self.caption = TableText()
         elif self.caption is not None:
@@ -191,7 +199,11 @@ class _SourceTables(HTMLScope):
 def table_signature_counts(markdown: str) -> Counter[str]:
     """表内可能跨段引用表外定义，先解析整篇，再按实际出现位置计数。"""
     parser = _SourceTables()
-    parser.feed(render_table_records(markdown))
+    for checked, html in MarkdownDocument(markdown).records():
+        if checked is not None and parser.table is not None:
+            parser.table.feed_task(parser, checked, html)
+        else:
+            parser.feed(html)
     parser.close()
     return parser.counts
 

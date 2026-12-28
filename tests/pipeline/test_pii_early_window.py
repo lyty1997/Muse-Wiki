@@ -3469,8 +3469,13 @@ async def test_final_refine_preserves_literal_spacing_and_chunk_boundaries(
 
 @pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(("value", "replacement"), [
+    ("6", "99"),
+    (r"![1\~2 mg、3\~4 mg](images/0.png)", "![1~2 mg、3~4 mg](images/0.png)"),
+    ("![1~2~~3~4~5](images/0.png)", r"![1\~2\~\~345](images/0.png)"),
+])
 async def test_merged_table_survives_final_refine(
-    tmp_path: Path, *, private: bool, cached: bool,
+    tmp_path: Path, *, private: bool, cached: bool, value: str, replacement: str,
 ) -> None:
     """真实重叠归并的页标分隔了表头和表体，交付删标后它们仍是一张表。"""
     from docrestore.output.renderer import strip_page_markers
@@ -3479,13 +3484,18 @@ async def test_merged_table_survives_final_refine(
     pipeline = Pipeline(PipelineConfig(llm=config))
     merger = IncrementalMerger(pipeline.config.dedup)
     rows = "| 1 | 2 |\n| 3 | 4 |"
+    last = f"| 5 | {value} |"
     header = "| A | B |\n|---|---|"
-    for name, body in [("a.jpg", f"{header}\n{rows}"), ("b.jpg", f"{rows}\n| 5 | 6 |")]:
+    for name, body in [("a.jpg", f"{header}\n{rows}"), ("b.jpg", f"{rows}\n{last}")]:
         merger.add_page(PageOCR(tmp_path / name, (20, 20), body))
     source = merger.get_markdown()
     names = {"a.jpg", "b.jpg"}
-    assert strip_page_markers(source, names).strip() == f"{header}\n{rows}\n| 5 | 6 |"
-    changed = RefinedResult(markdown=source.replace("4 |", "99 |"))
+    merged = strip_page_markers(source, names).strip()
+    original = value.replace("images/", "b_OCR/images/")
+    assert merged == f"{header}\n{rows}\n| 5 | {original} |"
+    changed = RefinedResult(markdown=source.replace(
+        original, replacement.replace("images/", "b_OCR/images/"),
+    ))
     cache = LLMCache(tmp_path / "cache", enabled=cached)
     if cached:
         cache.put_final(
@@ -3504,6 +3514,7 @@ async def test_merged_table_survives_final_refine(
     assert refiner.final_refine.await_count == int(not cached)
     assert result.markdown == source
     assert policy.record_preservation_failed
+    assert not list((tmp_path / "cache").rglob("final_*.json"))
 
 
 @pytest.mark.parametrize("drop", [False, True])
