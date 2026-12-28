@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { Element, ElementContent, Root, Text } from "hast";
-import type { FootnoteDefinition, FootnoteReference } from "mdast";
+import type { FootnoteDefinition, FootnoteReference, Parent as MdParent, Text as MdText } from "mdast";
 import { markdownLineEnding } from "micromark-util-character";
+import { decodeString } from "micromark-util-decode-string";
 import { codes } from "micromark-util-symbol";
 import type { Construct, State } from "micromark-util-types";
 import type { Options } from "react-markdown";
@@ -122,6 +123,83 @@ function firstOverlap(ranges: Span[], start: number): number {
   return left;
 }
 
+/** 分行验证容器前缀及解码。只按原文中的边界切分，不能从解码后长度反推位置。 */
+function textSlices(node: MdText, source: string, cuts: number[]): MdText[] {
+  const pos = node.position;
+  const start = pos?.start.offset;
+  const end = pos?.end.offset;
+  if (!pos || start === undefined || end === undefined) throw new Error("INVALID_REVISION");
+  const raw = source.slice(start, end).split(/(\r\n?|\n)/u);
+  const pieces: MdText[] = [];
+  let offset = start;
+  let index = 0;
+  let consumed = 0;
+  let line = pos.start.line;
+  let column = pos.start.column;
+  for (const [i, part] of raw.entries()) {
+    const decoded = decodeString(part);
+    // 实体本身可以解码成换行。只让原文物理换行推进行号，续行最多剥离实际容器前缀。
+    let prefix = 0;
+    if (i > 0 && i % 2 === 0 && !node.value.startsWith(decoded, consumed)) {
+      const indent = /^[ \t>]+/u.exec(decoded)?.[0].length ?? 0;
+      const kept = /^[ \t>]+/u.exec(node.value.slice(consumed, consumed + indent))?.[0].length ?? 0;
+      prefix = indent - kept;
+      if (!/^[ \t>]+$/u.test(part.slice(0, prefix))) throw new Error("INVALID_REVISION");
+    }
+    const stop = offset + part.length;
+    offset += prefix;
+    column += prefix;
+    let value = "";
+    while (offset < stop) {
+      while ((cuts[index] ?? Infinity) <= offset) index++;
+      const next = Math.min(stop, cuts[index] ?? stop);
+      const text = decodeString(source.slice(offset, next));
+      value += text;
+      const first = { offset, line, column };
+      column += next - offset;
+      if (i % 2 === 1) { line++; column = 1; }
+      pieces.push({ type: "text", value: text, position: { start: first, end: { offset: next, line, column } } });
+      offset = next;
+    }
+    if (value !== decoded.slice(prefix) || !node.value.startsWith(value, consumed)) throw new Error("INVALID_REVISION");
+    consumed += value.length;
+  }
+  if (consumed !== node.value.length) throw new Error("INVALID_REVISION");
+  return pieces;
+}
+
+/** GFM 的二次链接转换会同时丢弃链接和前后文字的位置。先隔开并清空隐藏片段。 */
+function protectText(parent: MdParent, source: string, ranges: Span[]): void {
+  for (let i = parent.children.length - 1; i >= 0; i--) {
+    const node = parent.children[i];
+    if (!node) continue;
+    if ("children" in node) protectText(node, source, ranges);
+    if (node.type !== "text") continue;
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined) continue;
+    const index = firstOverlap(ranges, start);
+    const first = ranges[index];
+    if (!first || first.start >= end) continue;
+    if (first.start <= start && first.end >= end) {
+      node.value = "";
+      continue;
+    }
+    const cuts: number[] = [];
+    for (let j = index; j < ranges.length; j++) {
+      const span = ranges[j];
+      if (!span || span.start >= end) break;
+      cuts.push(span.start, span.end);
+    }
+    const pieces = textSlices(node, source, cuts);
+    for (const piece of pieces) {
+      const at = piece.position?.start.offset;
+      if (at !== undefined && (ranges[firstOverlap(ranges, at)]?.start ?? Infinity) <= at) piece.value = "";
+    }
+    parent.children.splice(i, 1, ...pieces);
+  }
+}
+
 /** 在 HTML 重建之前按来源裁剪。空注释隔开不连续的文本，防止 parse5 把它们合成一个选区。 */
 export function readingVisibility({ source, ranges }: Projection): (tree: Root) => void {
   function visit(parent: Root | Element): void {
@@ -180,6 +258,11 @@ export function readingSyntax(
 ): void {
   const data = this.data();
   const extensions = data.micromarkExtensions ??= [];
+  if (ranges.length > 0) {
+    (data.fromMarkdownExtensions ??= []).unshift({
+      transforms: [(tree) => { protectText(tree, source, ranges); }],
+    });
+  }
   // 脚注标号结束于冒号。后续空行和缩进可能已属于另一个块的排除范围。
   (data.fromMarkdownExtensions ??= []).push({
     exit: {

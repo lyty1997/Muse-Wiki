@@ -495,6 +495,60 @@ it.each(["[r]: images/a.png \"备注\"", "> [r]: images/a.png\r\n>   \"备注\""
   },
 );
 
+it.each([
+  ["<a hidden>甲 ", "https&#58;//example.org 丙", "</a>"],
+  [String.raw`<a hidden>甲 &amp; \* `, String.raw`a\@example.org 丙`, "</a>"],
+  ["<a hidden>甲\r\n> 次段 &amp; ", "https&#58;//example.org 丙", "</a>"],
+  ["<a hidden>甲 &#10; ", "https&#58;//example.org 丙", "</a>"],
+  ["<a hidden>甲 &#13; ", "https&#58;//example.org 丙", "</a>"],
+  ["<a hidden>甲 &NewLine; ", "https&#58;//example.org 丙", "</a>"],
+  ["<a hidden>甲 &#32; ", "https&#58;//example.org 丙", "</a>"],
+  ["<a hidden>甲 &#10;\r\n> 次段 &#13; ", "https&#58;//example.org 丙", "</a>"],
+  ["<a hidden>甲 https&#58;//localhost 丙</a>", "", ""],
+  ["<span hidden>甲 https&#58;//example.org 丙</span>", "", ""],
+  ["<span hidden>甲 <span>文</span>www.example.org 丙</span>", "", ""],
+])("GFM 解码后拆出链接前按原文裁剪 %s", async (hidden, link, endTag) => {
+  const fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("abc")));
+  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("URL", class extends URL {
+    static override createObjectURL(): string { return "blob:local"; }
+    static override revokeObjectURL(): void { /* 模拟本地 URL */ }
+  });
+  const asset = material("images/a.png");
+  const prefix = "\uFEFF> 前😀";
+  const image = "![图](images/a.png)";
+  const before = prefix + hidden + link + endTag + "丁";
+  const text = before + image;
+  for (const stage of [true, false]) {
+    fetch.mockClear();
+    const item = stage ? { ...block(text), start: 0, end: length(text) } : block(text);
+    const ranges = [{ start: item.start + length(prefix), end: item.start + length(prefix + hidden) }];
+    const pos = { start: item.start + length(before), end: item.end, alt: "图" };
+    const root = stage ? render(<LanguageProvider>
+      <Reader plain={false} text={text} context={{ stage_id: id }} assets={[asset]} evidence="0"
+        preview={{ hidden_ranges: ranges, image_alts: [{ ...pos, asset_id: id }] }} />
+    </LanguageProvider>).container : show([item], [asset], {
+      ...fixedBlock(item, [asset]), hidden_ranges: ranges, image_nodes: [{ ...pos, anchor_id: id }],
+    });
+    await waitFor(() => { expect(root.querySelector("img")?.alt).toBe("图"); });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(root.querySelector(".lib-placeholder,.lib-warning")).toBeNull();
+    const visible = link.replace("&#58;", ":").replace(String.raw`\@`, "@");
+    expect(root.textContent.trim()).toBe("前😀" + visible + "丁");
+    selected(root, item, "前😀");
+    if (!link) selected(root, item, "丁");
+    // 跨丢失位置的链接和图片时只能整块核对，必须剔除隐藏范围和图片原文。
+    const range = document.createRange();
+    const wrapper = root.querySelector("[data-evidence]");
+    if (!wrapper) throw new Error("NO_EVIDENCE");
+    range.selectNodeContents(wrapper);
+    const hits = selectionRanges(root, range, [{ ...item, hidden: ranges, images: [pos] }]);
+    expect(hits.map((hit) => hit.quote)).toEqual([prefix, link + endTag + "丁"]);
+    expect(hits.every((hit) => hit.approximate)).toBe(true);
+    cleanup();
+  }
+});
+
 it.each(["秘密</div>", "秘密<!--备注--></div>", "秘密😀</span>"])(
   "跨块隐藏前缀 %s 与可见后文在 HTML 重建前分离", (hidden) => {
     const tail = "尾😀";

@@ -17,6 +17,8 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_inline import StateInline, emphasis, strikethrough
 from markdown_it.rules_inline.state_inline import Delimiter
 
+from docrestore.output.inline_links import literal_links, web_link
+
 _Rule = Callable[[StateInline, bool], bool]
 _LABEL = "docrestore_image_label"
 _ORDER = "docrestore_inline_order"
@@ -27,6 +29,7 @@ class _Order:
     """同一次行内分词共享注册次序。标签内的配对仍限定在标签本身。"""
 
     strike_first: bool | None = None
+    open_labels: int = 0
 
 
 def _order(state: StateInline) -> _Order:
@@ -79,7 +82,9 @@ def _flanking(rule: _Rule) -> _Rule:
         marks = {"*", "_", "~"} if marker != "~" else set()
         opens = not right or (right == 2 and bool(left)) or following in marks
         closes = not left or (left == 2 and bool(right)) or previous in marks
-        for delim in state.delimiters[first:]:
+        for offset, delim in enumerate(state.delimiters[first:]):
+            # 在配对和合并前记录定界符在本次行内输入中的位置。双波浪只生成一个令牌。
+            state.tokens[delim.token].meta["delimiter"] = start + offset
             delim.open = opens and (marker != "_" or bool(left) or not closes)
             delim.close = closes and (marker != "_" or bool(right) or not opens)
         return True
@@ -184,10 +189,58 @@ def _balance_pairs(state: StateInline) -> None:
             _balance(state, meta["delimiters"], strike_first=True)
 
 
+def _mark_boundaries(state: StateInline) -> None:
+    """配对后才有标签身份。与 GFM 一样用 del，不能与原生 s 共用结束事件。"""
+    for token in state.tokens:
+        if not token.nesting or "delimiter" not in token.meta:
+            continue
+        if token.tag == "s":
+            token.tag = "del"
+        # strong 的起止令牌均由靠近文字的一颗星或下划线生成。
+        pos = token.meta.pop("delimiter")
+        if token.nesting == 1:
+            token.meta["edge"] = pos - int(token.tag == "strong")
+        else:
+            token.meta["edge"] = pos + len(token.markup) - 1
+
+
+def _web_link(state: StateInline, silent: bool) -> bool:
+    # 链接标签在同一 StateInline 的临时上界内解析，图片说明另有独立输入。
+    if silent or state.posMax < len(state.src) or state.env.get(_LABEL):
+        return False
+    return not _order(state).open_labels and web_link(state)
+
+
+def _bracket(state: StateInline, silent: bool) -> bool:
+    """原分词器未能配成链接的方括号。闭合前的文字仍在候选标签内。"""
+    if silent or state.posMax < len(state.src) or state.env.get(_LABEL):
+        return False
+    char = state.src[state.pos]
+    if char not in "[]":
+        return False
+    order = _order(state)
+    order.open_labels = max(0, order.open_labels + (1 if char == "[" else -1))
+    state.pending += char
+    state.pos += 1
+    return True
+
+
+def _link_text(state: StateInline) -> None:
+    if state.env.get(_LABEL):
+        return
+    if any(mark in state.src for mark in (":", "@", ".", "&")):
+        literal_links(state)
+
+
 def configure_marks(parser: MarkdownIt) -> None:
     """沿用依赖的分词与令牌生成，只替换决定可见文字的边界和配对规则。"""
     parser.options["strikethrough_single_tilde"] = True
     parser.enable("strikethrough")
     parser.inline.ruler.at("strikethrough", _flanking(strikethrough.tokenize))
     parser.inline.ruler.at("emphasis", _flanking(emphasis.tokenize))
+    parser.inline.ruler.before("text", "web_link", _web_link)
+    # 转义、代码、属性、成功配对的链接和图片先由原规则消费。
+    parser.inline.ruler.push("bracket", _bracket)
     parser.inline.ruler2.at("balance_pairs", _balance_pairs)
+    parser.inline.ruler2.after("emphasis", "mark_boundaries", _mark_boundaries)
+    parser.inline.ruler2.after("fragments_join", "literal_links", _link_text)

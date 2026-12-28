@@ -26,6 +26,7 @@ from markdown_it.common.html_blocks import block_names
 from markdown_it.renderer import RendererHTML
 from markdown_it.rules_block import StateBlock, html_block, reference
 from markdown_it.rules_block.fence import make_fence_rule
+from markdown_it.rules_block.table import getLine, table as parse_table
 from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import (
     StateInline, autolink, backtick, html_inline,
@@ -36,7 +37,7 @@ from markdown_it.token import Token
 from markdown_it.utils import EnvType, OptionsDict
 
 from docrestore.output.html_visibility import (
-    HTMLScope, HiddenHTML, byte_ranges, overlaps,
+    GeneratedTag, HTMLScope, HiddenHTML, byte_ranges, overlaps,
 )
 from docrestore.output.inline_marks import configure_marks, in_label
 from docrestore.source_formats import preview_key
@@ -71,7 +72,7 @@ link = _reference_rule(parse_link)
 
 
 def _with_position(
-    rule: Callable[[StateInline, bool], bool],
+    rule: Callable[[StateInline, bool], bool], *, edges_only: bool = False,
 ) -> Callable[[StateInline, bool], bool]:
     """语法识别成功时记下起点，避免行内代码等节点吞掉的换行造成后续漂移。"""
     def tracked(state: StateInline, silent: bool) -> bool:
@@ -79,6 +80,13 @@ def _with_position(
         matched = rule(state, silent)
         # 未配对的反引号也会消费输入，但不产生代码节点。
         if matched and not silent and len(state.tokens) > count:
+            if rule is link or rule is autolink:
+                # push 可能先提交待处理的普通文字。链接内格式独立保留各自的边界。
+                opener = next(t for t in state.tokens[count:] if t.type == "link_open")
+                opener.meta["edge"] = start
+                state.tokens[-1].meta["edge"] = state.pos - 1
+                if edges_only:
+                    return True
             if rule is link:
                 # 只排除目标和标题，保留链接文字内的证据。
                 start = state.md.helpers.parseLinkLabel(state, start, True) + 1
@@ -288,6 +296,7 @@ def _source_parser(*, definitions: bool = False) -> MarkdownIt:
         },
     ).enable("table"))
     configure_marks(parser)
+    parser.inline.ruler.at("autolink", _with_position(autolink, edges_only=True))
     parser.core.ruler.before("inline", "task_markers", _task_markers)
     for name, rule in (
         ("image", in_label(image)), ("link", link), ("html_inline", html_inline),
@@ -297,11 +306,23 @@ def _source_parser(*, definitions: bool = False) -> MarkdownIt:
     return parser
 
 
+def _table_with_rows(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+    """在列表、引用的缩进信息被还原前，记录解析器实际使用的每一行。"""
+    first = len(state.tokens)
+    matched = parse_table(state, start, end, silent)
+    if matched and not silent:
+        for token in state.tokens[first:]:
+            if token.type == "tr_open" and token.map:
+                token.meta["source_row"] = getLine(state, token.map[0])
+    return matched
+
+
 _PARSER = _source_parser()
 # 定义只在定位时占原文区间，不是普通渲染或块枚举的一部分。
 _READING = _source_parser(definitions=True)
+_READING.block.ruler.at("table", _table_with_rows, {"alt": ["paragraph", "reference"]})
 # 取格时须在 text_join 把转义并入普通文字之前保留它的原文位置。
-_TABLE_LITERALS = _source_parser().disable("text_join")
+_TABLE_LITERALS = _source_parser().disable(["text_join", "literal_links"])
 _TABLE_LITERALS.inline.ruler.at("escape", _with_position(parse_escape))
 _EVIDENCE = _source_parser()
 _EVIDENCE.inline.ruler.at("autolink", _with_position(autolink))
@@ -1433,6 +1454,10 @@ def _alt_text(token: Token) -> str:
         if child.type == "html_inline":
             parts.append(child.content)
             continue
+        if markup and child.nesting:
+            # 图注不继承正文的格式，但其内部仍可能有原生与生成的同名开闭事件。
+            parts.append(f"<{'/' if child.nesting < 0 else ''}{child.tag}>")
+            continue
         value = child.content
         if child.type == "image":
             value = _alt_text(child)
@@ -1526,34 +1551,50 @@ def _body_runs(block: Token) -> Iterator[tuple[int, int]]:
         yield start, len(block.content)
 
 
-def _block_boundaries(
+def _inline_tags(
+    block: Token, rows: _SourceRows, *, cell: bool,
+) -> Iterator[GeneratedTag]:
+    _, locate = rows.positions(block, cell)
+    _, start = locate(0)
+    _, last = locate(len(block.content) - 1)
+    if cell and start is not None and last is not None:
+        yield GeneratedTag(start, "td")
+    for child in block.children or ():
+        if not child.nesting or "edge" not in child.meta:
+            continue
+        _, at = locate(child.meta["edge"])
+        if at is not None:
+            closing = child.nesting < 0
+            yield GeneratedTag(at + int(closing), child.tag, closing, inline=True)
+    if cell and start is not None and last is not None:
+        yield GeneratedTag(last + 1, "td", closing=True)
+
+
+def _generated_tags(
     blocks: list[Token], rows: _SourceRows,
-) -> Iterator[tuple[int, str | None]]:
-    """原文中不存在的块标签只提供边界。表格的每一格都是独立的父元素。"""
-    ends: list[int] = []
+) -> Iterator[GeneratedTag]:
+    """块和行内标签仅产生事件。代码、图注、转义和未配对标记没有外层事件。"""
+    ends: list[GeneratedTag] = []
     cell = False
     for block in blocks:
         if block.hidden:
             continue
         if block.tag in ("td", "th"):
             cell = block.nesting == 1
-        elif cell and block.type == "inline" and block.content:
-            _, locate = rows.positions(block, True)
-            _, start = locate(0)
-            _, last = locate(len(block.content) - 1)
-            if start is not None and last is not None:
-                yield start, "td"
-                yield last + 1, None
+        elif block.type == "inline" and block.content:
+            yield from _inline_tags(block, rows, cell=cell)
         elif block.nesting == -1:
-            yield ends.pop(), None
+            yield ends.pop()
         elif block.map and block.nesting == 1:
             first, end = block.map
-            ends.append(rows.starts[end - 1] + len(rows.rows[end - 1]))
-            yield rows.starts[first], block.tag
+            stop = rows.starts[end - 1] + len(rows.rows[end - 1])
+            ends.append(GeneratedTag(stop, block.tag, closing=True))
+            yield GeneratedTag(rows.starts[first], block.tag)
         elif block.map and block.type in {"fence", "code_block", "math_flow", "hr"}:
             start = rows.starts[block.map[0]]
-            yield start, "hr" if block.type == "hr" else "pre"
-            yield start, None
+            tag = "hr" if block.type == "hr" else "pre"
+            yield GeneratedTag(start, tag)
+            yield GeneratedTag(start, tag, closing=True)
 
 
 class ReadingDocument(MarkdownDocument):
@@ -1564,7 +1605,7 @@ class ReadingDocument(MarkdownDocument):
         rows = _SourceRows(text)
         html = markdown_html(text, blocks=self.blocks)
         self.html = HiddenHTML(
-            html, blocks=_block_boundaries(self.blocks, rows) if "<" in html else (),
+            html, generated=_generated_tags(self.blocks, rows) if "<" in html else (),
         )
         self.hidden = self.html.ranges.copy()
         for token in self.blocks:

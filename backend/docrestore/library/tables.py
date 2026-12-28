@@ -253,7 +253,7 @@ class _Tags(HTMLScope):
 
     def handle_endtag(self, tag: str) -> None:
         # 通用可见性允许忽略孤立结束标签，物理定位不能把错配当作合法省略。
-        if tag in {"td", "th", "tr"} and tag not in self.stack:
+        if tag in {"td", "th", "tr"} and not self.is_open(tag):
             raise AmbiguousTable
         super().handle_endtag(tag)
 

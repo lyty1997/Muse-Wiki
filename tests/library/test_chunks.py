@@ -571,6 +571,72 @@ async def test_unavailable_image_still_owns_its_alt_and_hidden_text(
         assert "anchor_id" not in node
 
 
+@pytest.mark.parametrize(("prefix", "tag", "end"), [
+    ("前<ul>", "li", "</ul>"),
+    ("<table><caption>表一\n\n标题</caption><tr>", "td", "</tr></table>"),
+])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("reference", [False, True])
+async def test_mixed_scope_from_preview_to_fixed_anchors_and_chunks(
+    tmp_path: Path, library_app: FastAPI, desk: AsyncClient, store: Store,
+    owner: Principal, prefix: str, tag: str, end: str, *,
+    explicit: bool, reference: bool,
+) -> None:
+    fx = fixture_task(tmp_path)
+    library_app.state.task_manager = fx.manager
+    name, asset = "images/a.png", figure(4, 1)
+    (fx.sample.result.parent / name).write_bytes(asset)
+    secret, label = new_id(), "图　例"
+    target = f"[{label}]" if reference else f"({name})"
+    close = f"</{tag}>" if explicit else ""
+    image = f'<img src="{name}" alt="保留">'
+    text = (f"{prefix}<{tag} hidden>{secret}\n\n{secret}![内]{target}\n\n"
+            f"# {secret}\n\n{close}<{tag}>可见😀{image}{close}{end}\n\n# 后章\n\n尾")
+    if reference:
+        text = "\ufeff" + (text + f"\n\n[{label}]: {name}").replace("\n", "\r\n")
+    data = text.encode()
+    assert await fx.manager.update_result_markdown(fx.task.task_id, 0, text) is None
+    preview = await prepare(desk, fx.request().model_dump())
+    unit, = preview["units"]
+    assert unit["text"].encode() == data
+    assert unit["hidden_ranges"][0] == {
+        "start": data.index(f"<{tag} hidden>".encode()),
+        "end": data.index(f"<{tag}>可见".encode()),
+    }
+    original, = unit["image_alts"]
+    assert original["asset_id"]
+    saved = await admit(desk, store, preview)
+    page = await read(desk, saved)
+    blocks = page["blocks"]
+    for block in blocks:
+        span = block["span"]
+        assert data[span["start"]:span["end"]].decode() == block["text"]
+    fixed, = [node for b in blocks for node in b.get("image_nodes", [])]
+    assert fixed["anchor_id"]
+    # 跨段 HTML 表作为一块保存，列表中相同的原文则有独立标题块。
+    hidden_heading = next(b for b in blocks if f"# {secret}" in b["text"])
+    chapter = await read(desk, saved, around=hidden_heading["block_id"], limit="1")
+    assert chapter["chapters"] == []
+    last = await read(desk, saved, around=blocks[-1]["block_id"], limit="1")
+    assert [c["title"] for c in last["chapters"]] == ["# 后章"]
+    manifest = build(store, owner, saved)
+    await verify(desk, saved, manifest)
+    body = "".join(c.text for c in manifest.chunks)
+    assert secret not in body
+    assert name not in body
+    assert all(t in body for t in ("可见😀", "后章", "尾"))
+    found, = manifest.figures
+    assert found.attachment
+    assert found.caption == "保留"
+    actual = await desk.get(
+        f"{url(saved)}/assets/{found.attachment}", params={"role": "attachment"},
+    )
+    assert actual.content == asset
+    for node in (original, fixed):
+        assert (node["start"], node["end"]) == (found.start, found.end)
+        assert data[found.start:found.end].decode() == image
+
+
 @pytest.mark.parametrize(("parent", "tag", "end"), [
     ("<ul>", "li", "</ul>"),
     ("<table><tr>", "td", "</tr></table>"),

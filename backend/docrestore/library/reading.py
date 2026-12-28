@@ -10,15 +10,12 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from markdown_it import MarkdownIt
-from markdown_it.rules_block import StateBlock
-from markdown_it.rules_block.table import getLine, table as parse_table
 from markdown_it.token import Token
 from pydantic import JsonValue
 
 from docrestore.output.markdown_refs import (
-    FOOTNOTE_LABEL, MATH_PATTERN, configure_markdown, html_example_ranges,
-    image_locations, inline_text_ranges, rendered_tables,
+    FOOTNOTE_LABEL, MATH_PATTERN, MarkdownDocument, html_example_ranges,
+    inline_text_ranges, placed_images, rendered_tables,
 )
 
 from .candidate import Candidate, Format, Unit
@@ -28,21 +25,6 @@ from .store import Store
 from .tables import AmbiguousTable, html_table, markdown_table
 
 
-def _table_with_rows(state: StateBlock, start: int, end: int, silent: bool) -> bool:
-    """在列表、引用的缩进信息被还原前，记录解析器实际使用的每一行。"""
-    first = len(state.tokens)
-    matched = parse_table(state, start, end, silent)
-    if matched and not silent:
-        for token in state.tokens[first:]:
-            if token.type == "tr_open" and token.map:
-                token.meta["source_row"] = getLine(state, token.map[0])
-    return matched
-
-
-_MARKDOWN = configure_markdown(
-    MarkdownIt("commonmark", {"inline_definitions": True}).enable("table"),
-)
-_MARKDOWN.block.ruler.at("table", _table_with_rows, {"alt": ["paragraph", "reference"]})
 _INLINE = re.compile(
     MATH_PATTERN + rb"|(?P<note>" + FOOTNOTE_LABEL + rb")|\\[\s\S]|\$\$"
 )
@@ -130,7 +112,7 @@ def _html_parts(
     """表与表之间、末张表之后的正文可能共享一个 HTML 块，按实际剩余范围分类。"""
     first = token.map[0] if token.map else start
     # 解析器只从行首移除了容器标记；坐标始终取未经剥离的原文。
-    content = token.content.split("\n")
+    content = token.meta.get("source_content", token.content).split("\n")
 
     def remainder(end: int) -> Part:
         span = lines.rows(start, end)
@@ -160,9 +142,9 @@ def _html_parts(
         yield remainder(stop)
 
 
-def _markdown_parts(text: str, lines: Lines, env: dict[str, object]) -> Iterator[Part]:
-    tokens = _MARKDOWN.parse(text, env)
-    tables = _html_ranges(text, lines)
+def _markdown_parts(document: MarkdownDocument, lines: Lines) -> Iterator[Part]:
+    tokens = document.blocks
+    tables = _html_ranges(document.text, lines)
     first = 0
     for index, token in enumerate(tokens):
         # 容器本身与子节点行范围重叠。按叶块消费原文，表格仍一次消费整张表。
@@ -192,8 +174,10 @@ def _markdown_parts(text: str, lines: Lines, env: dict[str, object]) -> Iterator
     yield from _unmapped(lines, first, len(lines.starts))
 
 
-def _parts(lines: Lines, fmt: Format, env: dict[str, object]) -> Iterator[Part]:
-    if fmt in ("code", "txt"):
+def _parts(
+    lines: Lines, fmt: Format, document: MarkdownDocument | None,
+) -> Iterator[Part]:
+    if document is None:
         for i, start in enumerate(lines.starts):
             if start == len(lines.data) and i:
                 break
@@ -201,10 +185,10 @@ def _parts(lines: Lines, fmt: Format, env: dict[str, object]) -> Iterator[Part]:
             if fmt == "code" or lines.read(span).strip():
                 yield Part(span, "code_line" if fmt == "code" else "text")
         return
-    text = lines.data.decode()
+    text = document.text
     examples = _source_spans(text, lines, html_example_ranges(text, tables=False))
     example = next(examples, None)
-    for part in _markdown_parts(text, lines, env):
+    for part in _markdown_parts(document, lines):
         span = part.span
         while example and example.end <= span.start:
             example = next(examples, None)
@@ -245,9 +229,11 @@ def _page_ranges(lines: Lines, pages: JsonValue) -> list[Anchor]:
 class Mapping:
     """已核过同版的证据按区间相交。不能据有框推断另有可供校对的文字。"""
 
-    def __init__(self, unit: Unit, lines: Lines) -> None:
+    def __init__(
+        self, unit: Unit, lines: Lines, document: MarkdownDocument | None,
+    ) -> None:
         self.lines = lines
-        self.env: dict[str, object] = {}
+        self.env: dict[str, object] = dict(document.env) if document else {}
         self.by_line: dict[int, list[Anchor]] = {}
         self.image_starts: list[int] = []
         self.images: list[tuple[int, str]] = []
@@ -255,9 +241,10 @@ class Mapping:
         self.ends: list[int] = []
         attachments = {a.name for a in unit.assets if a.ref.role == "attachment"}
         if attachments:
-            text = lines.data.decode()
+            text = document.text if document else lines.data.decode()
+            tokens = document.blocks if document else None
             cursor = offset = 0
-            for index, start, path, _ in image_locations(text):
+            for index, start, _, path, _ in placed_images(text, blocks=tokens):
                 if (path in attachments and index is not None and start is not None
                         and start >= cursor and index < len(lines.starts)):
                     offset += len(text[cursor:start].encode())
@@ -358,10 +345,11 @@ def parse_reading(
     budget = budget or ReadingBudget()
     budget.take_lines(data)
     lines = Lines(data)
-    mapping = Mapping(unit, lines)
+    document = None if fmt in ("code", "txt") else MarkdownDocument(data.decode())
+    mapping = Mapping(unit, lines, document)
     headings: list[tuple[int, int]] = []
     blocks: list[Block] = []
-    for i, part in enumerate(_parts(lines, fmt, mapping.env)):
+    for i, part in enumerate(_parts(lines, fmt, document)):
         budget.blocks -= 1
         budget.check()
         if part.level:

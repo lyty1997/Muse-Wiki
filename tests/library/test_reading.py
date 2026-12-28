@@ -183,6 +183,266 @@ def test_implicit_hidden_list_survives_nested_markdown_blocks() -> None:
     ]
 
 
+@pytest.mark.parametrize(("prefix", "tag", "nested", "end"), [
+    ("前<ul>", "li", "<ol><li>内</ol>", "</ul>"),
+    ("前<dl><dt>条目", "dd", "<dl><dt>内<dd>层</dl>", "</dl>"),
+    ("前<table><tr>", "td", "<table><tr><td>内</table>", "</table>"),
+    ("<table><caption>表一\n\n标题</caption><tr>", "td", "", "</table>"),
+    ("<table><tr><td>表一\n\n标题</td>", "th", "", "</table>"),
+    ("<ul><li>一\n\n标题", "li", "", "</ul>"),
+])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("container", ["", "> ", "- "])
+def test_generated_paragraph_cannot_close_a_new_native_scope(
+    prefix: str, tag: str, nested: str, end: str, container: str, *, explicit: bool,
+) -> None:
+    """原段落被 HTML 结束，后开的同级作用域须保留到原生结束位置。"""
+    lead = "\ufeff" + container
+    continuation = "  " if container == "- " else container
+    hidden = f"<{tag} hidden>首😀\n\n隐![内][图　例]\n\n{nested}"
+    if explicit:
+        hidden += f"</{tag}>"
+    shown = f'<{tag}>外<img src="images/a.png" alt="外">{end}'
+    text = lead + (prefix + hidden + shown).replace("\n", "\r\n" + continuation)
+    text += "\r\n\r\n[图　例]: images/a.png"
+    raw = text.encode()
+    images, spans = reading_markup(text)
+    assert [i.visible for row in images.values() for i in row] == [False, True]
+    assert [i.path for row in images.values() for i in row] == ["images/a.png"] * 2
+    assert spans[0] == (
+        raw.index(f"<{tag} hidden>".encode()), raw.index(f"<{tag}>外".encode()),
+    )
+    assert raw[spans[-1][0]:spans[-1][1]].decode() == "[图　例]: images/a.png"
+
+
+@pytest.mark.parametrize(("prefix", "tag", "visible"), [
+    ("前", "span", True), ("", "span", False),
+    ("前", "p", True), ("", "p", True),
+    ("前", "div", False), ("", "div", False),
+])
+def test_generated_paragraph_owns_only_its_actual_children(
+    prefix: str, tag: str, *, visible: bool,
+) -> None:
+    # 行内 span 随所在段落结束。自成 HTML 块的 span 没有这个父段落。
+    text = (f"{prefix}<{tag} hidden>\n甲\n\n乙 ![中](images/a.png)\n\n"
+            f"</{tag}>\n\n丙\n\n尾 ![外](images/a.png)")
+    images, hidden = reading_markup(text)
+    assert [i.visible for row in images.values() for i in row] == [visible, True]
+    assert len(hidden) == 1
+    start, end = hidden[0]
+    clipped = text.encode()[start:end].decode()
+    assert "甲" in clipped
+    assert "丙" not in clipped
+    assert ("乙" not in clipped) == visible
+
+
+@pytest.mark.parametrize("tag", [
+    "a", "b", "big", "code", "em", "font", "i", "nobr",
+    "s", "small", "strike", "strong", "tt", "u",
+])
+@pytest.mark.parametrize("attribute", ["hidden", 'style="opacity:0"'])
+def test_format_is_active_across_generated_blocks(tag: str, attribute: str) -> None:
+    first = f"<{tag} {attribute}>"
+    inner = "![内](images/a.png)"
+    hidden = f"{first}甲😀\r\n\r\n# 不展示\r\n\r\n密{inner}</{tag}>"
+    text = f"前{hidden}乙![外](images/a.png)"
+    images, spans = reading_markup(text)
+    assert [i.visible for row in images.values() for i in row] == [False, True]
+    assert spans == [(len("前".encode()), len(("前" + hidden).encode()))]
+    blocks = tuple((str(b.ordinal), b) for b in parse(text).blocks)
+    builder = _Builder()
+    builder.add(Document("u", "n", "markdown", blocks, {}, frozenset()), text.encode())
+    assert [f.caption for f in builder.figures] == ["外"]
+    assert [part.text for c in builder.chunks for part in c.parts] == ["前", "乙"]
+
+
+@pytest.mark.parametrize(("prefix", "suffix"), [
+    ("前", ""), ("前<ul><li>", "\n\n</ul>"), ("前<table><tr><td>", "\n\n</table>"),
+])
+def test_generated_end_closes_a_native_paragraph_in_scope(
+    prefix: str, suffix: str,
+) -> None:
+    image = '<img src="images/a.png" alt="内">'
+    for close in ("", "</p>"):
+        hidden = "<p hidden>甲" + close
+        text = f"{prefix}{hidden}\n\n{image}\n乙{suffix}\n\n尾![外](images/a.png)"
+        images, spans = reading_markup(text)
+        assert [i.visible for row in images.values() for i in row] == [True, True]
+        assert spans == [(len(prefix.encode()), len((prefix + hidden).encode()))]
+
+
+@pytest.mark.parametrize(("start", "end"), [
+    ("<caption>", "</caption><tr><td>"), ("<tr><td>", "<td>"),
+    ("<tr><th>", "</tr><tr><td>"),
+])
+def test_active_format_stops_at_table_boundaries(start: str, end: str) -> None:
+    first = "<strong hidden>秘密\n\n![内](images/a.png)\n\n"
+    text = f'<table>{start}{first}{end}乙<img alt="外" src="images/a.png"></table>'
+    images, spans = reading_markup(text)
+    assert [i.visible for row in images.values() for i in row] == [False, True]
+    left, right = spans[0]
+    assert text.encode()[left:right].decode() == first
+
+
+@pytest.mark.parametrize(("tag", "mark"), [
+    ("strong", "**"), ("strong", "__"), ("em", "*"), ("em", "_"),
+    ("del", "~"), ("del", "~~"), ("s", "~~"),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("prefix", ["\ufeff# ", "> ", "| 列 |\r\n| --- |\r\n| "])
+def test_interleaved_inline_tags_and_captions(
+    tag: str, mark: str, prefix: str, *, reverse: bool,
+) -> None:
+    """真实行内配对决定可见性。GFM 的 del 与仍属活动格式的 s 不同名。"""
+    if reverse:
+        body = f"{mark}甲<{tag} hidden>乙{mark} 丙{{}}</{tag}>丁"
+        alt = "甲 丙丁" if tag != "s" else "甲丁"
+    else:
+        body = f"甲<{tag} hidden>乙 {mark}丙</{tag}>丁{{}} 戊{mark} 己"
+        alt = "甲 己" if tag != "s" else "甲丁 戊 己"
+    inner = "![格](images/a.png)"
+    first = body.format(inner)
+    outer = f"![{body.format('')}](images/a.png)"
+    text = prefix + "😀 " + first + " " + outer + (" |" if "|" in prefix else "")
+    images, spans = reading_markup(text)
+    left, right = spans[0]
+    raw = text.encode()
+    assert left == raw.index(f"<{tag} hidden>".encode())
+    show_inner = reverse != (tag == "s")
+    assert (inner not in raw[left:right].decode()) == show_inner
+    inside, outside = [i for row in images.values() for i in row]
+    assert [inside.visible, outside.visible] == [show_inner, True]
+    assert raw[inside.start:inside.end].decode() == inner
+    assert raw[outside.start:outside.end].decode() == outer
+    assert outside.display_alt == alt
+    blocks = tuple((str(b.ordinal), b) for b in parse(text).blocks)
+    builder = _Builder()
+    builder.add(Document("u", "n", "markdown", blocks, {}, frozenset()), raw)
+    captions = ["格", alt] if show_inner else [alt]
+    assert [f.caption for f in builder.figures] == captions
+    content = "".join(c.text for c in builder.chunks)
+    for char in "甲乙丙丁戊己":
+        assert (char in content) == (char in alt)
+
+
+@pytest.mark.parametrize("link", [
+    "[乙](/u)", "[乙][图　例]", "<https://example.org>",
+])
+@pytest.mark.parametrize("gap", ["", "\r\n\r\n"])
+def test_interleaved_anchor_closes_on_generated_link(link: str, gap: str) -> None:
+    hidden = f"<a hidden>甲{gap}"
+    first = f"前{hidden}"
+    text = first + link + "![格](images/a.png)</a>丙\n\n[图　例]: /u"
+    images, spans = reading_markup(text)
+    assert spans[0] == (len("前".encode()), len(first.encode()))
+    assert [i.visible for row in images.values() for i in row] == [True]
+
+
+@pytest.mark.parametrize("value", [
+    "https://example.org", "HTTP://例.测试/a", "www.example.org", "a+b@example.org",
+    "https&#58;//example.org", r"a\@example.org", "https://localhost",
+])
+@pytest.mark.parametrize("gap", [" ", "\r\n\r\n"])
+def test_literal_links_belong_to_prose_only(value: str, gap: str) -> None:
+    prefix = "\ufeff前<a hidden>甲" + gap + r"乙 &amp; \* "
+    label = "首<a hidden>甲 " + value + " 丙</a>末"
+    suffix = f" 丙![{label}](images/a.png)</a>丁"
+    text = prefix + value + suffix
+    images, spans = reading_markup(text)
+    assert spans == [(len("\ufeff前".encode()), len(prefix.encode()))]
+    only, = [i for row in images.values() for i in row]
+    assert only.visible
+    assert only.display_alt == "首末"
+    assert text.encode()[only.start:only.end].decode() == f"![{label}](images/a.png)"
+
+
+@pytest.mark.parametrize("value", [
+    "example.org", "ftp://example.org", "a@org", "a@org.1", "a@org.x_",
+    "https&#58;//localhost", "文https&#58;//example.org", "文a&#64;example.org",
+    r"https\://localhost", r"文a\@example.org",
+    "https://ab_cd.org", "/a@x.org", "xhttps://example.org",
+    '<span title="https://example.org">文</span>', "\x60www.example.org\x60",
+    "$https://example.org$", r"\[https://example.org\]",
+])
+def test_literal_link_lookalike_cannot_reveal_hidden_image(value: str) -> None:
+    hidden = f"<a hidden>甲 {value} 丙![格](images/a.png)</a>"
+    text = "前" + hidden + "丁![尾](images/a.png)"
+    images, spans = reading_markup(text)
+    assert spans == [(len("前".encode()), len(("前" + hidden).encode()))]
+    assert [i.visible for row in images.values() for i in row] == [False, True]
+
+
+@pytest.mark.parametrize("link", ["https://localhost", "https://例.测试", "www.test"])
+@pytest.mark.parametrize("previous", ["甲www.example.org", "甲www.test 乙www.test"])
+def test_literal_link_after_a_non_link_in_the_same_text(
+    previous: str, link: str,
+) -> None:
+    prefix = f"前<a hidden>{previous} "
+    text = prefix + link + " 丙![内](images/a.png)</a>丁![外](images/a.png)"
+    images, spans = reading_markup(text)
+    assert spans == [(len("前".encode()), len(prefix.encode()))]
+    assert [i.visible for row in images.values() for i in row] == [True, True]
+
+
+@pytest.mark.parametrize(("value", "visible"), [
+    ("[https://localhost]", False), ("[https://例.测试]", False),
+    ("[https://localhost", False), ("![https://localhost]", False),
+    ("[x [y] https://localhost]", False), (r"[x\] https://localhost]", False),
+    ("[文a@example.org]", False), ("[a@example.org]", True),
+    ("[https://example.org]", True), ("[www.example.org]", True),
+    ("文a@example.org", True), ("[x] https://localhost", True),
+    (r"\[ https://localhost", True), ("`[` https://localhost", True),
+    ('<span title="[">文</span> https://localhost', True),
+])
+def test_literal_link_context_and_visibility(value: str, *, visible: bool) -> None:
+    text = f"前<a hidden>甲 {value} 丙![内](images/a.png)</a>丁![外](images/a.png)"
+    images, spans = reading_markup(text)
+    assert [i.visible for row in images.values() for i in row] == [visible, True]
+    raw = text.encode()
+    hidden = "".join(raw[a:b].decode() for a, b in spans)
+    assert "甲" in hidden
+    assert "丁" not in hidden
+    assert ("丙" not in hidden) == visible
+    blocks = tuple((str(b.ordinal), b) for b in parse(text).blocks)
+    builder = _Builder()
+    builder.add(Document("u", "n", "markdown", blocks, {}, frozenset()), raw)
+    content = "".join(c.text for c in builder.chunks)
+    assert "甲" not in content
+    assert "丁" in content
+    assert ("丙" in content) == visible
+    assert [f.caption for f in builder.figures] == (["内", "外"] if visible else ["外"])
+
+
+def test_literal_link_consumes_path_before_image_recognition() -> None:
+    text = "https://example.org![内](images/a.png) ![外](images/a.png)"
+    images, spans = reading_markup(text)
+    assert not spans
+    assert [i.display_alt for row in images.values() for i in row] == ["外"]
+
+
+@pytest.mark.parametrize("tag", ["strong", "a", "code"])
+@pytest.mark.parametrize(("prefix", "ending", "visible"), [
+    ("", "", True), ("\n", "", False), ("\r\n\r\n", "", False),
+    ("<div>", "</div>", True), ("<div>文", "</div>", False),
+    ("<div>文</div>", "", True),
+])
+def test_active_format_reconstruction_around_table(
+    tag: str, prefix: str, ending: str, *, visible: bool,
+) -> None:
+    table = ('<table><caption>乙<img alt="格" src="images/a.png"></caption>'
+             '<tr><td>丙</td></tr></table>')
+    text = (f'前<{tag} hidden>甲{prefix}{table}{ending}戊</{tag}>己'
+            '<img alt="尾" src="images/a.png">')
+    images, spans = reading_markup(text)
+    assert [i.visible for row in images.values() for i in row] == [visible, True]
+    raw = text.encode()
+    clipped = "".join(raw[a:b].decode() for a, b in spans)
+    assert "甲" in clipped
+    assert "戊" in clipped
+    assert "己" not in clipped
+    assert ("乙" not in clipped) == ("丙" not in clipped) == visible
+
+
 def test_isolated_document_visibility_and_references_under_contention() -> None:
     """相同标签、不同目标和隐藏状态交替处理，同时检查完整文档和 C1 的位置。"""
     ordinary = "[ref]: images/a.png"

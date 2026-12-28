@@ -37,9 +37,9 @@ class _VisibleProse(HTMLScope):
 
     @property
     def in_table_record(self) -> bool:
-        return "table" in self.stack and (
-            "caption" in self.stack
-            or ("tr" in self.stack and ("td" in self.stack or "th" in self.stack))
+        return self.is_open("table") and (
+            self.is_open("caption")
+            or (self.is_open("tr") and (self.is_open("td") or self.is_open("th")))
         )
 
     def opened(self, tag: str, _attrs: list[tuple[str, str | None]], /) -> None:
@@ -143,7 +143,7 @@ def _sections(
         if (token.type != "heading_open" or (h2_only and token.tag != "h2")
                 or token.map is None
                 or tokens[index + 1].type != "inline"
-                or parser.hidden or "table" in parser.stack):
+                or parser.hidden or parser.is_open("table")):
             continue
         title = document.text_of(tokens[index + 1])
         if not title or (titles is not None and title not in titles):
@@ -228,9 +228,9 @@ class _ReadingOrder(_VisibleProse):
                 parser.records.append((section, "/task", parser.text()))
         parser.close()
         # 截断的识别稿也要提交整张表，包括末格及其图片。
-        while "table" in parser.stack:
+        while parser.is_open("table"):
             parser.handle_endtag("table")
-        parser.finish_optional(0)
+        parser.finish_optional()
         return parser.records
 
 
