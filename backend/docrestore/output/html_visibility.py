@@ -137,13 +137,25 @@ class GeneratedTag:
     inline: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class Exclusion:
+    """使一段文字不能充当正文的打开事件。可选结束标签不改变它的身份。"""
+
+    tag: str
+    attributes: tuple[tuple[str, str], ...]
+
+
 @dataclass(slots=True, eq=False)
 class _Element:
     """一次真实或生成的打开事件。同名同深度再次进入也不能复用身份。"""
 
     tag: str
     index: int
-    hides: bool = False
+    exclusion: Exclusion | None = None
+
+    @property
+    def hides(self) -> bool:
+        return self.exclusion is not None
 
 
 class HTMLScope(HTMLParser):
@@ -167,6 +179,15 @@ class HTMLScope(HTMLParser):
 
     def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
         return hidden_element(tag, attributes)
+
+    def exclusions(self) -> tuple[Exclusion, ...]:
+        """从仍然生效的结构和格式读取排除依据，不含已经暂停的格式。"""
+        if not self.hidden:
+            return ()
+        return tuple(
+            node.exclusion for scope in (self._elements, self._formatting)
+            for node in scope if node.exclusion is not None
+        )
 
     def _end_paragraph(self, *, explicit: bool) -> None:
         """段尾只关闭当前作用域内的 p。能穿过行内子节点，不能越过按钮或表格。"""
@@ -223,9 +244,13 @@ class HTMLScope(HTMLParser):
             group = _IMPLIED_GROUP[tag]
             self._elements.append(_Element(group, len(self._elements)))
             self.opened(group, [])
-        node = _Element(
-            tag, len(self._elements), self.hidden_tag(tag, dict(reversed(attrs))),
-        )
+        exclusion = None
+        attributes = dict(reversed(attrs))
+        if self.hidden_tag(tag, attributes):
+            # 浏览器保留首次声明，省略值等同空字符串。比较记录时不依赖属性顺序。
+            effective = tuple(sorted((k, v or "") for k, v in attributes.items()))
+            exclusion = Exclusion(tag, effective)
+        node = _Element(tag, len(self._elements), exclusion)
         if tag == "table":
             self._pause_pending(node)
         elif tag not in _P_BOUNDARIES and tag not in _TABLE_CONTENT:

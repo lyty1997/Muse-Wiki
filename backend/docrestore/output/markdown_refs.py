@@ -1481,6 +1481,48 @@ def _record_image(
 _PARSER.add_render_rule("image", _record_image)
 
 
+class RecordText(HTMLScope):
+    """按完整渲染事件读取章节和正文。表内文字不能冒充独立段落。"""
+
+    headings = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    @property
+    def in_table_record(self) -> bool:
+        return self.is_open("table") and (
+            self.is_open("caption")
+            or (self.is_open("tr") and (self.is_open("td") or self.is_open("th")))
+        )
+
+    def opened(self, tag: str, attrs: list[tuple[str, str | None]], /) -> None:
+        if tag in self.headings or tag == "p":
+            self.parts.clear()
+        elif tag == "br":
+            self._text(" ")
+        elif tag == "img" and any(self.is_open(h) for h in self.headings):
+            self._text(html_image_attributes(attrs).get("alt") or "")
+
+    def hidden_tag(self, tag: str, attributes: dict[str, str | None]) -> bool:
+        return (
+            tag in {"iframe", "textarea"} or super().hidden_tag(tag, attributes)
+            or (tag == "details" and "open" not in attributes)
+        )
+
+    def handle_data(self, data: str) -> None:
+        super().handle_data(data)
+        self._text(data)
+
+    def _text(self, data: str) -> None:
+        if not self.hidden and not self.in_table_record:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return " ".join("".join(self.parts).split())
+
+
 class MarkdownDocument:
     """每份原稿拥有自己的定义环境和令牌。各投影不得从已解码文字重猜语法。"""
 
@@ -1518,13 +1560,22 @@ class MarkdownDocument:
         nodes = self.blocks if block is None else [block]
         return self._render([b for b in nodes if b.type != "definition"])
 
-    def text_of(self, block: Token) -> str:
-        return _rendered_text(self.render(block))
-
-    @staticmethod
-    def render_inline(text: str) -> str:
-        """无外部定义的独立字段也沿用同一套行内语法。"""
-        return cast(str, _PARSER.renderInline(text))
+    def visible_headings(self) -> Iterator[tuple[int, int, str]]:
+        """标题须在原有活动格式内读完。仅查看开启标签无法区分可见前后缀。"""
+        if not any(b.type == "heading_open" for b in self.blocks):
+            return
+        examples = html_example_rows(self.text)
+        parser = RecordText()
+        for index, token in enumerate(self.blocks):
+            parser.feed(self.render(token))
+            if not index or token.type != "inline":
+                continue
+            opening = self.blocks[index - 1]
+            if (opening.type == "heading_open" and opening.map
+                    and opening.map[0] not in examples and not parser.is_open("table")
+                    and (title := parser.text())):
+                yield opening.map[0], int(opening.tag[1:]), title
+        parser.close()
 
 
 def _body_runs(block: Token) -> Iterator[tuple[int, int]]:

@@ -3517,6 +3517,84 @@ async def test_merged_table_survives_final_refine(
     assert not list((tmp_path / "cache").rglob("final_*.json"))
 
 
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(("source", "result", "accepted"), [
+    ("前\n\n密![内](images/a.png)尾![外](images/a.png)",
+     "前<strong hidden>甲\n\n密![内](images/a.png)</strong>尾![外](images/a.png)",
+     False),
+    ("前<a>甲 [https://localhost] 丙![内](images/a.png)</a>丁![外](images/a.png)",
+     "前<a hidden>甲 [https://localhost] 丙![内](images/a.png)</a>"
+     "丁![外](images/a.png)",
+     False),
+    ("前<a hidden>甲www.example.org https://localhost 丙![内](images/a.png)</a>丁",
+     "前<a hidden>甲www.example.org https://localhost 丙</a>丁", False),
+    ("Name: 1\nName: 2", "Name: 1<span hidden>\nName: 2</span>", False),
+    ("读数 `1`\n\n读数 `2`", "读数 `1`\n\n读数 `3`", False),
+    ("读数 `1`![图](images/a.png)`11`", "读数 `11`![图](images/a.png)`1`", False),
+    ("读数 `1`![图](images/a.png)`11`",
+     "**读数** <code>1</code>![图](images/a.png)`11`", True),
+    ("第一站<span hidden>X</span>\n\n第二站<span hidden>Y</span>",
+     "第二站<span hidden>X</span>\n\n第一站<span hidden>Y</span>", False),
+    ("前<span hidden class=x>密</span>后", "前<span class=x hidden=''>密</span>后",
+     True),
+    ("## 批次\n\nName: 1\n\n## 批次\n\nName: 2",
+     "## 批次\n\nName: 1\n\n## <span hidden>批次</span>\n\nName: 2", False),
+    ("## 批次\n\nName: 1\n\n## 批次\n\nName: 2",
+     "## 批次\n\nName: 1\n\n### 批次<span hidden>注</span>\n\nName: 2", True),
+    ('前<p hidden>甲\n\n<img src="images/a.png">\n乙\n\n尾',
+     '**前**<p hidden>甲</p>\n\n<img src="images/a.png">\n乙\n\n尾', True),
+])
+async def test_record_scope_survives_cached_and_fresh_refinement(
+    tmp_path: Path, *, private: bool, cached: bool, source: str, result: str,
+    accepted: bool,
+) -> None:
+    """从同一来源校验精修响应和旧缓存。拒绝时返回原稿、发出警告并移除错误缓存。"""
+    await _verify_record_refinement(
+        tmp_path, source, result, private=private, cached=cached, accepted=accepted,
+    )
+
+
+async def _verify_record_refinement(
+    tmp_path: Path, source: str, result: str, *, private: bool, cached: bool,
+    accepted: bool,
+) -> None:
+    config = LLMConfig(model="stub", enable_final_refine=True, final_refine_min_chars=1)
+    pipeline = Pipeline(PipelineConfig(llm=config))
+    cache = LLMCache(tmp_path / "cache", enabled=cached)
+    reply = RefinedResult(markdown=result)
+    if cached:
+        cache.put_final(
+            model=config.model, api_base=config.api_base, markdown=source, result=reply,
+        )
+    refiner = AsyncMock()
+    refiner.final_refine = AsyncMock(return_value=reply)
+    guard = PIIGuard(PIIConfig(enable=True, ner_backend="none")) if private else None
+    policy = CloudEgressPolicy(guard=guard, pii_enabled=private, document_mode=True)
+    with egress_scope(policy):
+        final, truncated = await pipeline._final_refine(
+            refiner, MergedDocument(markdown=source), tmp_path, _report, cache, config,
+            page_names={"page"},
+        )
+    assert not truncated
+    assert refiner.final_refine.await_count == int(not cached)
+    assert final.markdown == (result if accepted else source)
+    assert policy.record_preservation_failed is not accepted
+    retained = list((tmp_path / "cache").rglob("final_*.json"))
+    assert bool(retained) == (accepted and cached)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_record_scope_final_keeps_spaces_between_readings(
+    tmp_path: Path, *, cached: bool,
+) -> None:
+    await _verify_record_refinement(
+        tmp_path, "读数 12 <span hidden>密</span>34 mg",
+        "读数 12<span hidden>密</span>34 mg",
+        private=True, cached=cached, accepted=False,
+    )
+
+
 @pytest.mark.parametrize("drop", [False, True])
 async def test_final_refine_compares_complete_table_across_page_chunks(
     tmp_path: Path, *, drop: bool,

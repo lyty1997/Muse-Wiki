@@ -166,16 +166,10 @@ def h2_title_counts(markdown: str) -> Counter[str]:
 
 def rendered_heading_counts(markdown: str, *, level: int | None = None) -> Counter[str]:
     """统计真实标题文字；层级可变更，代码和 HTML 示例不计入。"""
-    document = MarkdownDocument(markdown)
-    tokens = document.blocks
-    examples = html_example_rows(markdown)
     return Counter(
-        _normalize_title(document.text_of(tokens[i + 1]))
-        for i, token in enumerate(tokens[:-1])
-        if token.type == "heading_open" and token.tag.startswith("h")
-        and token.map and token.map[0] not in examples
-        and (level is None or token.tag == f"h{level}")
-        and tokens[i + 1].type == "inline"
+        _normalize_title(title)
+        for _, depth, title in MarkdownDocument(markdown).visible_headings()
+        if level is None or level == depth
     )
 
 
