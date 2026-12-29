@@ -32,7 +32,7 @@ from .admit_support import Json, admit, read, url
 from .conftest import make_app, make_desk
 from .local_ocr_acceptance import SAMPLES, Sample, check_revision
 from .mixed_support import (
-    MIXED, UNESCAPED, USE, check_append, check_mixed_preview, check_mixed_reading,
+    PASSAGES, Passage, check_append, check_mixed_preview, check_mixed_reading,
     check_refinement,
 )
 from .restore_support import lose_primary, medium
@@ -48,11 +48,15 @@ _NEXT_ITEM = "<li>可见😀尾"
 
 
 class _BrokenRefiner(_RecordingRefiner):
+    def __init__(self, passage: Passage | None) -> None:
+        super().__init__()
+        self.passage = passage
+
     async def refine(self, text: str, context: RefineContext) -> RefinedResult:
         reply = await super().refine(text, context)
-        if USE in text:
-            # 只改变图注的转义，保留显隐顺序和目标作为对照。
-            reply.markdown = text.replace(USE, UNESCAPED)
+        if self.passage:
+            # 只改图注的转义或决定隐藏边界的标点，图片和目标均留在原位。
+            reply.markdown = text.replace(*self.passage.change)
             return reply
         reply.markdown = reply.markdown.replace(
             _PAIR, "<span hidden>![图例][x]</span> ![图例][y]",
@@ -70,9 +74,10 @@ def _paragraphs(boundary: str) -> tuple[str, str, str]:
             f"<ul><li hidden>隐藏备注{_RAW_IMAGE}",
             f"{_NEXT_ITEM}{_RAW_IMAGE}</li></ul>\n\n示例 {definition}", final,
         )
-    if boundary in {"visibility", "mixed"}:
+    if boundary == "visibility" or boundary in PASSAGES:
         return (
-            MIXED if boundary == "mixed" else visible + " " + _HIDDEN_IMAGE,
+            PASSAGES[boundary].markdown if boundary in PASSAGES
+            else visible + " " + _HIDDEN_IMAGE,
             f"[y]: images/0.png\n\n次页\n\n示例 {definition}", final,
         )
     if boundary == "spacing":
@@ -83,7 +88,7 @@ def _paragraphs(boundary: str) -> tuple[str, str, str]:
 
 async def _check(
     desk: AsyncClient, store: Store, owner: Principal, saved: Json, crop: bytes,
-    mixed: bytes | None = None,
+    mixed: tuple[bytes, Passage] | None = None,
 ) -> None:
     manifest = build(store, owner, saved)
     await verify(desk, saved, manifest)
@@ -92,7 +97,7 @@ async def _check(
     assert "隐藏备注" not in body
     assert "[x]: images/0.png" in body  # 围栏或行中示例必须保留
     if mixed is not None:
-        await check_mixed_reading(desk, saved, manifest, crop, mixed)
+        await check_mixed_reading(desk, saved, manifest, crop, *mixed)
         return
     image, = manifest.figures
     assert image.caption == "图例"
@@ -106,7 +111,7 @@ async def _check(
 @pytest.mark.usefixtures("stub_canvas_stages")
 @pytest.mark.parametrize("pdf", [True, False])
 @pytest.mark.parametrize("boundary", [
-    "fence", "spacing", "button", "visibility", "implicit", "mixed",
+    "fence", "spacing", "button", "visibility", "implicit", *PASSAGES,
 ])
 async def test_physical_page_to_revision(
     tmp_path: Path, desk: AsyncClient, store: Store, owner: Principal,
@@ -149,8 +154,11 @@ async def test_physical_page_to_revision(
     engine = MagicMock()
     engine.ocr = AsyncMock(side_effect=ocr)
     pipeline.set_ocr_engine(engine)
-    mutation = {"implicit": _NEXT_ITEM, "visibility": _PAIR, "mixed": USE}.get(boundary)
-    refiner = _BrokenRefiner() if mutation else _RecordingRefiner()
+    passage = PASSAGES.get(boundary)
+    mutation = passage.change[0] if passage else {
+        "implicit": _NEXT_ITEM, "visibility": _PAIR,
+    }.get(boundary)
+    refiner = _BrokenRefiner(passage) if mutation else _RecordingRefiner()
     pipeline.set_refiner(_as_refiner(refiner))
     db = TaskDatabase(str(tmp_path / "tasks.sqlite"))
     await db.initialize()
@@ -167,30 +175,29 @@ async def test_physical_page_to_revision(
             assert "pii_record_preservation_fallback" in codes
         md, slides = output / "document.md", output / "presentation.pptx"
         assert "复制代码" not in md.read_text("utf-8")
-        if boundary == "mixed":
-            check_refinement(md.read_text("utf-8"))
+        if passage:
+            check_refinement(md.read_text("utf-8"), passage)
         export_to_cache(PptxExporter(), md, output / "images", slides)
         embedded = [
             s.image.blob for p in Presentation(str(slides)).slides
             for s in p.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE
         ]
-        expected = {
+        expected = [crops[1], crops[2]] if passage else {
             "visibility": [crops[2], crops[1]], "implicit": crops[:2],
-            "mixed": [crops[1], crops[2]],
         }.get(boundary, [crops[2]])
         visible = crops[1] if boundary == "implicit" else crops[2]
         assert embedded == expected
         request = TaskInput(kind="task_result", task_id=task.task_id, result_index=0)
         stage = await prepare(desk, request.model_dump())
         assert_unadmitted(store)
-        original = md.read_bytes() if boundary == "mixed" else None
+        original = (md.read_bytes(), passage) if passage else None
         await _check_preview(desk, stage, boundary, visible, original)
         first = await admit(desk, store, stage)
         await _check(desk, store, owner, first, visible, original)
         updated = md.read_text("utf-8") + "\n修订补记\n"
         assert await manager.update_result_markdown(task.task_id, 0, updated) is None
         edit = await prepare(desk, request.model_dump())
-        revised = updated.encode() if boundary == "mixed" else None
+        revised = (updated.encode(), passage) if passage else None
         await _check_preview(desk, edit, boundary, visible, revised)
         second = await admit(desk, store, edit, first)
         await check_append(desk, first, second)
@@ -222,10 +229,11 @@ async def test_physical_page_to_revision(
 
 
 async def _check_preview(
-    desk: AsyncClient, stage: Json, boundary: str, visible: bytes, mixed: bytes | None,
+    desk: AsyncClient, stage: Json, boundary: str, visible: bytes,
+    mixed: tuple[bytes, Passage] | None,
 ) -> None:
     if mixed is not None:
-        await check_mixed_preview(desk, stage, visible, mixed)
+        await check_mixed_preview(desk, stage, visible, *mixed)
         return
     unit, = stage["units"]
     raw = unit["text"].encode()
@@ -257,10 +265,16 @@ async def _check_preview(
 
 
 @pytest.mark.usefixtures("stub_canvas_stages")
-@pytest.mark.parametrize("case", SAMPLES.values(), ids=SAMPLES.keys())
+@pytest.mark.parametrize(("case", "passage"), [
+    pytest.param(
+        sample, PASSAGES[variant], id=key if variant == "mixed" else f"{key}-{variant}",
+    )
+    for key, sample in SAMPLES.items()
+    for variant in ("mixed", "guarded" if sample.pdf else "encoded")
+])
 async def test_manual_crop_after_recognition(
     tmp_path: Path, desk: AsyncClient, store: Store, owner: Principal,
-    library_app: FastAPI, case: Sample,
+    library_app: FastAPI, case: Sample, passage: Passage,
 ) -> None:
     """普通门禁模拟表格识别，真实源页、裁图发布、读数及两版导出与模型专项共用。"""
     root = tmp_path / "inputs"
@@ -288,6 +302,6 @@ async def test_manual_crop_after_recognition(
         task = manager.create_task(str(root), str(output))
         await manager.run_task(task.task_id)
         assert_unadmitted(store)
-        await check_revision(task, case, desk, store, owner, manager, crop)
+        await check_revision(task, case, desk, store, owner, manager, crop, passage)
     finally:
         await manager.shutdown()

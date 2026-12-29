@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from httpx import AsyncClient
 
 from docrestore.library.chunks import Manifest
@@ -16,34 +18,69 @@ from .admit_support import Json, read, url
 CAPTION = "1~2 mg、3~4 mg"
 USE = r"![1\~2 mg、3\~4 mg][x]"
 UNESCAPED = f"![{CAPTION}][x]"
-HIDDEN = "<li hidden>隐藏备注\n\n泄漏![隐图][y]\n\n"
+_NOTE, _LEAK, _ALT = "隐藏备注", "泄漏", "隐图"
+HIDDEN = f"<li hidden>{_NOTE}\n\n{_LEAK}![{_ALT}][y]\n\n"
 CELL = "<td hidden>隐藏"
-MIXED = (
-    f"前<ul>{HIDDEN}<li>可见😀尾</li></ul>\n\n"
-    f"|读数|标签|\n|---|---|\n|甲|{USE}|"
-)
+_LEAD, _ITEM = "前", "可见😀尾"
+_COLUMNS, _ROW = ("读数", "标签"), "甲"
 
 
-def check_refinement(text: str) -> None:
+@dataclass(frozen=True)
+class Passage:
+    """在构造输入时划分预期隐藏区和可见原文。图位与后续定义不变。"""
+
+    hidden: str = ""
+    visible: str = ""
+    closing: str = ""
+    change: tuple[str, str] = (USE, UNESCAPED)
+
+    @property
+    def markdown(self) -> str:
+        cell = self.hidden + self.visible + USE + self.closing
+        return (
+            f"{_LEAD}<ul>{HIDDEN}<li>{_ITEM}</li></ul>\n\n"
+            f"|{'|'.join(_COLUMNS)}|\n|---|---|\n|{_ROW}|{cell}|"
+        )
+
+
+_START = "<a hidden>秘密甲 /a"
+_MAIL = "b@example.org"
+_RETRY = _START + "+"
+_REMOVE = (_RETRY, _START)
+PASSAGES = {
+    "mixed": Passage(),
+    "mail": Passage(_RETRY, _MAIL + " 丙", "</a>", _REMOVE),
+    "encoded": Passage(_RETRY, _MAIL.replace("@", "&#64;") + " 丙", "</a>", _REMOVE),
+    "guarded": Passage(_START + _MAIL + " 密</a>", " 丙", "", (_START, _RETRY)),
+}
+
+
+def check_refinement(text: str, passage: Passage) -> None:
     """单项消融，错误读数须拒绝，不能因包含隐藏段落就一律拒绝改写。"""
     assert text.count(USE) == 1
     assert text.count(HIDDEN) == 1
     equivalent = USE.replace(r"\~", "&#126;")
+    changes = {
+        (USE, UNESCAPED): False, (USE, equivalent): True,
+        (HIDDEN, HIDDEN + "</li>"): True, passage.change: False,
+    }
     for protected in (True, False):
-        for old, new, accept in (
-            (USE, UNESCAPED, False), (USE, equivalent, True),
-            (HIDDEN, HIDDEN + "</li>", True),
-        ):
+        for (old, new), accept in changes.items():
+            assert text.count(old) == 1
             changed = text.replace(old, new)
             result = _preserves_document(text, changed, None, protected=protected)
             assert result is accept
 
 
-def _expected(data: bytes) -> tuple[list[tuple[int, int]], str]:
+def _expected(data: bytes, passage: Passage) -> tuple[list[tuple[int, int]], str]:
     """从交付的原文定位预标片段。行中 [x] 示例不能代替单独一行的定义。"""
-    assert data.count(MIXED.encode()) == 1
+    assert data.count(passage.markdown.encode()) == 1
     hidden = []
-    for literal in (CELL, HIDDEN) if CELL.encode() in data else (HIDDEN,):
+    literals = [CELL, HIDDEN] if CELL.encode() in data else [HIDDEN]
+    if passage.hidden:
+        literals.append(passage.hidden)
+    for literal in literals:
+        assert data.count(literal.encode()) == 1
         start = data.index(literal.encode())
         hidden.append((start, start + len(literal.encode())))
     names = []
@@ -82,11 +119,11 @@ async def check_append(desk: AsyncClient, first: Json, second: Json) -> None:
 
 
 async def check_mixed_preview(
-    desk: AsyncClient, stage: Json, crop: bytes, raw: bytes,
+    desk: AsyncClient, stage: Json, crop: bytes, raw: bytes, passage: Passage,
 ) -> None:
     unit, = stage["units"]
     assert raw == unit["text"].encode()
-    hidden, name = _expected(raw)
+    hidden, name = _expected(raw, passage)
     assert unit["hidden_ranges"] == [{"start": a, "end": b} for a, b in hidden]
     node, = unit["image_alts"]
     assert node["asset_id"] == _asset(unit, name, crop)
@@ -101,10 +138,11 @@ async def check_mixed_preview(
 
 async def check_mixed_reading(
     desk: AsyncClient, saved: Json, manifest: Manifest, crop: bytes, raw: bytes,
+    passage: Passage,
 ) -> None:
     page = await read(desk, saved)
     unit, = page["units"]
-    hidden, name = _expected(raw)
+    hidden, name = _expected(raw, passage)
     for part in page["blocks"]:
         begin, end = part["span"]["start"], part["span"]["end"]
         assert raw[begin:end] == part["text"].encode()
@@ -134,8 +172,11 @@ async def check_mixed_reading(
         for item in (*chunk.context, *chunk.parts):
             assert not any(a < item.end and item.start < b for a, b in hidden)
     text = "".join(chunk.text for chunk in manifest.chunks)
-    assert "前可见😀尾读数标签甲" in text.replace("\n", "")
-    assert not any(value in text for value in ("隐藏备注", "泄漏", "隐图", "[y]:"))
+    visible = _LEAD + _ITEM + "".join(_COLUMNS) + _ROW + passage.visible
+    assert visible in text.replace("\n", "")
+    assert not any(value in text for value in (_NOTE, _LEAK, _ALT, "[y]:"))
+    if _MAIL in passage.hidden:
+        assert _MAIL not in text
     attachment = await desk.get(
         f"{url(saved)}/assets/{image.attachment}", params={"role": "attachment"},
     )

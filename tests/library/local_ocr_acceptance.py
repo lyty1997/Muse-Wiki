@@ -37,7 +37,7 @@ from docrestore.storage.local import LocalFileSystemStorage
 
 from .admit_support import admit, read
 from .mixed_support import (
-    CELL, MIXED, check_append, check_mixed_preview, check_mixed_reading,
+    CELL, PASSAGES, Passage, check_append, check_mixed_preview, check_mixed_reading,
     check_refinement,
 )
 from .stage_support import assert_unadmitted, prepare
@@ -177,7 +177,7 @@ async def _manual(
 
 async def check_revision(
     task: Task, case: Sample, desk: AsyncClient, store: Store, owner: Principal,
-    manager: TaskManager, crop: bytes,
+    manager: TaskManager, crop: bytes, passage: Passage,
 ) -> str:
     assert task.status is TaskStatus.COMPLETED, task.error
     result, = task.results
@@ -188,7 +188,7 @@ async def check_revision(
     unit, = preview["units"]
     body = unit["text"]
     assert body.encode() == result.output_path.read_bytes()
-    assert MIXED not in body
+    assert passage.markdown not in body
     saved = await admit(desk, store, preview)
     page = await read(desk, saved)
     manifest = build(store, owner, saved)
@@ -212,20 +212,22 @@ async def check_revision(
     assert len(parts) == 4
     parts[2] = row + "</tr>"
     asset = await _manual(task, desk, manager, crop)
-    edited = "<tr>".join(parts) + f"\n\n{MIXED}\n\n[y]: {asset}\n\n[x]: {asset}"
-    check_refinement(edited)
+    edited = "<tr>".join(parts) + (
+        f"\n\n{passage.markdown}\n\n[y]: {asset}\n\n[x]: {asset}"
+    )
+    check_refinement(edited, passage)
     wrong = edited.replace(row, cell + CELL)
     for protected in (True, False):
         assert not _preserves_document(edited, wrong, None, protected=protected)
     assert await manager.update_result_markdown(task.task_id, 0, edited) is None
     _artifacts(result.output_path.parent, case, crop)
     new = await prepare(desk, req.model_dump())
-    await check_mixed_preview(desk, new, crop, edited.encode())
+    await check_mixed_preview(desk, new, crop, edited.encode(), passage)
     second = await admit(desk, store, new, saved)
     await check_append(desk, saved, second)
     revised = build(store, owner, second)
     await verify(desk, second, revised)
-    await check_mixed_reading(desk, second, revised, crop, edited.encode())
+    await check_mixed_reading(desk, second, revised, crop, edited.encode(), passage)
     text = "\n".join(c.text for c in revised.chunks)
     assert "隐藏" not in text
     assert "读数😀" in text
@@ -303,8 +305,10 @@ async def test_local_ocr(
             assert sum(batch in o.raw_text for o in engine.results) == keys.count(key)
         seen: dict[str, str] = {}
         for task, key, crop in reversed(list(zip(tasks, keys, crops, strict=True))):
+            sample = SAMPLES[key]
             h = await check_revision(
-                task, SAMPLES[key], desk, store, owner, manager, crop,
+                task, sample, desk, store, owner, manager, crop,
+                PASSAGES["guarded" if sample.pdf else "encoded"],
             )
             assert seen.setdefault(key, h) == h
             print("C1", order, key, h)
