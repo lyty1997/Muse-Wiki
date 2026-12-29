@@ -2124,6 +2124,63 @@ def _check_untrusted_reply(
     return replace(reply, markdown=markdown, gaps=gaps), incomplete
 
 
+async def _recheck_cached_reply(
+    cached: RefinedResult, guard: PIIGuard | None, *, trusted_text: str,
+    preserves: Callable[[str], bool], discard: Callable[[], None], slide: bool = False,
+) -> tuple[RefinedResult | None, bool]:
+    """命中后先检查隐私，再检查来源。仅在检查完成并拒绝该回复时失效当前键。"""
+    policy = current_egress_policy()
+    previous_edits = len(policy.reply_source_edits) if policy else 0
+    checked, incomplete = await asyncio.to_thread(
+        _check_untrusted_reply, cached, guard, slide=slide, trusted_text=trusted_text,
+    )
+    if policy is not None and policy.block_cloud:
+        return None, incomplete
+    if policy is not None and len(policy.reply_source_edits) > previous_edits:
+        # 原回复可能含有识别来源所需的唯一上下文。不能交付，也不能删掉复核依据。
+        policy.reply_redaction_fallback = True
+        return None, incomplete
+    if incomplete:
+        return checked, True
+    if checked is not None and not preserves(checked.markdown):
+        _mark_record_preservation_failure()
+        checked = None
+    if checked is None:
+        discard()
+    return checked, False
+
+
+def _finish_cache_review(cache: LLMCache, *, incomplete: bool) -> None:
+    """保护整篇回复才发现的来源编辑，避免下次先重发原始分段再做遮盖。"""
+    policy = current_egress_policy()
+    cache.finish_review(keep_context=(
+        incomplete or policy is None or policy.block_cloud
+        or policy.entity_check_incomplete or bool(policy.reply_source_edits)
+    ))
+
+
+async def _review_previous_final(
+    cache: LLMCache, config: LLMConfig, *, previous: str, source: str,
+) -> bool:
+    """旧整篇输入只用于寻址。回复只能为本次可信来源提供本机遮盖依据。"""
+    policy = current_egress_policy()
+    if policy is None or policy.guard is None or policy.block_cloud:
+        return False
+    prior = cache.get_final(
+        model=config.model, api_base=config.api_base, markdown=previous,
+    )
+    if prior is None:
+        return False
+    count = len(policy.reply_source_edits)
+    await asyncio.to_thread(
+        _check_untrusted_reply, prior, policy.guard, trusted_text=source,
+    )
+    if len(policy.reply_source_edits) > count:
+        policy.reply_redaction_fallback = True
+        return True
+    return policy.block_cloud
+
+
 async def _refine_checked(
     refiner: LLMRefiner, text: str, context: RefineContext,
 ) -> RefinedResult:
@@ -4305,7 +4362,7 @@ class Pipeline:
             (_private_llm_cache_path(llm_cache_root or output_dir, pii) if pii.enable
              else output_dir / ".llm_cache"),
             enabled=llm_cfg.enable_cache and refining,
-            private=pii.enable,
+            private=pii.enable, defer_discards=pii.enable,
         )
 
         ordered_pages: list[PageOCR] = []
@@ -4457,14 +4514,13 @@ class Pipeline:
         for bi in pending:
             await _finish_page(bi)
 
-        # 单页看不到另一页的引用。精修不能让后页同名裁图接管原图。
-        if bodies != source_bodies and any(
-            "images/" in text.lower()
-            for group in (source_bodies, bodies) for text in group
-        ) and not preserves_crop_bindings(
+        # 使用实际页界、表格语法和图片绑定。附件目标相同也可能已经移格或改注。
+        source_bodies = [_protect_reply_source(body) for body in source_bodies]
+        bodies = [_protect_reply_source(body) for body in bodies]
+        if bodies != source_bodies and not _preserves_document(
             slide_markdown(ordered_pages, references, source_bodies),
             slide_markdown(ordered_pages, references, bodies),
-            references.source_names.keys(),
+            references.source_names.keys(), protected=guard is not None,
         ):
             _mark_record_preservation_failure()
             cache.discard_used_segments()
@@ -4529,6 +4585,7 @@ class Pipeline:
             warnings.append(PipelineWarning("pii_record_preservation_fallback"))
         if policy is not None and policy.reply_redaction_fallback:
             warnings.append(PipelineWarning("pii_reply_redaction_fallback"))
+        _finish_cache_review(cache, incomplete=pii_incomplete)
         return PipelineResult(
             output_path=doc_path,
             markdown=memory_md,
@@ -6049,7 +6106,7 @@ class Pipeline:
             (_private_llm_cache_path(llm_cache_root or output_dir, pii_cfg)
              if pii_cfg.enable else (llm_cache_root or output_dir) / ".llm_cache"),
             enabled=refiner is not None and llm_cfg.enable_cache,
-            private=pii_cfg.enable,
+            private=pii_cfg.enable, defer_discards=pii_cfg.enable,
         )
         if refiner is None:
             local_incomplete = False
@@ -6089,6 +6146,10 @@ class Pipeline:
         segmented_offset = 0
         segment_index = 0
         refined_results: list[RefinedResult] = []
+        # 私有旧段可能因现行规则被拒，保留本任务连续命中的旧输入链供整篇复核。
+        prior_segments: list[RefinedResult] | None = (
+            [] if guard and cache.enabled and llm_cfg.enable_final_refine else None
+        )
         source_joins: list[str] = []
         all_gaps: list[Gap] = []
         entity_lexicon: EntityLexicon | None = None
@@ -6177,6 +6238,7 @@ class Pipeline:
                             refined_results, all_gaps, report_fn,
                             cache, llm_cfg, quality,
                             source_joins=source_joins,
+                            prior_segments=prior_segments,
                             guard=guard, entity_lexicon=entity_lexicon,
                         )
                     )
@@ -6210,6 +6272,7 @@ class Pipeline:
                     refined_results, all_gaps, report_fn,
                     cache, llm_cfg, quality,
                     source_joins=source_joins,
+                    prior_segments=prior_segments,
                     guard=guard, entity_lexicon=entity_lexicon,
                 )
             )
@@ -6231,6 +6294,7 @@ class Pipeline:
                             refiner, remaining, segment_index, 0,
                             cache, llm_cfg, quality,
                             overlap_lines=tail_overlap_n,
+                            prior_segments=prior_segments,
                             guard=guard,
                             entity_lexicon=entity_lexicon,
                             source_checked=guard is not None,
@@ -6277,6 +6341,7 @@ class Pipeline:
             cache, llm_cfg, quality,
             pii_cfg=pii_cfg,
             source_joins=source_joins,
+            prior_segments=prior_segments,
             block_cloud=pii_block_cloud,
             references=references,
             local_document=False,
@@ -6300,6 +6365,7 @@ class Pipeline:
         quality: QualityReport | None = None,
         *,
         source_joins: list[str],
+        prior_segments: list[RefinedResult] | None = None,
         guard: PIIGuard | None = None,
         entity_lexicon: EntityLexicon | None = None,
     ) -> tuple[int, int]:
@@ -6341,6 +6407,7 @@ class Pipeline:
                         refiner, seg_text, segment_index, 0,
                         cache, llm_cfg, quality,
                         overlap_lines=overlap_n,
+                        prior_segments=prior_segments,
                         guard=guard, entity_lexicon=entity_lexicon,
                         source_checked=guard is not None,
                     )
@@ -6389,6 +6456,7 @@ class Pipeline:
         pii_cfg: PIIConfig,
         local_document: bool,
         source_joins: Sequence[str] = (),
+        prior_segments: list[RefinedResult] | None = None,
         block_cloud: bool = False,
         references: PageReferences | None = None,
         pii_incomplete: bool = False,
@@ -6418,6 +6486,11 @@ class Pipeline:
         )
         with profiler.stage("reassemble"):
             doc = self._reassemble(refined_results, base, source_joins=source_joins)
+        previous = None
+        if prior_segments and len(prior_segments) == len(refined_results):
+            previous = self._reassemble(
+                prior_segments, base, source_joins=source_joins,
+            ).markdown
         if pii_cfg.enable and not local_document:
             doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
         if merger.page_count > 1 and OCRCleaner.needs_cleanup(source_markdown):
@@ -6428,6 +6501,8 @@ class Pipeline:
             candidate = (
                 source if doc.markdown == source_markdown else clean(doc.markdown)
             )
+            if previous is not None:
+                previous = candidate if previous == doc.markdown else clean(previous)
             doc = replace(doc, markdown=candidate)
             source_markdown = source
         registered = (
@@ -6439,6 +6514,15 @@ class Pipeline:
         ):
             _mark_record_preservation_failure()
             cache.discard_used_segments()
+            doc = replace(doc, markdown=source_markdown, gaps=[])
+            all_gaps = []
+        if (previous is not None and previous != doc.markdown
+                and await _review_previous_final(
+                    cache, llm_cfg, previous=previous, source=source_markdown,
+                )):
+            # 不能把旧稿传入补缺或精修，也不能在复核前重新请求未遮盖的来源。
+            block_cloud = True
+            source_markdown = _protect_reply_source(source_markdown)
             doc = replace(doc, markdown=source_markdown, gaps=[])
             all_gaps = []
         if not local_document:
@@ -6738,6 +6822,7 @@ class Pipeline:
             warnings.append(PipelineWarning("pii_reply_redaction_fallback"))
         title = extract_first_heading(final_md)
 
+        _finish_cache_review(cache, incomplete=pii_incomplete)
         return PipelineResult(
             output_path=doc_path,
             markdown=final_md,
@@ -6818,6 +6903,7 @@ class Pipeline:
         *,
         overlap_lines: int = 0,
         slide_mode: bool = False,
+        prior_segments: list[RefinedResult] | None = None,
         guard: PIIGuard | None = None,
         entity_lexicon: EntityLexicon | None = None,
         source_checked: bool = False,
@@ -6875,6 +6961,7 @@ class Pipeline:
             # 精修器可能因检测失败被停用，旧缓存不能绕过这一回退决定。
             return RefinedResult(markdown=body), False
 
+        cache_incomplete = False
         if cache.enabled:
             cached = cache.get_segment(
                 model=llm_cfg.model,
@@ -6883,32 +6970,26 @@ class Pipeline:
                 slide=slide_mode,
             )
             if cached is not None:
-                previous_edits = len(policy.reply_source_edits) if policy else 0
-                checked_cached, cache_incomplete = await asyncio.to_thread(
-                    _check_untrusted_reply, cached, guard, slide=slide_mode,
-                    trusted_text=text,
+                if prior_segments is not None and len(prior_segments) == index:
+                    prior_segments.append(_without_echoed_context(cached, text, body))
+                checked_cached, cache_incomplete = await _recheck_cached_reply(
+                    cached, guard, slide=slide_mode, trusted_text=text,
+                    preserves=lambda value: (
+                        guard is None
+                        or _preserves_protected_records(body, value, prose=slide_mode)
+                    ),
+                    discard=lambda: cache.discard_segment(
+                        model=llm_cfg.model, api_base=llm_cfg.api_base,
+                        text=text, slide=slide_mode,
+                    ),
                 )
-                if (checked_cached is None
-                        or (policy is not None and policy.block_cloud)):
+                if checked_cached is None:
                     return RefinedResult(markdown=_protect_reply_source(body)), False
-                if (policy is not None
-                        and len(policy.reply_source_edits) > previous_edits):
-                    policy.reply_redaction_fallback = True
-                    return RefinedResult(markdown=_protect_reply_source(body)), False
-                logger.info(
-                    "LLM 段级缓存命中 index=%d len=%d",
-                    index + 1, len(text),
-                )
                 if not cache_incomplete:
-                    if guard is not None and not _preserves_protected_records(
-                        body, checked_cached.markdown, prose=slide_mode,
-                    ):
-                        _mark_record_preservation_failure()
-                        cache.discard_segment(
-                            model=llm_cfg.model, api_base=llm_cfg.api_base,
-                            text=text, slide=slide_mode,
-                        )
-                        return RefinedResult(markdown=body), False
+                    logger.info(
+                        "LLM 段级缓存命中 index=%d len=%d",
+                        index + 1, len(text),
+                    )
                     if checked_cached != cached:
                         cache.put_segment(
                             model=llm_cfg.model, api_base=llm_cfg.api_base,
@@ -7037,8 +7118,8 @@ class Pipeline:
                 streamed_source=text if not total and not slide_mode else "",
             )
 
-        # refine 返回，尚未判 truncated — put 内部会按 truncated 过滤
-        if not source_incomplete and not reply_incomplete:
+        # 允许重新请求并不代表未完成复核的旧记录可以被新回复覆盖。
+        if not (source_incomplete or cache_incomplete or reply_incomplete):
             cache.put_segment(
                 model=llm_cfg.model,
                 api_base=llm_cfg.api_base,
@@ -8083,6 +8164,7 @@ class Pipeline:
         # 先查缓存 — 整文档级精修通常是最昂贵的一步
         # cache key 以完整 markdown 为准，分块是纯实现细节、对缓存透明
         # 重试路径绕过缓存：旧结果已被质量检测判定为有问题
+        cache_incomplete = False
         if cache.enabled and not is_retry:
             cached = cache.get_final(
                 model=llm_cfg.model,
@@ -8090,34 +8172,23 @@ class Pipeline:
                 markdown=doc.markdown,
             )
             if cached is not None:
-                previous_edits = len(policy.reply_source_edits) if policy else 0
-                checked_cached, cache_incomplete = await asyncio.to_thread(
-                    _check_untrusted_reply, cached, guard, trusted_text=doc.markdown,
+                checked_cached, cache_incomplete = await _recheck_cached_reply(
+                    cached, guard, trusted_text=doc.markdown,
+                    preserves=lambda value: _preserves_document(
+                        doc.markdown, value, page_names, protected=guard is not None,
+                    ),
+                    discard=lambda: cache.discard_final(
+                        model=llm_cfg.model, api_base=llm_cfg.api_base,
+                        markdown=doc.markdown,
+                    ),
                 )
-                if (checked_cached is None
-                        or (policy is not None and policy.block_cloud)):
-                    return replace(
-                        doc, markdown=_protect_reply_source(doc.markdown),
-                    ), False
-                if (policy is not None
-                        and len(policy.reply_source_edits) > previous_edits):
-                    policy.reply_redaction_fallback = True
+                if checked_cached is None:
                     return replace(
                         doc, markdown=_protect_reply_source(doc.markdown),
                     ), False
                 if cache_incomplete:
                     cached = None
                 else:
-                    if not _preserves_document(
-                        doc.markdown, checked_cached.markdown, page_names,
-                        protected=guard is not None,
-                    ):
-                        _mark_record_preservation_failure()
-                        cache.discard_final(
-                            model=llm_cfg.model, api_base=llm_cfg.api_base,
-                            markdown=doc.markdown,
-                        )
-                        return doc, False
                     if checked_cached != cached:
                         cache.put_final(
                             model=llm_cfg.model, api_base=llm_cfg.api_base,
@@ -8198,7 +8269,7 @@ class Pipeline:
         merged_parts: list[RefinedResult] = []
         merged_gaps: list[Gap] = []
         any_truncated = False
-        result_incomplete = input_incomplete
+        result_incomplete = input_incomplete or cache_incomplete
         for i, r in enumerate(results):
             if isinstance(r, asyncio.CancelledError):
                 # 取消须透传（项目约定 CancelledError 一路传播），不能当普通

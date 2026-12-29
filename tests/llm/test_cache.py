@@ -238,6 +238,34 @@ def test_without_nofollow_private_cache_misses_and_normal_cache_checks_identity(
 
 
 class TestSegmentCache:
+    @pytest.mark.parametrize("keep_context", [True, False])
+    def test_private_discards_wait_for_document_review(
+        self, tmp_path: Path, *, keep_context: bool,
+    ) -> None:
+        """任务中段拒绝不动磁盘。结束时只处理该实例拒绝且未被替换的条目。"""
+        root = tmp_path / ".cache" / "config"
+        initial = LLMCache(root, private=True)
+        old, fresh = _make_result("old"), _make_result("new")
+        for text in ("rejected", "replaced", "other"):
+            initial.put_segment(model="m", api_base="", text=text, result=old)
+        initial.put_final(model="m", api_base="", markdown="source", result=old)
+        current = LLMCache(root, private=True, defer_discards=True)
+        for text in ("rejected", "replaced"):
+            assert current.get_segment(model="m", api_base="", text=text) == old
+        current.discard_used_segments()
+        current.discard_final(model="m", api_base="", markdown="source")
+        # 此时即使中断，下一实例仍能复核原有上下文。
+        resumed = LLMCache(root, private=True)
+        assert resumed.get_segment(model="m", api_base="", text="rejected") == old
+        assert resumed.get_final(model="m", api_base="", markdown="source") == old
+        current.put_segment(model="m", api_base="", text="replaced", result=fresh)
+        current.finish_review(keep_context=keep_context)
+        expected = old if keep_context else None
+        assert resumed.get_segment(model="m", api_base="", text="rejected") == expected
+        assert resumed.get_final(model="m", api_base="", markdown="source") == expected
+        assert resumed.get_segment(model="m", api_base="", text="replaced") == fresh
+        assert resumed.get_segment(model="m", api_base="", text="other") == old
+
     def test_discard_only_segments_used_by_this_instance(self, tmp_path: Path) -> None:
         old = LLMCache(tmp_path)
         for text in ("used", "unrelated"):

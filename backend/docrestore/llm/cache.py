@@ -71,11 +71,14 @@ class LLMCache:
 
     def __init__(
         self, cache_dir: Path, *, enabled: bool = True, private: bool = False,
+        defer_discards: bool = False,
     ) -> None:
         self._dir = cache_dir
         self._enabled = enabled
         self._private = private
         self._used_segment_paths: set[Path] = set()
+        # 任务实例独占，直到整篇检查完成才知道前面哪些命中仍是补遮盖的前提。
+        self._pending_discards: set[Path] | None = set() if defer_discards else None
         if enabled:
             # 提前建目录而不是 lazy，方便权限问题早暴露
             try:
@@ -137,10 +140,7 @@ class LLMCache:
     def discard_used_segments(self) -> None:
         """只失效本实例实际读取或写入的段和幻灯片缓存，保留其他缓存。"""
         for path in self._used_segment_paths:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("无法失效未通过完整文档核验的段缓存")
+            self._discard_path(path)
         self._used_segment_paths.clear()
 
     def discard_segment(
@@ -159,11 +159,24 @@ class LLMCache:
             return
         path = self._path(kind, self._make_key(kind, model=model, api_base=api_base,
                                                text=text))
+        self._discard_path(path)
+        self._used_segment_paths.discard(path)
+
+    def _discard_path(self, path: Path) -> None:
+        if self._pending_discards is not None:
+            self._pending_discards.add(path)
+            return
         try:
             path.unlink(missing_ok=True)
         except OSError:
             logger.warning("无法失效未通过来源核验的精修缓存")
-        self._used_segment_paths.discard(path)
+
+    def finish_review(self, *, keep_context: bool) -> None:
+        """提交整稿检查允许的失效。中途退出时没有文件会因暂记失效而消失。"""
+        pending, self._pending_discards = self._pending_discards, None
+        if pending and not keep_context:
+            for path in pending:
+                self._discard_path(path)
 
     def get_final(
         self, *, model: str, api_base: str, markdown: str,
@@ -370,6 +383,9 @@ class LLMCache:
                 tmp = Path(file.name)
                 json.dump(payload, file, ensure_ascii=False, indent=2)
             tmp.replace(path)
+            if self._pending_discards is not None:
+                # 同一实例后来成功写入的版本没有被前一次检查拒绝。
+                self._pending_discards.discard(path)
             if kind in {_KIND_SEGMENT, _KIND_SLIDE}:
                 self._used_segment_paths.add(path)
         except OSError as exc:

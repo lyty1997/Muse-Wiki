@@ -2482,6 +2482,215 @@ async def test_cached_refinement_cannot_exchange_page_markers(
     assert path.is_file()
 
 
+@pytest.mark.parametrize("kind", ["seg", "slide", "final"])
+async def test_rejected_link_cache_recovers_on_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    """错误命中先被脱敏投影拒绝。原图仍交付，下一轮能重算，再下一轮复用。"""
+    from docrestore.output.markdown_refs import image_references
+
+    out = tmp_path / "out"
+    source = "前<a hidden>甲 /a+b&#64;example.org 丙![尾](images/0.png)</a>丁"
+    pii = PIIConfig(enable=True, ner_backend="none")
+    ppt = PowerPointRestoreConfig(enable=kind == "slide", rectify=False)
+
+    def page() -> PageOCR:
+        item = _make_page(out, "page", source)
+        assert item.output_dir is not None
+        with Image.new("RGB", (3, 2), "red") as crop:
+            crop.save(item.output_dir / "images/0.png")
+        return item
+
+    pipe, llm, sent, engine = _review_pipeline([page()], monkeypatch)
+    llm.enable_cache = True
+    llm.enable_final_refine = kind == "final"
+    first = await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+    original = first.output_path.read_bytes()
+    assert b"+b&#64;" in original
+    expected = (out / "page_OCR/images/0.png").read_bytes()
+    directory = out / ".llm_cache_private_v2"
+    path, = directory.rglob(f"{kind}_*.json")
+    other = {p: p.read_bytes() for p in directory.rglob("*.json") if p != path}
+    payload = json.loads(path.read_text("utf-8"))
+    assert "+b&#64;" in payload["markdown"]
+    payload["markdown"] = payload["markdown"].replace("+b&#64;", "b@")
+    path.write_text(json.dumps(payload), "utf-8")
+    for index, calls in enumerate((0, 1, 0)):
+        engine.ocr = AsyncMock(side_effect=[page()])
+        sent.clear()
+        result = await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+        assert len(sent) == calls
+        assert result.output_path.read_bytes() == original
+        (_, target, _), = image_references(result.markdown)
+        assert (result.output_path.parent / target).read_bytes() == expected
+        codes = {w.code for w in result.warnings}
+        assert ("pii_reply_projection_failed" in codes) is (index == 0)
+        assert "pii_record_preservation_fallback" not in codes
+        assert path.exists() is (index > 0)
+        assert all(p.read_bytes() == data for p, data in other.items())
+
+
+@pytest.mark.parametrize("kind", ["seg", "slide", "final"])
+@pytest.mark.parametrize("incomplete", [False, True])
+async def test_cached_reply_check_distinguishes_source_edit_and_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, *, incomplete: bool,
+) -> None:
+    """回复揭示来源实体时须遮盖，检测暂缺须按配置阻断。两者均保留复核依据。"""
+    name, trigger = "Rowan Alder", "met with the team"
+
+    class Detector:
+        def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+            if trigger not in text:
+                return ()
+            if incomplete:
+                raise NERUnavailableError("fixture")
+            start = text.find(name)
+            if start == -1:
+                return ()
+            return (EntityOccurrence(start, start + len(name), "person_name"),)
+
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: Detector())
+    pii = PIIConfig(enable=True, redact_person_name=True, redact_org_name=False)
+    guard = PIIGuard(pii)
+    policy = CloudEgressPolicy(guard=guard, pii_enabled=True, document_mode=True)
+    config = LLMConfig(model="stub", enable_final_refine=True, final_refine_min_chars=1)
+    pipeline = Pipeline(PipelineConfig(llm=config))
+    cache = LLMCache(pipeline_mod._private_llm_cache_path(tmp_path, pii), private=True)
+    source = f"## {name}\n\nNotes."
+    reply = RefinedResult(markdown=f"{source}\n\n{trigger}")
+    refiner = AsyncMock()
+    model, api = config.model, config.api_base
+    with egress_scope(policy):
+        if kind == "final":
+            cache.put_final(model=model, api_base=api, markdown=source, result=reply)
+            final, _ = await pipeline._final_refine(
+                refiner, MergedDocument(markdown=source), tmp_path, _report,
+                cache, config,
+            )
+            body = final.markdown
+            stored = cache.get_final(model=model, api_base=api, markdown=source)
+        else:
+            slide = kind == "slide"
+            cache.put_segment(
+                model=model, api_base=api, text=source, result=reply, slide=slide,
+            )
+            segment, _ = await pipeline._refine_segment_with_cache(
+                refiner, source, 0, 1, cache, config, guard=guard, slide_mode=slide,
+            )
+            body = segment.markdown
+            stored = cache.get_segment(
+                model=model, api_base=api, text=source, slide=slide,
+            )
+    refiner.refine.assert_not_awaited()
+    refiner.final_refine.assert_not_awaited()
+    assert policy.reply_redaction_fallback is not incomplete
+    assert policy.entity_check_incomplete is incomplete
+    assert policy.block_cloud is incomplete
+    protected = source.replace(name, pii.person_name_placeholder)
+    assert body == (source if incomplete else protected)
+    assert stored == reply
+
+
+class _ReplyContextDetector:
+    """只在回复的上下文识别姓名，可让该次检测单独不可用。"""
+
+    name = "Morgan Vale"
+    clue = "welcomed the visitors"
+    active = False
+    outage = False
+
+    def detect(self, text: str) -> tuple[list[str], list[str]]:
+        return ([self.name] if self.detect_occurrences(text) else [], [])
+
+    def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+        if not self.active or self.clue not in text:
+            return ()
+        if self.outage:
+            raise NERUnavailableError("fixture")
+        start = text.find(self.name)
+        if start == -1:
+            return ()
+        return (EntityOccurrence(start, start + len(self.name), "person_name"),)
+
+
+@pytest.mark.parametrize("block", [True, False])
+@pytest.mark.parametrize(("kind", "earlier"), [
+    ("seg", ""), ("slide", ""), ("final", ""),
+    ("final", "projection"), ("final", "record"),
+])
+async def test_cached_reply_check_preserves_context_across_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, earlier: str, *,
+    block: bool,
+) -> None:
+    """连续复核、短暂中断和恢复。删除前段或覆盖待查条目都会让后续保护失效。"""
+    detector = _ReplyContextDetector()
+    name, clue = detector.name, detector.clue
+    address = "/a+b&#64;example.org"
+    source = (
+        f"## {name}\n\nNotes.\n\n前<a hidden>甲 {address} 丙![尾](images/0.png)</a>丁"
+    )
+    monkeypatch.setattr(guard_mod, "get_detector", lambda _: detector)
+    monkeypatch.setattr(document_mod, "get_detector", lambda _: detector)
+    out = tmp_path / "out"
+
+    def page() -> PageOCR:
+        item = _make_page(out, "sample", source)
+        assert item.output_dir is not None
+        with Image.new("RGB", (4, 4), "blue") as crop:
+            crop.save(item.output_dir / "images/0.png")
+        return item
+
+    def echo(text: str) -> str:
+        if not detector.active and len(sent) == (2 if kind == "final" else 1):
+            return f"{text}\n\n{clue}"
+        return text
+
+    # 旧检测器尚不能借回复上下文发现姓名，由真实流水线生成可续跑的缓存。
+    pipe, llm, sent, engine = _review_pipeline([page()], monkeypatch, transform=echo)
+    pii = PIIConfig(
+        enable=True, redact_person_name=True, redact_org_name=False,
+        block_cloud_on_detect_failure=block,
+    )
+    ppt = PowerPointRestoreConfig(enable=kind == "slide", rectify=False)
+    llm.enable_cache = True
+    llm.enable_final_refine = kind == "final"
+    await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+    directory = out / ".llm_cache_private_v2"
+    path, = directory.rglob(f"{kind}_*.json")
+    assert clue in json.loads(path.read_text("utf-8"))["markdown"]
+    if earlier:
+        segment, = directory.rglob("seg_*.json")
+        payload = json.loads(segment.read_text("utf-8"))
+        bad = ("/ab@example.org" if earlier == "projection"
+               else address.replace("+", ""))
+        assert address in payload["markdown"]
+        payload["markdown"] = payload["markdown"].replace(address, bad)
+        segment.write_text(json.dumps(payload), "utf-8")
+    initial = path.read_bytes()
+    detector.active = True
+    expected = {"pii_reply_redaction_fallback"} | {
+        "": set(), "projection": {"pii_reply_projection_failed"},
+        "record": {"pii_record_preservation_fallback"},
+    }[earlier]
+    for detector.outage in (False, True, False, False):
+        sent.clear()
+        engine.ocr = AsyncMock(side_effect=[page()])
+        result = await pipe.process_many(tmp_path, out, llm=llm, pii=pii, ppt=ppt)
+        assert path.read_bytes() == initial
+        codes = {w.code for w in result.warnings}
+        assert ("pii_entity_check_incomplete" in codes) is detector.outage
+        if detector.outage:
+            assert len(sent) == int(not block)
+            continue
+        assert not sent
+        for body in (result.markdown, result.output_path.read_text("utf-8")):
+            assert name not in body
+            assert clue not in body
+            assert pii.person_name_placeholder in body
+            assert address in body
+        assert expected <= codes
+
+
 @pytest.mark.parametrize("refine", [False, True])
 @pytest.mark.parametrize("private", [False, True])
 async def test_inline_separator_cannot_delete_a_neighbor_record(
@@ -3532,6 +3741,14 @@ async def _check_merged_table_edit(
 @pytest.mark.parametrize("private", [False, True])
 @_cache_modes
 @pytest.mark.parametrize(("source", "result", "accepted"), [
+    ("前<a hidden>甲 /a+b@a.b 丙![尾](images/a.png)</a>丁",
+     "前<a hidden>甲 /ab@a.b 丙![尾](images/a.png)</a>丁", False),
+    ("前<a><span hidden>甲 /ab@a.b 丙![尾](images/a.png)</span></a>丁",
+     "前<a><span hidden>甲 /a+b@a.b 丙![尾](images/a.png)</span></a>丁", False),
+    ("前<a hidden>甲 文a@a.-b 丙![尾](images/a.png)</a>丁",
+     "前<a hidden>甲 文a@a.b 丙![尾](images/a.png)</a>丁", False),
+    ("前<a hidden>甲 /a+b@a.b 丙![尾](images/a.png)</a>丁",
+     "前<a hidden>甲 /a+b&#64;a.b 丙![尾](images/a.png)</a>丁", True),
     ("前\n\n密![内](images/a.png)尾![外](images/a.png)",
      "前<strong hidden>甲\n\n密![内](images/a.png)</strong>尾![外](images/a.png)",
      False),

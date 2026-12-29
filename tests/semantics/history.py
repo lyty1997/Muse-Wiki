@@ -107,6 +107,37 @@ def _links(checks: Checks) -> None:
             checks.changes["活动格式与普通子节点"] += 1
 
 
+def _link_records(checks: Checks) -> None:
+    """原图路径和位置次序都相同，只有链接导致正文和该图位的可见性改变。"""
+    image = "![尾](images/a.png)"
+    for wrapper in (
+        "{}", "<table><tr><td>x\n\n{}\n\n<td>值</table>",
+        "| 题 | 说明 |\n|---|---|\n| {} | 值 |",
+        "<table><caption>\n\n{}\n\n</caption><tr><td>值</table>",
+    ):
+        for tag, end, visible, hidden in (
+            ("<a hidden>", "</a>", "/a+b@example.org", "/ab@example.org"),
+            ("<a hidden>", "</a>", "文a@a.b", "文a@a.-b"),
+            ("<a><span hidden>", "</span></a>", "/a+b@example.org", "/ab@example.org"),
+        ):
+            template = wrapper.format(f"前{tag}甲 {{}} 丙{image}{end}丁")
+            source, altered = template.format(visible), template.format(hidden)
+            markers = ("前", "丙", "丁")
+            before = checks.compare(source, [image], markers)
+            after = checks.compare(altered, [image], markers)
+            assert "丙" in before.text
+            assert before.images[0].visible
+            assert "丙" not in after.text
+            assert not after.images[0].visible
+            checks.refinement("链接遮掉图文", source, altered, accept=False)
+            checks.refinement("链接显露图文", altered, source, accept=False)
+            if visible.startswith("/"):
+                same = source.replace("@", "&#64;")
+                tree = checks.compare(same, [image], markers)
+                assert (before.text, before.images) == (tree.text, tree.images)
+                checks.refinement("链接等价实体", source, same, accept=True)
+
+
 def _records(checks: Checks) -> None:
     image = "![图](images/a.png)"
     for pattern in ("`{}`", "<code>{}</code>", "<span hidden>{}</span>"):
@@ -136,6 +167,7 @@ def history(oracle: Oracle) -> None:
     checks = Checks(oracle)
     _records(checks)
     _links(checks)
+    _link_records(checks)
     img = '<img hidden src="images/a.png">'
     for wrapped in (f"**{img}**", f"~~{img}~~", f"[{img}](/u)", f"> - {img}"):
         checks.compare(wrapped, [img], ())
