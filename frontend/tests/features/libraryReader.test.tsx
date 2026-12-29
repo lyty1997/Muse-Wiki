@@ -4,11 +4,12 @@
  */
 
 import { cleanup, render, waitFor } from "@testing-library/react";
+import { StrictMode, useLayoutEffect, useRef } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import type { Material } from "../../src/api/library";
 import { readPage } from "../../src/api/revisions";
-import { Reader } from "../../src/features/library/Reader";
+import { Reader, SelectionPanel } from "../../src/features/library/Reader";
 import { selectionRanges, type EvidenceBlock } from "../../src/features/library/evidence";
 import { parseRoute, readingPath } from "../../src/features/library/readingRoute";
 import type { ReadingBlock } from "../../src/features/library/readingSyntax";
@@ -48,6 +49,68 @@ function select(node: Text, start = 0, end = node.length): Range {
 }
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+/** 在正文提交后立即选择，固定首帧之前的事件顺序。 */
+function SelectOnCommit({ item, active }: {
+  readonly item: EvidenceBlock;
+  readonly active: boolean;
+}): React.JSX.Element {
+  const root = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const selection = document.getSelection();
+    if (!root.current || !selection) throw new Error("缺少选区");
+    selection.removeAllRanges();
+    selection.addRange(select(textOf(root.current, ".lib-render [data-from]")));
+    document.dispatchEvent(new Event("selectionchange"));
+    return () => { selection.removeAllRanges(); };
+  }, [active, item]);
+  return <article ref={root}>
+    <SelectionPanel root={root} blocks={[item]} />
+    <Reader plain={false} context={context} assets={[]} text={item.text} evidence={item.id} />
+  </article>;
+}
+
+it.each([false, true])("首次选区使用当前文稿的字节范围，切换正文 %s", (switching) => {
+  const view = (item: EvidenceBlock, active: boolean): React.JSX.Element =>
+    <LanguageProvider><SelectOnCommit item={item} active={active} /></LanguageProvider>;
+  const current = block("开篇😀", 1);
+  const { container, rerender } = render(switching ? view(block("旧文"), false) : view(current, true));
+  if (switching) rerender(view(current, true));
+  const panel = container.querySelector(".lib-selection");
+  expect(panel?.querySelector("pre")?.textContent).toBe(current.text);
+  expect(panel?.querySelector("small")?.textContent).toContain("UTF-8 [223, 233)");
+  expect(panel?.querySelector(".lib-warning")).toBeNull();
+});
+
+it("换文后只保留当前选区监听，卸载时解除所有阅读监听", () => {
+  // 先创建空根，排除 React 自身的文档级订阅。
+  const { rerender, unmount } = render(<></>);
+  const add = vi.spyOn(document, "addEventListener");
+  const remove = vi.spyOn(document, "removeEventListener");
+  function remaining(): number {
+    const listeners = add.mock.calls.filter(([name]) => name === "selectionchange").map(([, fn]) => fn);
+    for (const [name, fn] of remove.mock.calls) {
+      if (name !== "selectionchange") continue;
+      const index = listeners.indexOf(fn);
+      if (index !== -1) listeners.splice(index, 1);
+    }
+    return listeners.length;
+  }
+  try {
+    for (const item of [block("旧文"), block("开篇😀")]) {
+      rerender(<StrictMode><LanguageProvider>
+        <SelectOnCommit item={item} active={false} />
+      </LanguageProvider></StrictMode>);
+      expect(remaining()).toBe(1);
+    }
+    unmount();
+    expect(remaining()).toBe(0);
+  } finally {
+    remove.mockRestore();
+    add.mockRestore();
+  }
+});
 
 it("固定版链接完整校验库、来源、修订与块，残缺链接不回退到首项", () => {
   const target = { ...context, block: "e".repeat(32) };

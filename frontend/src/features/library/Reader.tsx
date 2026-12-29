@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Component, createContext, useContext, useEffect, useState, type ReactNode, type RefObject } from "react";
+import {
+  Component, createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode, type RefObject,
+} from "react";
 import Markdown, { type ExtraProps, type Options } from "react-markdown";
 
 import type { Material, Preview } from "../../api/library";
@@ -119,7 +121,8 @@ export function SelectionPanel({ root, blocks }: {
 }): React.JSX.Element | undefined {
   const { t } = useTranslation();
   const [hits, setHits] = useState<Hit[]>([]);
-  useEffect(() => {
+  // 新正文刚挂载就可能产生选区。提交时同步替换订阅，在事件到达时才读取原文。
+  useLayoutEffect(() => {
     const update = (): void => {
       const selection = document.getSelection();
       if (root.current && selection?.rangeCount === 1 && !selection.isCollapsed) {
