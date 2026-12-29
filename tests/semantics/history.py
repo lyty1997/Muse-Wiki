@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from html import unescape
+
+from docrestore.output.markdown_refs import ReadingDocument
 from docrestore.processing.table_dedup import table_signature_counts
 
 from .checks import Checks, chunks
@@ -47,17 +50,61 @@ _LINKS = (
 )
 
 
+_PREFIXES = (
+    "前<a hidden>甲 ", "前<a hidden>甲\r\n\r\n",
+    "\ufeff> 前<a hidden>甲 \\* &amp; 乙 ",
+)
+
+
 def _links(checks: Checks) -> None:
     assert len(set(_LINKS)) == 96
     image = "![尾](images/a.png)"
     for link in _LINKS:
-        for prefix in (
-            "前<a hidden>甲 ", "前<a hidden>甲\r\n\r\n",
-            "\ufeff> 前<a hidden>甲 \\* &amp; 乙 ",
-        ):
+        for prefix in _PREFIXES:
             text = f"{prefix}{link} 丙{image}</a>丁"
             checks.compare(text, [image], ("前", "丙", "丁"))
     checks.changes["链接与标签的三种上下文"] += 3 * len(_LINKS)
+
+    # 标注隐藏部分和允许重新起始的后缀。原文和解码后文字长度可能不同。
+    suffix = "b@example.org"
+    retries = [
+        *(("/a" + sep, suffix) for sep in "+.-_"),
+        ("/a+", suffix.replace("@", "&#64;")),
+        ("/ab@example.org", ""), ("", "a+" + suffix),
+        ("/1+", "1@example.org"), ("文", "a@a.b"), ("文", "a@a.b.-"),
+        ("文a@a.-b", ""), ("文a@a._b", ""), ("", "a@.a"), ("文", "www.a@z.com"),
+        ("文xx+", "www.foo&commat;example.org"),
+    ]
+    for before, after in retries:
+        for prefix in _PREFIXES:
+            left = prefix + before
+            text = f"{left}{after} 丙{image}</a>丁"
+            tree = checks.compare(text, [image], ("前", "甲", "丙", "丁"))
+            shown = unescape(after) + " 丙" if after else ""
+            assert tree.text.replace("\n", "") == "前" + shown + "丁"
+            raw = text.encode()
+            end = len(left.encode()) if after else raw.index(b"</a>") + 4
+            assert ReadingDocument(text).markup()[1] == [(raw.index(b"<a"), end)]
+            indexed = chunks(text)
+            assert "甲" not in indexed
+            assert ("丙" in indexed) == bool(after)
+            if after:
+                assert after + " 丙" in indexed
+            checks.changes["邮箱起点与可见后缀"] += 1
+
+    for start, stop, visible in (
+        ("<a><span hidden>", "</span></a>", True),
+        ("<a><del hidden>", "</del></a>", True),
+        ("<a><strong hidden>", "</strong></a>", False),
+        ("<span hidden><a>", "</a></span>", False),
+        ("<a><button hidden>", "</button></a>", False),
+    ):
+        for address in ("/a+b@example.org", "a+b@example.org", "/ab@example.org"):
+            text = f"前{start}{address} 丙{image}{stop}丁"
+            tree = checks.compare(text, [image], ("前", "丙", "丁"))
+            assert tree.images[0].visible == (visible and address != "/ab@example.org")
+            assert ("丙" in chunks(text)) == tree.images[0].visible
+            checks.changes["活动格式与普通子节点"] += 1
 
 
 def _records(checks: Checks) -> None:

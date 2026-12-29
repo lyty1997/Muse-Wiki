@@ -11,13 +11,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from unicodedata import category
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_inline import StateInline, emphasis, strikethrough
 from markdown_it.rules_inline.state_inline import Delimiter
 
-from docrestore.output.inline_links import literal_links, web_link
+from docrestore.output.inline_links import gfm_edge, literal_links, web_link
 
 _Rule = Callable[[StateInline, bool], bool]
 _LABEL = "docrestore_image_label"
@@ -57,13 +56,6 @@ def in_label(rule: _Rule) -> _Rule:
     return parse
 
 
-def _edge(char: str) -> int:
-    """与 micromark 一样检查相邻 UTF-16 单元。代理项本身不是标点或符号。"""
-    if not char or char in "\t\n\v\f\r\ufeff" or category(char).startswith("Z"):
-        return 1
-    return 2 if ord(char) <= 0xFFFF and category(char)[0] in "PS" else 0
-
-
 def _flanking(rule: _Rule) -> _Rule:
     def tokenize(state: StateInline, silent: bool) -> bool:
         start, first = state.pos, len(state.delimiters)
@@ -77,7 +69,7 @@ def _flanking(rule: _Rule) -> _Rule:
             order.strike_first = marker == "~"
         previous = state.src[start - 1] if start else ""
         following = state.src[state.pos] if state.pos < state.posMax else ""
-        left, right = _edge(previous), _edge(following)
+        left, right = gfm_edge(previous), gfm_edge(following)
         # 强调可紧贴其他格式标记。删除线只按相邻字符类别判定。
         marks = {"*", "_", "~"} if marker != "~" else set()
         opens = not right or (right == 2 and bool(left)) or following in marks

@@ -125,6 +125,11 @@ _FORMATTING = frozenset(
 )
 _FORMAT_BOUNDARIES = {"applet", "caption", "marquee", "object", "td", "template", "th"}
 _P_BOUNDARIES = _FORMAT_BOUNDARIES | {"button", "html", "table"} | _CLOSE_BEFORE["p"]
+# 格式结束时只弹出它所辖的普通行内元素。HTML 的特殊元素分隔结构，不能随之出栈。
+_SPECIAL = _P_BOUNDARIES | _TABLE_CONTENT | _HEAD_CONTENT | {
+    "body", "center", "dir", "frameset", "head", "iframe", "listing", "noembed",
+    "noframes", "plaintext", "select", "summary", "textarea", "xmp",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +255,9 @@ class HTMLScope(HTMLParser):
             # 浏览器保留首次声明，省略值等同空字符串。比较记录时不依赖属性顺序。
             effective = tuple(sorted((k, v or "") for k, v in attributes.items()))
             exclusion = Exclusion(tag, effective)
+        # 结束同名格式可能连带弹出普通子节点。先结束，再恢复仍活动的格式并记下新深度。
+        if tag in {"a", "nobr"}:
+            self._end_format(tag, explicit=False)
         node = _Element(tag, len(self._elements), exclusion)
         if tag == "table":
             self._pause_pending(node)
@@ -257,8 +265,6 @@ class HTMLScope(HTMLParser):
             self._reconstruct()
         if tag in _FORMATTING:
             # 段尾可能弹出格式元素，下一处正文仍会重建它。只在当前标记内匹配。
-            if tag in {"a", "nobr"}:
-                self._end_format(tag, explicit=False)
             self._formatting.append(node)
         else:
             if tag in _FORMAT_BOUNDARIES:
@@ -290,9 +296,20 @@ class HTMLScope(HTMLParser):
 
     def _end_format(self, tag: str, *, explicit: bool) -> None:
         for i in range(len(self._formatting) - 1, self._markers[-1] - 1, -1):
-            if self._formatting[i].tag == tag:
-                self._leave(self._formatting.pop(i), explicit=explicit)
-                return
+            node = self._formatting[i]
+            if node.tag != tag:
+                continue
+            # 旧格式已离开结构栈时，只需移除待恢复身份。仍在栈内时，普通子节点随它
+            # 一同结束。后开的活动格式则保留在列表里，遇到正文或新链接时再恢复。
+            if node.index >= 0:
+                while (len(self._elements) > node.index
+                       and self._elements[-1].tag not in _SPECIAL):
+                    self._pop(explicit=False)
+                for child in self._formatting[i + 1:]:
+                    if child.index == len(self._elements):
+                        child.index = -1
+            self._leave(self._formatting.pop(i), explicit=explicit)
+            return
 
     def _end(self, node: _Element, *, explicit: bool) -> None:
         # HTML 可能提前结束 Markdown 的段落。后开的兄弟节点或同名节点不归它所有。

@@ -12,13 +12,18 @@ from unicodedata import category
 from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 
-# 只识别 GFM 的三类前缀，不做通用域名猜测。邮箱须有点，最后一段以字母结束。
+# 原文按 micromark 的次序先尝试邮箱。点号只有后接字母或数字才属于域名，
+# 不能在最后一段不合格时回溯成更短的邮箱。这里匹配语法，不校验地址是否可投递。
 _WEB = re.compile(r"(?<![a-z])https?://|www\.", re.I | re.ASCII)
-_START = re.compile(
-    rf"(?P<web>{_WEB.pattern})"
-    r"|(?<![a-z0-9_+./-])[a-z0-9_+.-]++@(?P<host>[a-z0-9_-]++(?:\.[a-z0-9_-]++)+)",
+_RAW_START = re.compile(
+    r"(?<![\w+./-])(?P<mail>[\w+.-]++@[\w-]*+(?:\.[a-z0-9][\w-]*+)++(?<=[a-z]))"
+    rf"|(?P<web>{_WEB.pattern})",
     re.I | re.ASCII,
 )
+# 解码后的普通文字按 mdast 先分网址，再在各个剩余文本节点中分邮箱。
+_LOCAL = re.compile(r"[\w+.-]++", re.ASCII)
+_LOCAL_BREAK = re.compile(r"[_.+-]")
+_DOMAIN = re.compile(r"@[\w-]++(?:\.[\w-]++)++(?<=[a-zA-Z])", re.ASCII)
 _TEXT = {"text", "text_special"}
 _BREAK = re.compile(r"[ \t\\]*(?:\r\n?|\n)[ \t]*")
 _TRAIL = "!\"&'),.*:;<?]_~"
@@ -60,13 +65,13 @@ def web_link(state: StateInline) -> bool:
     """首次分词只识别原始的地址。路径中的标记不再生成图片或强调。"""
     start = state.pos
     # 一次找最近的 URL 或原分词边界。逐个 www 链接重扫整行会导致平方耗时。
-    first = re.compile(_START.pattern + "|" + state.md.inline.terminator_re.pattern,
+    first = re.compile(_RAW_START.pattern + "|" + state.md.inline.terminator_re.pattern,
                        re.I | re.ASCII)
     end: int | None
     # 前界不成立的 www 仍属普通文字，不应让 text 一次吞掉后续的有效网址。
     for match in first.finditer(state.src, start):
         if not match["web"]:
-            if not match["host"] or not match[0][-1].isalpha():
+            if not match["mail"]:
                 return False
             end, prefix = match.end(), "mailto:"
             break
@@ -90,16 +95,16 @@ def web_link(state: StateInline) -> bool:
     return True
 
 
-def _word_boundary(text: str, first: int) -> bool:
-    if not first:
-        return True
-    prev = text[first - 1]
-    return prev.isspace() or (ord(prev) <= 0xFFFF and category(prev)[0] in "PS")
+def gfm_edge(char: str) -> int:
+    """与 micromark 一样检查相邻 UTF-16 单元。代理项本身不是标点或符号。"""
+    if not char or char in "\t\n\v\f\r\ufeff" or category(char).startswith("Z"):
+        return 1
+    return 2 if ord(char) <= 0xFFFF and category(char)[0] in "PS" else 0
 
 
 def _decoded_end(text: str, match: re.Match[str]) -> int | None:
     """与 mdast 的二次转换一致。已解码文字须有词界，域名至少分为两段。"""
-    if not _word_boundary(text, match.start()):
+    if match.start() and not gfm_edge(text[match.start() - 1]):
         return None
     www = match[0][0] in "wW"
     start = match.start() if www else match.end()
@@ -117,22 +122,40 @@ def _decoded_end(text: str, match: re.Match[str]) -> int | None:
     return match.start() + len(text[match.start():end].rstrip("!\"&'),.:;<>?]}"))
 
 
+def _emails(text: str, start: int, stop: int) -> Iterator[tuple[int, int, str]]:
+    """起点被拒绝时继续试同一局部名内的词界。所有后缀共用一次域名判定。"""
+    if text.find("@", start, stop) < 0:
+        return
+    cursor = start
+    for local in _LOCAL.finditer(text, start, stop):
+        domain = _DOMAIN.match(text, local.end(), stop)
+        first = max(local.start(), cursor)
+        if domain is None or first >= local.end():
+            continue
+        # 斜杠是标点，但不能作为邮箱的直接前界。接受后不能重用已占用的域名。
+        if first > start and (text[first - 1] == "/" or not gfm_edge(text[first - 1])):
+            # 局部名只含 ASCII 字母、数字和四种标点。跳过不可能成为词界的整段。
+            boundary = _LOCAL_BREAK.search(text, first, local.end() - 1)
+            if not boundary:
+                continue
+            first = boundary.end()
+        cursor = domain.end()
+        yield first, cursor, "mailto:" + text[first:cursor]
+
+
 def _addresses(text: str) -> Iterator[tuple[int, int, str]]:
     cursor = 0
-    for match in _START.finditer(text):
+    for match in _WEB.finditer(text):
         if match.start() < cursor:
             continue
-        if match["web"]:
-            end = _decoded_end(text, match)
-            if end is None:
-                continue
-            prefix = "http://" if match[0][0] in "wW" else ""
-        else:
-            if not match[0][-1].isalpha() or not _word_boundary(text, match.start()):
-                continue
-            end, prefix = match.end(), "mailto:"
-        cursor = end
+        end = _decoded_end(text, match)
+        if end is None:
+            continue
+        yield from _emails(text, cursor, match.start())
+        prefix = "http://" if match[0][0] in "wW" else ""
         yield match.start(), end, prefix + text[match.start():end]
+        cursor = end
+    yield from _emails(text, cursor, len(text))
 
 
 def _positions(group: list[Token], start: int, edges: Iterator[int]) -> Iterator[int]:

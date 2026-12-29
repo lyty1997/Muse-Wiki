@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from html import unescape
 from typing import TypeVar
 
 from hypothesis import Phase, given, seed, settings, strategies as st
 
 from docrestore.output.exporters.html_table import parse_tables
+from docrestore.output.markdown_refs import ReadingDocument
 from docrestore.processing.table_dedup import table_signature_counts
 from tests.library.test_reading import parse
 
@@ -87,14 +89,67 @@ _LINKS = (
     "`https://localhost`", "[指向](/u)", "<https://localhost>", "文a@example.org",
     "&#x61;@example.org", "www&#46;local", "字 &amp; &#x4E2D; " + r"\*",
 )
+
+
+@dataclass(frozen=True)
+class Address:
+    """生成时记录每个显示字符的原始写法，不使用生产分词器反推位置。"""
+
+    units: tuple[str, ...]
+
+    @property
+    def raw(self) -> str:
+        return "".join(self.units)
+
+    def check(self, source: str, visible: str, indexed: str) -> None:
+        data = source.encode()
+        start = data.index(b"<a hidden>")
+        if visible:
+            right = self.units[-len(visible):]
+            assert visible == "".join(unescape(s.removeprefix("\\")) for s in right)
+            suffix = "".join(right)
+            prefix = self.raw.removesuffix(suffix)
+            end = data.index(self.raw.encode()) + len(prefix.encode())
+            assert suffix in indexed
+        else:
+            end = data.index(b"</a>") + len(b"</a>")
+        assert ReadingDocument(source).markup()[1] == [(start, end)], (source, visible)
+
+
+@st.composite
+def _address(draw: st.DrawFn) -> Address:
+    # 先生成局部名的词段和分界，允许多个重试位置。每个单位恰好解码为一个字符。
+    lead = draw(st.sampled_from(("/", "", "文", "😀", "(", "&#47;", r"\/", "／")))
+    word = st.text(alphabet="abZ19", min_size=1, max_size=4)
+    parts = list(draw(word))
+    for _ in range(draw(st.integers(0, 2))):
+        sign = draw(st.sampled_from(("+", ".", "-", "_")))
+        parts.append(draw(st.sampled_from((sign, "\\" + sign, f"&#{ord(sign)};"))))
+        parts.extend(draw(word))
+    at = draw(st.sampled_from(("@", "&#64;", r"\@", "&commat;")))
+    domain = draw(st.sampled_from(("example", "a-b", "x_1", "x.y", "1", "")))
+    dot = draw(st.sampled_from((".", "&#46;", r"\.")))
+    tail = draw(st.sampled_from((
+        "org", "a", "x2", "y_", "a-", "org.", "x.a", "-a", "_b", "c.-",
+    )))
+    if lead:
+        parts.insert(0, lead)
+    return Address((*parts, at, *domain, dot, *tail))
+
+
 _LINK = st.tuples(
-    _FORMAT, st.sampled_from(_LINKS), st.sampled_from(("", "> ", "- ", "## ")),
+    _FORMAT, st.one_of(_address(), st.sampled_from(_LINKS)),
+    st.sampled_from(("", "> ", "- ", "## ")),
     st.booleans(), st.booleans(), st.booleans(),
+    st.sampled_from(("span", "del", "strong", "button")),
 )
 
 
-def link(checks: Checks, item: tuple[Format, str, str, bool, bool, bool]) -> None:
-    fmt, token, prefix, split, same, html = item
+def link(
+    checks: Checks, item: tuple[Format, str | Address, str, bool, bool, bool, str],
+) -> None:
+    fmt, value, prefix, split, same, html, scope = item
+    token = value.raw if isinstance(value, Address) else value
     path = "images/a.png" if same else "images/b.png"
     left = f'<img src="{path}" alt="内">' if html else f"![内]({path})"
     right = "![外](images/a.png)"
@@ -111,7 +166,23 @@ def link(checks: Checks, item: tuple[Format, str, str, bool, bool, bool]) -> Non
     assert one not in text
     assert (two in text) == (two in expected.text), (source, expected, text)
     assert three in text
+    if isinstance(value, Address):
+        middle = expected.text.replace("\n", "").split("前", 1)[1].removesuffix(three)
+        value.check(source, middle.removesuffix(" " + two), text)
+        checks.changes["结构化邮箱可见" if middle else "结构化邮箱隐藏"] += 1
     checks.changes["段间链接" if split else "段内链接"] += 1
+
+    # 同样的候选放入旧链接的不同子节点。新链接可能结束父级，子节点未必一起结束。
+    nested = fmt.wrap(
+        f"{prefix}前<a hidden>{one}{gap}<{scope} hidden>藏 {token} {two}{left}"
+        f"</{scope}>回</a>{three}{right}",
+    )
+    marks = (one, "藏", two, "回", three)
+    tree = checks.compare(nested, [left, right], marks)
+    indexed = chunks(nested)
+    for mark in marks:
+        assert (mark in tree.text) == (mark in indexed), (nested, tree, indexed)
+    checks.changes[f"链接内嵌 {scope}"] += 1
 
 
 _CAPTIONS = (

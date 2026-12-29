@@ -3,9 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { Element, ElementContent, Root, Text } from "hast";
-import type { FootnoteDefinition, FootnoteReference, Parent as MdParent, Text as MdText } from "mdast";
+import type { FootnoteDefinition, FootnoteReference, Parent as MdParent } from "mdast";
 import { markdownLineEnding } from "micromark-util-character";
-import { decodeString } from "micromark-util-decode-string";
 import { codes } from "micromark-util-symbol";
 import type { Construct, State } from "micromark-util-types";
 import type { Options } from "react-markdown";
@@ -15,6 +14,7 @@ import type { Material, Preview } from "../../api/library";
 import type { ReadingPage } from "../../api/revisions";
 import { htmlAtSourceOffsets } from "../task/imageTargets";
 import { HTML_TAG } from "../task/protectedRegions";
+import { readingLinks, textSlices, textSyntax, type Origins } from "./readingLinks";
 
 declare module "mdast" {
   interface FootnoteDefinitionData {
@@ -123,58 +123,13 @@ function firstOverlap(ranges: Span[], start: number): number {
   return left;
 }
 
-/** 分行验证容器前缀及解码。只按原文中的边界切分，不能从解码后长度反推位置。 */
-function textSlices(node: MdText, source: string, cuts: number[]): MdText[] {
-  const pos = node.position;
-  const start = pos?.start.offset;
-  const end = pos?.end.offset;
-  if (!pos || start === undefined || end === undefined) throw new Error("INVALID_REVISION");
-  const raw = source.slice(start, end).split(/(\r\n?|\n)/u);
-  const pieces: MdText[] = [];
-  let offset = start;
-  let index = 0;
-  let consumed = 0;
-  let line = pos.start.line;
-  let column = pos.start.column;
-  for (const [i, part] of raw.entries()) {
-    const decoded = decodeString(part);
-    // 实体本身可以解码成换行。只让原文物理换行推进行号，续行最多剥离实际容器前缀。
-    let prefix = 0;
-    if (i > 0 && i % 2 === 0 && !node.value.startsWith(decoded, consumed)) {
-      const indent = /^[ \t>]+/u.exec(decoded)?.[0].length ?? 0;
-      const kept = /^[ \t>]+/u.exec(node.value.slice(consumed, consumed + indent))?.[0].length ?? 0;
-      prefix = indent - kept;
-      if (!/^[ \t>]+$/u.test(part.slice(0, prefix))) throw new Error("INVALID_REVISION");
-    }
-    const stop = offset + part.length;
-    offset += prefix;
-    column += prefix;
-    let value = "";
-    while (offset < stop) {
-      while ((cuts[index] ?? Infinity) <= offset) index++;
-      const next = Math.min(stop, cuts[index] ?? stop);
-      const text = decodeString(source.slice(offset, next));
-      value += text;
-      const first = { offset, line, column };
-      column += next - offset;
-      if (i % 2 === 1) { line++; column = 1; }
-      pieces.push({ type: "text", value: text, position: { start: first, end: { offset: next, line, column } } });
-      offset = next;
-    }
-    if (value !== decoded.slice(prefix) || !node.value.startsWith(value, consumed)) throw new Error("INVALID_REVISION");
-    consumed += value.length;
-  }
-  if (consumed !== node.value.length) throw new Error("INVALID_REVISION");
-  return pieces;
-}
-
 /** GFM 的二次链接转换会同时丢弃链接和前后文字的位置。先隔开并清空隐藏片段。 */
-function protectText(parent: MdParent, source: string, ranges: Span[]): void {
+function protectText(parent: MdParent, source: string, ranges: Span[], origins: Origins): void {
   for (let i = parent.children.length - 1; i >= 0; i--) {
     const node = parent.children[i];
     if (!node) continue;
-    if ("children" in node) protectText(node, source, ranges);
-    if (node.type !== "text") continue;
+    if ("children" in node) protectText(node, source, ranges, origins);
+    if (node.type !== "text" && node.type !== "break") continue;
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
     if (start === undefined || end === undefined) continue;
@@ -182,16 +137,20 @@ function protectText(parent: MdParent, source: string, ranges: Span[]): void {
     const first = ranges[index];
     if (!first || first.start >= end) continue;
     if (first.start <= start && first.end >= end) {
-      node.value = "";
+      // 硬换行稍后会生成 br 和没有位置的换行文字。必须在这两者分开之前裁剪。
+      if (node.type === "break") parent.children.splice(i, 1);
+      else node.value = "";
       continue;
     }
+    if (node.type !== "text") continue;
     const cuts: number[] = [];
     for (let j = index; j < ranges.length; j++) {
       const span = ranges[j];
       if (!span || span.start >= end) break;
       cuts.push(span.start, span.end);
     }
-    const pieces = textSlices(node, source, cuts);
+    const pieces = textSlices(source, node, origins, { raw: cuts });
+    if (!pieces) throw new Error("INVALID_REVISION");
     for (const piece of pieces) {
       const at = piece.position?.start.offset;
       if (at !== undefined && (ranges[firstOverlap(ranges, at)]?.start ?? Infinity) <= at) piece.value = "";
@@ -203,6 +162,7 @@ function protectText(parent: MdParent, source: string, ranges: Span[]): void {
 /** 在 HTML 重建之前按来源裁剪。空注释隔开不连续的文本，防止 parse5 把它们合成一个选区。 */
 export function readingVisibility({ source, ranges }: Projection): (tree: Root) => void {
   function visit(parent: Root | Element): void {
+    let separate = false;
     for (let i = parent.children.length - 1; i >= 0; i--) {
       const node = parent.children[i];
       if (!node) continue;
@@ -225,7 +185,10 @@ export function readingVisibility({ source, ranges }: Projection): (tree: Root) 
       }
       if (node.type !== "raw" && node.type !== "text") continue;
       const raw = source.slice(start, end);
-      if (node.type === "raw") node.value = htmlAtSourceOffsets(raw, node.value);
+      if (node.type === "raw") {
+        node.value = htmlAtSourceOffsets(raw, node.value);
+        separate ||= node.value.startsWith("</");
+      }
       if (!first || first.start >= end) continue;
       // raw 已对齐容器。普通文字只有与源串逐字相同才可使用原偏移切开。
       if (node.type === "text" ? node.value !== raw : node.value.length !== raw.length) {
@@ -248,6 +211,16 @@ export function readingVisibility({ source, ranges }: Projection): (tree: Root) 
       }
       parent.children.splice(i, 1, ...pieces);
     }
+    // 原生元素已隐式闭合时，HTML 重建会忽略它的结束标签并合并两侧正文。
+    // 在原文不连续处留下边界，避免它把标签的字节也算入同一文本节点。
+    if (separate && parent.type === "element") {
+      parent.children = parent.children.flatMap((node, index): ElementContent[] => {
+        if (node.type === "raw" && node.value.startsWith("</") && parent.children[index + 1]?.type === "text") {
+          return [node, { type: "comment", value: "" }];
+        }
+        return [node];
+      });
+    }
   }
   return visit;
 }
@@ -258,13 +231,19 @@ export function readingSyntax(
 ): void {
   const data = this.data();
   const extensions = data.micromarkExtensions ??= [];
-  if (ranges.length > 0) {
-    (data.fromMarkdownExtensions ??= []).unshift({
-      transforms: [(tree) => { protectText(tree, source, ranges); }],
-    });
-  }
+  const syntax = textSyntax(source);
+  const links = readingLinks(source, syntax.origins);
+  (data.fromMarkdownExtensions ??= []).unshift({
+    enter: syntax.enter,
+    exit: syntax.exit,
+    transforms: [(tree) => {
+      if (ranges.length > 0) protectText(tree, source, ranges, syntax.origins.get(tree) ?? new Map());
+      links.before(tree);
+    }],
+  });
   // 脚注标号结束于冒号。后续空行和缩进可能已属于另一个块的排除范围。
-  (data.fromMarkdownExtensions ??= []).push({
+  data.fromMarkdownExtensions.push({
+    transforms: [links.after],
     exit: {
       definitionMarker(token) {
         const node = this.stack.at(-1);

@@ -496,6 +496,39 @@ it.each(["[r]: images/a.png \"备注\"", "> [r]: images/a.png\r\n>   \"备注\""
 );
 
 it.each([
+  ["\uFEFF> 甲&#32; \r\n>  ", false],
+  ["- 甲\t\n  ", false],
+  ["> - 甲  \n>   ", true],
+  ["[^n]: 甲 \n    ", false],
+] as const)("可见续行按实际语法保留硬换行和链接原文 %j", (prefix, hard) => {
+  const raw = "b&#64;example.org";
+  const item = block(prefix + raw + " 丙");
+  const root = show([item], [], fixedBlock(item, []));
+  expect(Boolean(root.querySelector("br"))).toBe(hard);
+  const link = textOf(root, "a [data-from]");
+  expect(link.data).toBe("b@example.org");
+  const start = item.start + length(prefix);
+  expect(selectionRanges(root, select(link), [item])).toMatchObject([
+    { start, end: start + length(raw), quote: raw, approximate: false },
+  ]);
+  selected(root, item, "丙");
+});
+
+it.each([
+  ["<a hidden>甲 /a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲 \n/a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲 \r\n> /a+", "b&#64;example.org 丙", "</a>"],
+  ["<a hidden>甲\t\n>  /a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲\\ \n> /a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲\\\t\r\n> /a+", "b&#64;example.org 丙", "</a>"],
+  ["<a hidden>甲\\\\ \n> /a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲\\  \n> /a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲&#32; \t\r\n> &#47;a+", "b&#64;example.org 丙", "</a>"],
+  ["<a hidden>甲  \n> /a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲\\\r\n> /a+", "b@example.org 丙", "</a>"],
+  ["<a hidden>甲 \n> /ab@example.org 丙</a>", "", ""],
+  ["<a hidden>甲 /a&#43;", "b&#64;example.org 丙", "</a>"],
+  ["<a hidden>乙 /a+", "b@example.org 丙 b@example.org", "</a>"],
   ["<a hidden>甲 ", "https&#58;//example.org 丙", "</a>"],
   [String.raw`<a hidden>甲 &amp; \* `, String.raw`a\@example.org 丙`, "</a>"],
   ["<a hidden>甲\r\n> 次段 &amp; ", "https&#58;//example.org 丙", "</a>"],
@@ -533,11 +566,28 @@ it.each([
     await waitFor(() => { expect(root.querySelector("img")?.alt).toBe("图"); });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(root.querySelector(".lib-placeholder,.lib-warning")).toBeNull();
-    const visible = link.replace("&#58;", ":").replace(String.raw`\@`, "@");
+    const visible = link.replace("&#58;", ":").replace("&#64;", "@").replace(String.raw`\@`, "@");
     expect(root.textContent.trim()).toBe("前😀" + visible + "丁");
+    expect(root.querySelector("br")).toBeNull();
     selected(root, item, "前😀");
-    if (!link) selected(root, item, "丁");
-    // 跨丢失位置的链接和图片时只能整块核对，必须剔除隐藏范围和图片原文。
+    selected(root, item, "丁");
+    if (link) {
+      selected(root, item, "丙");
+      const spans = [...root.querySelectorAll("a [data-from]")];
+      const parts = link.split(" 丙");
+      let cursor = item.start + length(prefix + hidden);
+      expect(spans).toHaveLength(parts.length === 2 && parts[1] ? 2 : 1);
+      for (const [index, span] of spans.entries()) {
+        const text = span.firstChild;
+        if (!(text instanceof Text)) throw new Error("NO_LINK_TEXT");
+        const quote = parts[index]?.trim() ?? "";
+        expect(selectionRanges(root, select(text), [item])).toMatchObject([
+          { start: cursor, end: cursor + length(quote), quote, approximate: false },
+        ]);
+        cursor += length(quote + " 丙 ");
+      }
+    }
+    // 跨图片的选区只能整块核对，必须剔除隐藏范围和图片原文。
     const range = document.createRange();
     const wrapper = root.querySelector("[data-evidence]");
     if (!wrapper) throw new Error("NO_EVIDENCE");

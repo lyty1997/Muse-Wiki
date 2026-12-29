@@ -413,6 +413,72 @@ def test_literal_link_context_and_visibility(value: str, *, visible: bool) -> No
     assert [f.caption for f in builder.figures] == (["内", "外"] if visible else ["外"])
 
 
+@pytest.mark.parametrize(("before", "literal", "tail", "target"), [
+    ("/a+", "b@example.org", "", "mailto:b@example.org"),
+    ("/a.", "b&#64;example.org", "", "mailto:b@example.org"),
+    (r"\/a\-", r"b\@example.org", "", "mailto:b@example.org"),
+    ("文a_", "b&commat;example.org", "", "mailto:b@example.org"),
+    ("😀a&#43;", "b-c.d@x.io", "", "mailto:b-c.d@x.io"),
+    ("文", "www.a@z.com", "", "mailto:www.a@z.com"),
+    ("文xx+", "www.foo&commat;example.org", "", "http://www.foo@example.org"),
+    ("文", "a@a.b", ".-c", "mailto:a@a.b"),
+    ("", "a&#64;a.-b", "", "mailto:a@a.-b"),
+    ("", "a@.a", "", "mailto:a@.a"),
+    ("文a@a.-b", "", "", ""), ("文a@a._b", "", "", ""),
+    ("文a&#64;a.-b", "", "", ""), ("/ab@example.org", "", "", ""),
+    ("/a+b@a.b.2", "", "", ""), ("a&#64;.a", "", "", ""),
+])
+def test_autolink_boundaries(
+    before: str, literal: str, tail: str, target: str,
+) -> None:
+    """按锁定的 GFM 树预标原文。目标相同也须逐项对账起止和出现身份。"""
+    first, second = "![内](images/a.png)", "![外](images/a.png)"
+    head = "前<a hidden>甲" + first + r" &amp; \* " + before
+    inner = head + literal + tail + " 丙" + second + "</a>"
+    source = inner + "丁"
+    tokens = _PARSER.parseInline(source)[0].children or []
+    opened = [t for t in tokens if t.type == "link_open"]
+    closed = [t for t in tokens if t.type == "link_close"]
+    assert [t.attrs["href"] for t in opened] == ([target] if target else [])
+    bounds = [source[a.meta["edge"]:b.meta["edge"] + 1]
+              for a, b in zip(opened, closed, strict=True)]
+    assert bounds == ([literal] if target else [])
+    images, ranges = reading_markup(source)
+    assert ranges == [(len("前".encode()), len((head if target else inner).encode()))]
+    assert [i.visible for r in images.values() for i in r] == [False, bool(target)]
+    # 内层链接只能结束自己的作用域。真实的外层隐藏元素仍然生效。
+    wrapped = f"开<strong hidden>{source}</strong>"
+    images, ranges = reading_markup(wrapped + second)
+    assert ranges == [(len("开".encode()), len(wrapped.encode()))]
+    assert [i.visible for r in images.values() for i in r] == [False, False, True]
+
+
+@pytest.mark.parametrize("closing", [
+    "a+b@example.org", "/a+b@example.org", "[链](url)",
+])
+@pytest.mark.parametrize(("start", "stop", "visible"), [
+    ("<a><span hidden>", "</span></a>", True),
+    ("<a><del hidden><em>", "</em></del></a>", True),
+    ("<a><em><mark hidden>", "</mark></em></a>", True),
+    ("<a><span><strong hidden>", "</strong></span></a>", False),
+    ("<span hidden><a>", "</a></span>", False),
+    ("<a><button hidden>", "</button></a>", False),
+])
+def test_formatting_end_respects_structural_ancestry(
+    start: str, stop: str, closing: str, *, visible: bool,
+) -> None:
+    image = "![尾](images/a.png)"
+    lead = f"前{start}甲{image} "
+    source = f"{lead}{closing} 丙{image}{stop}丁{image}"
+    images, hidden = reading_markup(source)
+    assert [i.visible for r in images.values() for i in r] == [False, visible, True]
+    if visible:
+        before = lead + ("/a+" if closing.startswith("/") else "")
+        assert hidden[0][1] == len(before.encode())
+    else:
+        assert hidden[0][1] > source.encode().index("丙".encode())
+
+
 def test_literal_link_consumes_path_before_image_recognition() -> None:
     text = "https://example.org![内](images/a.png) ![外](images/a.png)"
     images, spans = reading_markup(text)
