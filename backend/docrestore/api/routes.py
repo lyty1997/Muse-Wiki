@@ -68,6 +68,7 @@ from docrestore.api.schemas import (
     CodeLayoutPayload,
     CodeLineBoxPayload,
     CreateTaskRequest,
+    LLMConfigRequest,
     CropBox,
     CropDetectItem,
     CropDetectRequest,
@@ -1752,6 +1753,19 @@ async def create_task(
         return await _create_task_with_reserved_source(req, manager)
 
 
+def _swap_llm_config(req: LLMConfigRequest, manager: TaskManager) -> LLMConfig:
+    swap = manager.pipeline.llama_swap
+    if (not swap or req.provider != "local" or req.model != swap.model
+            or req.api_base or req.api_key):
+        raise ApiBusinessError(
+            APIErrorCode.LLM_API_BASE_REJECTED, 400, "本机轮换配置不匹配",
+        )
+    config = swap.config()
+    if req.enable_refine is not None:
+        config.enable_refine = req.enable_refine
+    return config
+
+
 async def _create_task_with_reserved_source(
     req: CreateTaskRequest,
     manager: TaskManager,
@@ -1767,7 +1781,9 @@ async def _create_task_with_reserved_source(
     )
 
     llm_cfg: LLMConfig | None = None
-    if req.llm is not None:
+    if req.llm is not None and req.llm.llama_swap:
+        llm_cfg = _swap_llm_config(req.llm, manager)
+    elif req.llm is not None:
         # 请求级 api_base 先过 SSRF 守卫：私网/链路本地/内网/非白名单拒，
         # 环回放行（本地 LLM）。失败 400 fail-fast 不建任务，
         # DNS 解析包进 to_thread（#33）。
@@ -3905,7 +3921,9 @@ async def get_ocr_status(request: Request) -> OCRStatusResponse:
     em = _get_engine_manager(request)
     ocr_config = em.current_config
     default_ocr = em.default_config
+    swap = getattr(request.app.state, "llama_swap", None)
     return OCRStatusResponse(
+        llama_swap_model=swap.model if swap else "",
         current_model=em.current_model,
         default_model=default_ocr.model,
         available_providers=_available_ocr_providers(default_ocr),
@@ -4074,7 +4092,11 @@ async def warmup_ocr_engine(
     async def _do_warmup() -> None:
         """后台执行引擎预热。"""
         try:
-            await em.ensure(warmup_config)
+            swap = getattr(request.app.state, "llama_swap", None)
+            if swap:
+                await swap.warmup(warmup_config)
+            else:
+                await em.ensure(warmup_config)
             logger.info(
                 "OCR 引擎预热完成: %s (GPU %s, pipeline=%s, UVDoc=%s)",
                 effective_model, target_gpu, warmup_config.paddle_pipeline,

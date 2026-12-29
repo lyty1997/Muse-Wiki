@@ -55,7 +55,7 @@ def refill_api_key_from_env(llm: LLMConfig) -> LLMConfig:
     返回:
         需回填时为带 ``api_key`` 的新 ``LLMConfig``；否则为原对象。
     """
-    if llm.api_key:
+    if llm.llama_swap or llm.api_key:
         return llm
     env_key = os.environ.get(ENV_LLM_API_KEY, "").strip()
     if not env_key:

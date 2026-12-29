@@ -147,6 +147,27 @@ describe("TaskForm", () => {
     cleanup();
   });
 
+  it.each([true, false])("本机轮换不发送已保存的端点，已保存=%s", async saved => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const model = "demo-local";
+    if (saved) {
+      localStorage.setItem("docrestore_llm_config", JSON.stringify({
+        model: "other", provider: "cloud", api_base: "https://example.invalid/v1",
+      }));
+    }
+    getOcrStatusMock.mockResolvedValue({ ...DEVELOPMENT_OCR_STATUS, llama_swap_model: model });
+    render(<LanguageProvider><TaskForm onSubmit={onSubmit} disabled={false} /></LanguageProvider>);
+    const toggle = await screen.findByRole("checkbox", { name: /demo-local/u });
+    expect((toggle as HTMLInputElement).checked).toBe(!saved);
+    if (saved) await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "mock source" }));
+    await user.click(screen.getByRole("button", { name: "开始处理" }));
+    expect(onSubmit.mock.calls[0]?.[2]).toEqual({
+      provider: "local", model, llama_swap: true, enable_refine: true,
+    });
+  });
+
   it("在任务设置中说明实体识别和插图脱敏的范围", async () => {
     const user = userEvent.setup();
     render(

@@ -324,6 +324,7 @@ export const en: Record<TranslationKey, string> = {
   "taskForm.gpuAuto": "Auto (recommended)",
   "taskForm.gpuAutoWithHint": "Auto ({hint})",
   "taskForm.llmConfigExpanded": "▾ LLM Refinement Settings",
+  "taskForm.llamaSwap": "Refine locally with {model} (release GPU memory after OCR finishes)",
   "taskForm.llmConfigCollapsed": "▸ LLM Refinement Settings",
   "taskForm.providerLabel": "Provider",
   "taskForm.provider_cloud": "Cloud API",

@@ -422,6 +422,10 @@ class GPUListResponse(BaseModel):
 
 - 行为：创建任务记录 → `asyncio.create_task(run_task(...))` 异步运行 → 立即返回 `TaskResponse`
 - 可选字段 `llm`、`ocr`、`pii` 覆盖服务启动时的配置。路由合成完整快照，任务与续跑沿用同一请求选择。
+- 单卡轮换启用时，`GET /ocr/status` 返回 `llama_swap_model` 别名。选择该预设提交
+  `llm.provider=local`、`llm.model=别名` 和 `llm.llama_swap=true`，由后端绑定专用回环端点，
+  传入其他地址或凭据会被拒绝。
+  空配置的网页默认选中预设，已有保存配置仍由用户选择。关闭精修时不加载模型。
 - 文档照片固定使用画布预处理、PP 版面识别、PaddleOCR-VL 与成稿核验。创建、重试和续跑时，
   若选中的照片配置了其他引擎、其他 Paddle pipeline、UVDoc 或 VL 二次裁图，API 在登记任务前返回
   `400 OCR_OPTION_UNSUPPORTED`。代码、PPT、PDF 渲染页和直接解析的 PPTX 各按原有输入契约处理。

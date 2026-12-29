@@ -316,6 +316,7 @@ export const zhCN = {
   "taskForm.gpuAuto": "自动选择（推荐）",
   "taskForm.gpuAutoWithHint": "自动（{hint}）",
   "taskForm.llmConfigExpanded": "▾ LLM 精修配置",
+  "taskForm.llamaSwap": "本机精修 · {model}（整册识别完成后释放 OCR 显存）",
   "taskForm.llmConfigCollapsed": "▸ LLM 精修配置",
   "taskForm.providerLabel": "Provider",
   "taskForm.provider_cloud": "云端 API",

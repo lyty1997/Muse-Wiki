@@ -292,11 +292,27 @@ Pipeline._reassemble()  # 简单 join
          └─ parse_gaps()（最终精修也可能产生新的 gap）
 ```
 
+### 单卡轮换
+
+Linux 开发入口 `scripts/start.sh` 从 `~/.config/muse-wiki/llama-swap-model` 读取单行模型别名，
+环境变量 `DOCRESTORE_LLAMA_SWAP_MODEL` 优先，显式空值关闭。仅限一个后端进程独占一个
+用户自装的 `muse-wiki-llama.service`。该服务须以前台进程监听 `127.0.0.1:18081`，
+提供免密 OpenAI 兼容接口，模型别名须与配置一致。不启用开机自启，不共用外部推理负载。
+只允许服务端配置启用，生产 runtime 不读取此选项，请求不能指定单元名或可执行文件。
+
+轮换模式下，分册与预热排队。先停专用单元，画布和 OCR 在原有 GPU 锁下运行。
+整册生产者结束前不启动精修。首个实际模型请求在出云策略检查后释放 OCR worker 和推理服务，
+确认退出后再启动专用单元，检查模型 ID。复识按本册配置恢复引擎。失败不回退云端。
+切换只控制本机既有单元，模型安装、校验及更新仍由部署人管理。
+完成精修后模型保持驻留，下一册、预热或重启后端会先卸载它。空闲时可执行
+`systemctl --user stop muse-wiki-llama.service` 释放显存。以
+`DOCRESTORE_LLAMA_SWAP_MODEL= ./scripts/start.sh` 启动可临时禁用轮换。
+
 ## 8. 托管本地 LLM 的目标边界
 
-当前实现只负责调用用户提供的 OpenAI 兼容本地端点：用户仍需自行安装模型、启动 Ollama/vLLM/
-`llama-server`，并在任务配置中填写 `model` 和 `api_base`。仓库目前没有产品级模型 catalog、下载校验、
-受管进程、更新回滚或一键部署 UI。
+常规本地模式由用户自行安装模型、启动 Ollama/vLLM/`llama-server`，并在任务配置中填写
+`model` 和 `api_base`。上面的开发预设可代为启停已安装的服务并填写端点。
+仓库目前没有产品级模型 catalog、下载校验、受管进程、更新回滚或一键部署 UI。
 
 目标态会新增独立的 `managed_local` 路径：Linux runtime 管理固定推理 binary 和 GGUF 模型生命周期，
 向本层内部注入 loopback 端点与精确模型身份；现有用户自建端点保留为 `external_local` 高级模式。

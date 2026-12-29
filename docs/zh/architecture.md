@@ -336,6 +336,9 @@ docrestore/
 - 流式按标题/空行切段，段长 L* 由 `RateController` 运行时自适应
 - 相邻段保留 backward overlap 提供上下文（拼入段文本，由 LLM 精修时去重）
 - 支持云端（litellm）和本地（OpenAI 兼容 API：vLLM / ollama / llama.cpp）两种 provider
+- Linux 单进程开发服务可显式启用[单卡轮换](backend/llm.md#单卡轮换)。
+  只控制用户预装的固定 systemd 单元。整册 OCR 完成后，首次实际精修才释放 OCR；
+  再次识别前停止该单元。未启用时保留原有流式并行。
 - 当前本地 provider 仍要求用户自行部署端点；产品内托管 `llama.cpp`、模型生命周期、readiness 和
   Pipeline 内部端点注入属于 [托管本地 LLM 路线](managed-local-llm-roadmap.md)，L1 的目标组件与事务
   契约见 [详细设计](managed-local-llm-design.md)；两者均尚未实现

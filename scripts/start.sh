@@ -30,6 +30,8 @@ DocRestore 启动脚本
   后端:
     BACKEND_HOST   后端监听地址 (默认 127.0.0.1 仅本机; 手机/局域网访问改 0.0.0.0 并配 DOCRESTORE_API_TOKEN)
     BACKEND_PORT   后端监听端口 (默认 8000)
+    DOCRESTORE_LLAMA_SWAP_MODEL
+                   单卡轮换模型别名（Linux 用户服务，空值关闭，默认读取 ~/.config/muse-wiki/llama-swap-model）
   前端:
     FRONTEND_HOST  Vite 监听地址 (默认 127.0.0.1 仅本机; 局域网/手机访问改 0.0.0.0)
     FRONTEND_PORT  Vite dev server 端口 (默认 5173)
@@ -195,6 +197,17 @@ start_backend() {
 
     # 把实际绑定地址传给后端 bind 守卫：insecure 无鉴权模式绑非环回则拒启
     export DOCRESTORE_BIND_HOST="$BACKEND_HOST"
+    # 只读取模型别名，不执行本机配置中的命令。显式空变量关闭轮换。
+    local swap_file="$HOME/.config/muse-wiki/llama-swap-model"
+    if [[ ! -v DOCRESTORE_LLAMA_SWAP_MODEL && -f "$swap_file" ]]; then
+        DOCRESTORE_LLAMA_SWAP_MODEL="$(<"$swap_file")"
+        export DOCRESTORE_LLAMA_SWAP_MODEL
+    fi
+    if [[ -n "${DOCRESTORE_LLAMA_SWAP_MODEL:-}" ]]; then
+        export LITELLM_LOCAL_MODEL_COST_MAP=True
+        export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+        export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+    fi
 
     # setsid 让 uvicorn 独立 session：SSH 断线 / VS Code 终端关闭时内核
     # 对 session leader 广播 SIGHUP 不再波及 uvicorn。start.sh 自己已 trap

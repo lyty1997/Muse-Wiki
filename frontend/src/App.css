@@ -3767,7 +3767,14 @@ label.server-entry {
   user-select: none;
 }
 
+.form-group label.llama-swap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .llm-remember input[type="checkbox"] {
+  width: auto;
+  flex: none;
   margin: 0;
   cursor: pointer;
 }

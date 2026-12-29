@@ -578,6 +578,13 @@ class EngineManager:
             )
             return engine
 
+    async def release_for_inference(self) -> None:
+        """沿用切换锁顺序，确认旧 worker 和 server 退出后才允许占用同卡。"""
+        async with self._switch_lock, self._gpu_lock:
+            self._raise_if_termination_failed()
+            self._raise_if_runtime_rejected()
+            await self._shutdown_current(strict=True)
+
     async def shutdown(self) -> None:
         """应用关闭时调用：释放引擎 + ppocr-server。"""
         async with self._switch_lock:
@@ -718,6 +725,7 @@ class EngineManager:
         self,
         *,
         preserve_ppocr_server: bool = False,
+        strict: bool = False,
     ) -> None:
         """关闭当前引擎；按切换类型决定是否同时关闭 ppocr-server。
 
@@ -728,7 +736,9 @@ class EngineManager:
         engine_termination_error: ProcessTerminationError | None = None
         try:
             try:
-                engine_termination_error = await self._shutdown_current_engine()
+                engine_termination_error = await self._shutdown_current_engine(
+                    strict=strict,
+                )
             finally:
                 if not preserve_ppocr_server:
                     await self._shutdown_current_server(
@@ -743,6 +753,7 @@ class EngineManager:
 
     async def _shutdown_current_engine(
         self,
+        *, strict: bool = False,
     ) -> ProcessTerminationError | None:
         """关闭 worker；终止未确认时锁存并保留句柄。"""
         engine = self._engine
@@ -772,6 +783,10 @@ class EngineManager:
             self._record_termination_failure(exc)
             return exc
         except Exception as exc:
+            if strict:
+                failure = ProcessTerminationError(0)
+                self._record_termination_failure(failure)
+                raise failure from exc
             if self._production_runtime:
                 logger.warning(
                     "引擎 shutdown 异常: %s",

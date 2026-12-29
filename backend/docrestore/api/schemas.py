@@ -34,6 +34,8 @@ from docrestore.pipeline.config import LocalEntityReviewId, validate_gpu_device_
 class LLMConfigRequest(BaseModel):
     """LLM 配置（请求级覆盖）"""
 
+    llama_swap: bool = False
+
     #: provider 选择：``cloud`` 走云端 API（litellm 默认路径，含 PII 实体识别），
     #: ``local`` 走本地 OpenAI 兼容服务（vLLM / ollama / llama.cpp 等，
     #: 数据不出本地、跳过 LLM 实体识别只走 regex 脱敏）。
@@ -599,6 +601,8 @@ class OCRWarmupRequest(BaseModel):
 
 class OCRStatusResponse(BaseModel):
     """OCR 引擎状态响应"""
+
+    llama_swap_model: str = ""
 
     current_model: str
     #: 服务端当前部署的 canonical 默认模型，不随上一笔任务漂移。

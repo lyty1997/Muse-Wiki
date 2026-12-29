@@ -84,6 +84,7 @@ from docrestore.ocr.hardware_profile import (
 )
 from docrestore.persistence.database import TaskDatabase
 from docrestore.pipeline.config import PipelineConfig
+from docrestore.pipeline.llama_swap import LlamaSwap, single_backend
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.pipeline.scheduler import PipelineScheduler
 from docrestore.pipeline.task_manager import TaskManager
@@ -556,10 +557,14 @@ def create_app(  # noqa: C901
     # 早期安装；uvicorn 已先 configure_logging 配好 uvicorn.access logger（幂等）。
     install_access_log_redaction()
 
+    swap_alias = ""
     if auto_configure:
         _auto_configure_paddle(config)
         _auto_configure_deepseek(config)
-        _auto_configure_ocr_acceleration(config)
+        if not production:
+            swap_alias = os.environ.get("DOCRESTORE_LLAMA_SWAP_MODEL", "").strip()
+        if not swap_alias:
+            _auto_configure_ocr_acceleration(config)
         _auto_configure_llm(config)
     # 鉴权 fail-closed：显式 token / insecure 逃生口 / 默认自动生成持久 token
     configure_auth_from_env(allow_insecure=not production)
@@ -622,6 +627,9 @@ def create_app(  # noqa: C901
                 switch_observer=switch_observer,
             )
             pipeline.set_engine_manager(engine_manager)
+            if swap_alias:
+                pipeline.llama_swap = LlamaSwap(engine_manager, swap_alias)
+        app.state.llama_swap = pipeline.llama_swap
 
         try:
             await pipeline.initialize()
@@ -666,7 +674,10 @@ def create_app(  # noqa: C901
                             config.ocr.model,
                             config.ocr.gpu_id,
                         )
-                        await engine_manager.ensure()
+                        if pipeline.llama_swap:
+                            await pipeline.llama_swap.warmup()
+                        else:
+                            await engine_manager.ensure()
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -936,10 +947,19 @@ def create_app(  # noqa: C901
                     raise RuntimeError(_RUNTIME_SHUTDOWN_FAILED) from None
                 raise shutdown_failures[0]
 
+    @asynccontextmanager
+    async def swapped_lifespan(app: FastAPI) -> AsyncIterator[None]:
+        from docrestore.ocr.gpu_detect import refresh
+        async with single_backend(swap_alias):
+            await asyncio.to_thread(refresh)
+            _auto_configure_ocr_acceleration(config)
+            async with lifespan(app):
+                yield
+
     app = FastAPI(
         title="DocRestore",
         version=pkg_version("docrestore"),
-        lifespan=lifespan,
+        lifespan=swapped_lifespan if swap_alias else lifespan,
         redirect_slashes=False,
     )
     app.state.storage = app_storage

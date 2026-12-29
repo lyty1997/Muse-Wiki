@@ -116,6 +116,7 @@ from docrestore.models import (
 from docrestore.ocr.base import OCREngine, OCRInputMismatch, private_ocr_write_scope
 from docrestore.supervisor.base import ProcessTerminationError
 from docrestore.ocr.engine_manager import EngineManager
+from docrestore.pipeline.llama_swap import LlamaSwap
 from docrestore.output.geometry_reference import (
     GEOMETRY_REFERENCE_DIRNAME,
     LEGACY_GEOMETRY_DIRNAME,
@@ -3153,6 +3154,7 @@ class Pipeline:
         self._config = config
         self._ocr_engine: OCREngine | None = None
         self._engine_manager: EngineManager | None = None
+        self.llama_swap: LlamaSwap | None = None
         self._refiner: LLMRefiner | None = None
         self._llm_semaphore: asyncio.Semaphore | None = None
         # 多文档共享 Pipeline 时，限制前置模型 worker 的同时驻留数量。
@@ -3268,10 +3270,17 @@ class Pipeline:
 
     def _create_refiner(self, llm_cfg: LLMConfig) -> BaseLLMRefiner:
         """根据 provider 创建对应的 LLM 精修器，并注入全局限流 semaphore。"""
+        if llm_cfg.llama_swap and not (
+            self.llama_swap and self.llama_swap.matches(llm_cfg)
+        ):
+            raise RuntimeError("原任务的本机轮换模型当前不可用")
         if llm_cfg.provider == "local":
             from docrestore.llm.local import LocalLLMRefiner
 
-            return LocalLLMRefiner(llm_cfg, semaphore=self._llm_semaphore)
+            local = LocalLLMRefiner(llm_cfg, semaphore=self._llm_semaphore)
+            if self.llama_swap and self.llama_swap.matches(llm_cfg):
+                local.swap = self.llama_swap
+            return local
         return CloudLLMRefiner(llm_cfg, semaphore=self._llm_semaphore)
 
     async def initialize(self) -> None:
@@ -3627,7 +3636,7 @@ class Pipeline:
             key=lambda p: (-_count_images(p), str(p)),
         )
         private = (pii or self._config.pii).enable
-        controller = RateController(self._config.llm)
+        controller = RateController(llm if llm and llm.llama_swap else self._config.llm)
         warmup_leaf, *rest = leaves_sorted
 
         warmup_task = asyncio.create_task(
@@ -3642,7 +3651,7 @@ class Pipeline:
         )
         # 仅云端流式文档精修才需冷启动校准段长 L*；code/PPT/关精修/未配 model 的
         # 多目录任务不走该路径，跳过 wait_cold_start 直接并发，免白等最长 60s（#44）。
-        if self._will_stream_refine(llm, code, ppt):
+        if not self.llama_swap and self._will_stream_refine(llm, code, ppt):
             try:
                 await controller.wait_cold_start()
             except BaseException:
@@ -3900,14 +3909,18 @@ class Pipeline:
                     private_ocr_write_scope(private_content, workspace=work),
                 ):
                     try:
-                        result = await self._stream_pipeline(
-                            image_dir, work, on_progress,
-                            llm, gpu_lock, pii, ocr_effective, code, ppt, controller,
-                            overrides, local_document=local_document,
-                            document_refiner=document_refiner,
-                            screen_document=screen_document,
-                            llm_cache_root=output_dir,
-                        )
+                        async with (
+                            self.llama_swap.document() if self.llama_swap
+                            else contextlib.nullcontext()
+                        ):
+                            result = await self._stream_pipeline(
+                                image_dir, work, on_progress,
+                                llm, gpu_lock, pii, ocr_effective, code, ppt,
+                                controller, overrides, local_document=local_document,
+                                document_refiner=document_refiner,
+                                screen_document=screen_document,
+                                llm_cache_root=output_dir,
+                            )
                         if private_content:
                             review = active_layout_review()
                             if (review is not None and review.mode == "interactive"
@@ -4034,7 +4047,9 @@ class Pipeline:
             raise RuntimeError(msg)
 
         if controller is None:
-            controller = RateController(self._config.llm)
+            controller = RateController(
+                llm if llm and llm.llama_swap else self._config.llm,
+            )
 
         page_queue: asyncio.Queue[PageOCR | None] = asyncio.Queue()
         pages_ref: list[PageOCR] = []
@@ -4136,6 +4151,9 @@ class Pipeline:
             name="ocr-producer" if pii_cfg.enable else f"ocr-producer-{image_dir.name}",
         )
         try:
+            # 单卡模式下禁止边识别边卸载。队列无容量上限，页面对象与 pages_ref 共享。
+            if self.llama_swap and self.llama_swap.matches(llm_cfg_for_breaker):
+                await ocr_task
             if code_cfg.enable:
                 # AGE-8 代码模式：跳过 LLM 流式精修，OCR 收齐后跑 ide_layout
                 # → ide_meta_extract → code_assembly → group_into_files →
@@ -7829,7 +7847,9 @@ class Pipeline:
             if self._engine_manager is not None
             else self._ocr_engine
         )
-        if not hasattr(active_engine, "reocr_page"):
+        if not hasattr(active_engine, "reocr_page") and not (
+            self.llama_swap and self.llama_swap.can_reocr
+        ):
             logger.info("OCR 引擎不支持 reocr_page，跳过缺口补充")
             return doc
 
@@ -8069,6 +8089,8 @@ class Pipeline:
                 options["expected_sha256"] = page.ocr_input_sha256
         else:
             image_path = page
+        if self.llama_swap:
+            await self.llama_swap.restore_ocr()
         active_engine = (
             self._engine_manager.engine
             if self._engine_manager is not None

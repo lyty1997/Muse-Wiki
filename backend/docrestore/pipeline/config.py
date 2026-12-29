@@ -322,6 +322,7 @@ class LLMConfig(BaseModel):
     """LLM 精修配置"""
 
     provider: str = "cloud"  # "cloud" | "local"
+    llama_swap: bool = False  # 固定端点轮换快照，恢复时不得继承云端凭据
     model: str = ""  # litellm 模型名
     api_base: str = ""  # 自定义 API 地址，为空用默认
     api_key: str = ""  # 为空则由 litellm 从环境变量自动读取

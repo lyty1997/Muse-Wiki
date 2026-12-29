@@ -9,6 +9,18 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2026-12-28 · llama.cpp 单卡轮换
+
+在开发服务接入[单卡轮换](backend/llm.md#单卡轮换)。本机 RTX 4070 SUPER 12 GiB，
+llama.cpp 525dba565 和 Qwen4-35B-A3B UD-IQ2_XXS 两片 GGUF，32,768 上下文，单路请求，
+前 21 层专家使用 CPU。短句对照的生成速度从全 CPU 专家约 35 提高至约 48 token/s，
+只代表该条 11 token 回答。浏览器未保存配置时默认选择本机预设，原有配置可切换。
+
+合成 PDF 经真实任务接口、PaddleOCR-VL、分段和整篇精修交付 Markdown，保留编号和读数。
+观察到 OCR 进程 4,392 + 784 MiB，完成释放后 llama-server 7,534 MiB。
+复测 basic 识别、精修、恢复 OCR 再精修。单独精修曾补写度数符号，完整 basic 任务
+触发记录保真告警并保留原单位。单页验证不推断长文吞吐或实际语料质量。
+
 ## 2026-12-28 · 全仓治理复核与父级组合验收 #269
 
 ### 文档语义补验范围

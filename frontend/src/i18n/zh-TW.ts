@@ -320,6 +320,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "taskForm.gpuAuto": "自動選擇（推薦）",
   "taskForm.gpuAutoWithHint": "自動（{hint}）",
   "taskForm.llmConfigExpanded": "▾ LLM 精修設定",
+  "taskForm.llamaSwap": "本機精修 · {model}（整冊辨識完成後釋放 OCR 顯示記憶體）",
   "taskForm.llmConfigCollapsed": "▸ LLM 精修設定",
   "taskForm.providerLabel": "Provider",
   "taskForm.provider_cloud": "雲端 API",

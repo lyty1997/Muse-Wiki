@@ -106,6 +106,7 @@ function clearLlmConfig(): void {
 
 /** LLM 配置（传递给后端的请求级覆盖） */
 export interface LLMConfig {
+  llama_swap?: boolean;
   provider?: LLMProvider | undefined;
   model?: string | undefined;
   api_base?: string | undefined;
@@ -247,6 +248,9 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
   const { t } = useTranslation();
   /* 从 localStorage 恢复已保存的 LLM 配置 */
   const [stored] = useState(loadLlmConfig);
+  const [swapModel, setSwapModel] = useState("");
+  const [useSwap, setUseSwap] = useState(stored === undefined);
+  const swapSelected = useSwap && swapModel !== "";
 
   const [imageDir, setImageDir] = useState("");
   const [serverDir, setServerDir] = useState("");
@@ -557,6 +561,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           throw new Error("OCR default_model 未包含在 available_providers 中");
         }
         setDefaultOcrModel(s.default_model);
+        setSwapModel(s.llama_swap_model ?? "");
         setOcrEngineOptions(options);
         setOcrModel(s.default_model);
         setOcrCapabilitiesReady(true);
@@ -822,7 +827,7 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     const apiKey = llmApiKey.trim();
 
     /* api_base 防呆：缺 /v1 之类版本号时先弹确认，避免命中网关 SPA 首页 */
-    if (apiBase !== "" && !hasVersionSuffix(apiBase)) {
+    if (!swapSelected && apiBase !== "" && !hasVersionSuffix(apiBase)) {
       const proceed = globalThis.confirm(t("taskForm.apiBaseUrlWarning"));
       if (!proceed) return;
     }
@@ -831,16 +836,18 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
     const providerOverridden = llmProvider !== DEFAULT_LLM_PROVIDER;
     /* refine 关闭时即使无其它覆盖也必须发 llm（携带 enable_refine=false）；
        开启且无其它覆盖时 llm=undefined，后端用默认 enable_refine=true */
-    const llm: LLMConfig | undefined =
-      model || apiBase || apiKey || providerOverridden || !refineEnabled
-        ? {
-            provider: providerOverridden ? llmProvider : undefined,
-            model: model || undefined,
-            api_base: apiBase || undefined,
-            api_key: apiKey || undefined,
-            enable_refine: refineEnabled,
-          }
-        : undefined;
+    let llm: LLMConfig | undefined;
+    if (swapSelected) {
+      llm = { provider: "local", llama_swap: true, model: swapModel, enable_refine: refineEnabled };
+    } else if (model || apiBase || apiKey || providerOverridden || !refineEnabled) {
+      llm = {
+        provider: providerOverridden ? llmProvider : undefined,
+        model: model || undefined,
+        api_base: apiBase || undefined,
+        api_key: apiKey || undefined,
+        enable_refine: refineEnabled,
+      };
+    }
 
     const pii: PIIConfig | undefined =
       piiEnabled || sensitiveWords.length > 0
@@ -1454,10 +1461,17 @@ export function TaskForm({ onSubmit, disabled }: TaskFormProps): React.JSX.Eleme
           </label>
         </div>
         <p className="pii-desc">{t("taskForm.refineDesc")}</p>
+        {swapModel !== "" && (
+          <label className="llm-remember llama-swap">
+            <input type="checkbox" checked={useSwap} disabled={disabled || !refineEnabled}
+              onChange={event => { setUseSwap(event.target.checked); }} />
+            {t("taskForm.llamaSwap", { model: swapModel })}
+          </label>
+        )}
       </div>
 
       {/* LLM 配置 */}
-      <div className="form-group llm-config-section">
+      <div className="form-group llm-config-section" hidden={swapSelected}>
         <button
           type="button"
           className="llm-toggle-btn"

@@ -87,6 +87,7 @@ export interface CreateTaskBody {
   export_dir?: string | undefined;
   export_format?: "markdown" | "zip" | "both" | undefined;
   llm?: {
+    llama_swap?: boolean;
     /** 云端 / 本地 provider（#49 显式契约，与后端 LLMConfig.provider 对齐） */
     provider?: "cloud" | "local" | undefined;
     model?: string | undefined;
