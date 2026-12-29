@@ -97,6 +97,26 @@ def _policy(*, block_cloud: bool, with_pii: bool = True) -> CloudEgressPolicy:
     )
 
 
+async def test_protected_document_waits_for_cache_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复核完成前即使有词表也不出站，结束后允许符合当前授权的正常请求。"""
+    policy = _policy(block_cloud=False)
+    policy.document_mode = True
+    policy.cache_review_pending = True
+    policy.guard = PIIGuard(PIIConfig(enable=True, ner_backend="none"))
+    refiner = CloudLLMRefiner(LLMConfig(model="stub", api_key="fixture"))
+    send = AsyncMock(return_value=_make_response())
+    monkeypatch.setattr("litellm.acompletion", send)
+    with egress_scope(policy):
+        with pytest.raises(CloudEgressBlockedError, match="缓存复核"):
+            await refiner._call_llm({"messages": [{"role": "user", "content": "ok"}]})
+        send.assert_not_awaited()
+        policy.cache_review_pending = False
+        await refiner._call_llm({"messages": [{"role": "user", "content": "ok"}]})
+        send.assert_awaited_once()
+
+
 async def test_document_egress_checks_actual_messages_and_prediction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

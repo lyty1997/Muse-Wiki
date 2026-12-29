@@ -1925,6 +1925,15 @@ def _mapped_reply_source_offset(
     return start
 
 
+def _reply_source_matches(trusted: str, text: str) -> list[Match]:
+    """两个完整输入的逐字匹配块。编辑还须单独验证唯一性与边界。"""
+    if trusted == text:
+        return [Match(0, 0, len(text))]
+    return SequenceMatcher(
+        None, trusted, text, autojunk=max(len(trusted), len(text)) > 4_000,
+    ).get_matching_blocks()
+
+
 def _record_reply_source_edits(
     text: str, trusted: str, edits: Sequence[RedactionSpan],
 ) -> None:
@@ -1932,9 +1941,7 @@ def _record_reply_source_edits(
     if not trusted or not edits:
         return
     policy = current_egress_policy()
-    matching = ([Match(0, 0, len(text))] if trusted == text else SequenceMatcher(
-        None, trusted, text, autojunk=max(len(trusted), len(text)) > 4_000,
-    ).get_matching_blocks())
+    matching = _reply_source_matches(trusted, text)
     for edit in edits:
         if edit.kind not in {"person_name", "org_name"}:
             # 模型可以新造 password 等字段，不能把新字段的语义反推到原文。
@@ -1955,20 +1962,37 @@ def _record_reply_source_edits(
             policy.reply_source_edits.append(item)
 
 
-def _protect_reply_source(text: str) -> str:
+def _protect_reply_source(text: str, *, checked_draft: str = "") -> str:
     """在回退来源和完整成稿上重放已确认编辑；无法唯一定位时拒绝交付。"""
     policy = current_egress_policy()
     if policy is None or not policy.reply_source_edits:
         return text
     edits = []
+    reference = checked_draft or text
+    matching = None
     for line, edit in policy.reply_source_edits:
         value = line[edit.start:edit.end]
         if value not in text:
             continue
-        start = _unique_text_offset(text, line)
-        if start is None or _unique_text_offset(text, value) is None:
+        # 整篇精修按已核验的合并稿定位。同一行其他位置可能已有等价改写。
+        # 只有明确提供这份稿件时才能跨稿回映，不能用同名的唯一性代替对应关系。
+        offset = _unique_text_offset(reference, line)
+        if (offset is None
+                or _unique_text_offset(reference, value) != offset + edit.start
+                or not _same_reply_source_boundaries(
+                    reference, offset + edit.start, line, edit,
+                )):
             raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
-        edits.append(replace(edit, start=start + edit.start, end=start + edit.end))
+        located = replace(edit, start=offset + edit.start, end=offset + edit.end)
+        if reference == text:
+            edits.append(located)
+            continue
+        if matching is None:
+            matching = _reply_source_matches(text, reference)
+        mapped = _mapped_reply_source_offset(text, reference, located, matching)
+        if mapped is None:
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        edits.append(replace(edit, start=mapped, end=mapped + len(value)))
     protected = apply_redaction_spans(text, edits)[0]
     visible = _reply_visible_text(protected)
     decoded = _normalize_reply_text(unquote(html.unescape(protected)))
@@ -2011,28 +2035,34 @@ def _project_reply_affected_layouts(pages: Sequence[PageOCR]) -> None:
     policy = current_egress_policy()
     if policy is None or not policy.reply_source_edits:
         return
+    by_page: dict[int, list[RedactionSpan]] = {}
     for line, edit in policy.reply_source_edits:
         value = line[edit.start:edit.end]
-        matches = [page for page in pages if value in page.raw_text]
-        if (len(matches) > 1 or (matches
-                and _unique_text_offset(matches[0].raw_text, value) is None)):
-            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        matches = [i for i, page in enumerate(pages) if value in page.raw_text]
         if not matches:
             for page in pages:
                 if page.layout_regions:
                     page.layout_regions = []
                     page.pii_layout_unavailable = True
             continue
-        _project_reply_page_layout(matches[0], edit, value)
+        index = matches[0]
+        start = _unique_text_offset(pages[index].raw_text, value)
+        if len(matches) > 1 or start is None:
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        by_page.setdefault(index, []).append(
+            replace(edit, start=start, end=start + len(value)),
+        )
+    for index, edits in by_page.items():
+        _project_reply_page_layout(pages[index], edits)
 
 
 def _project_reply_page_layout(
-    page: PageOCR, edit: RedactionSpan, value: str,
+    page: PageOCR, edits: list[RedactionSpan],
 ) -> None:
-    """只重算可能与新编辑相交的区域，保留已检查的其他区域。"""
-    start = page.raw_text.index(value)
-    source_edit = replace(edit, start=start, end=start + len(value))
-    checked = DocumentRedaction("", "complete", applied_spans=(source_edit,))
+    """同一块内的多处编辑都按原页一次投影，保留已检查的其他区域。"""
+    applied: list[RedactionSpan] = []
+    text, _ = apply_redaction_spans(page.raw_text, edits, applied_spans=applied)
+    checked = DocumentRedaction(text, "complete", applied_spans=tuple(applied))
     regions = []
     for region in page.layout_regions:
         content = region.content
@@ -2040,7 +2070,7 @@ def _project_reply_page_layout(
             regions.append(region)
             continue
         found = content in page.raw_text
-        if found and not _layout_overlaps_edits(page.raw_text, content, (source_edit,)):
+        if found and not _layout_overlaps_edits(page.raw_text, content, edits):
             regions.append(region)
             continue
         offset = _unique_text_offset(page.raw_text, content) if found else None
@@ -2048,8 +2078,11 @@ def _project_reply_page_layout(
             projected = checked.project(
                 page.raw_text, offset, offset + len(content),
             )
-        elif (not found
-              and not _layout_may_contain_redaction_fragment(content, value)):
+        elif not found and not any(
+            _layout_may_contain_redaction_fragment(
+                content, page.raw_text[edit.start:edit.end],
+            ) for edit in edits
+        ):
             projected = content
         else:
             projected = None
@@ -2159,23 +2192,70 @@ def _finish_cache_review(cache: LLMCache, *, incomplete: bool) -> None:
     ))
 
 
-async def _review_previous_final(
-    cache: LLMCache, config: LLMConfig, *, previous: str, source: str,
+@dataclass(frozen=True, repr=False)
+class _PendingSegment:
+    """受检的来源片段。前段缺失不代表后段没有可用的重叠或整稿证据。"""
+
+    index: int
+    text: str
+    overlap_lines: int
+    incomplete: bool
+
+
+@dataclass(repr=False)
+class _SegmentReview:
+    """本机复核的拼接依据。两个序列都以回复补遮盖之前的受检段为坐标。"""
+
+    target: int
+    original: list[RefinedResult] = field(default_factory=list)
+    resolved: list[RefinedResult] = field(default_factory=list)
+    pending: list[_PendingSegment] = field(default_factory=list)
+
+    def record(self, hit: RefinedResult | None, text: str, body: str) -> None:
+        """原命中保留拒绝前的回复，逐段回退仅在核准后接纳该回复。"""
+        fallback = RefinedResult(markdown=body)
+        self.original.append(
+            fallback if hit is None else _without_echoed_context(hit, text, body)
+        )
+        self.resolved.append(fallback)
+
+    def accept(self) -> None:
+        """只为复核原键保留成功段的等价改写，交付另用本轮检查过的内容。"""
+        self.resolved[-1] = self.original[-1]
+
+
+async def _review_final_contexts(
+    cache: LLMCache, config: LLMConfig, *, source: str,
+    keys: Sequence[str], inputs: Sequence[str] = (),
+    next_final: str | None = None,
 ) -> bool:
-    """旧整篇输入只用于寻址。回复只能为本次可信来源提供本机遮盖依据。"""
+    """复核所有可确定的整篇输入及其命中，不能因先识别出一处就丢弃另一处。"""
     policy = current_egress_policy()
     if policy is None or policy.guard is None or policy.block_cloud:
         return False
-    prior = cache.get_final(
-        model=config.model, api_base=config.api_base, markdown=previous,
-    )
-    if prior is None:
-        return False
-    count = len(policy.reply_source_edits)
-    await asyncio.to_thread(
-        _check_untrusted_reply, prior, policy.guard, trusted_text=source,
-    )
-    if len(policy.reply_source_edits) > count:
+    replies: list[RefinedResult] = []
+    if config.enable_final_refine:
+        distinct = dict.fromkeys(text for text in keys if text != next_final)
+        if next_final is not None:
+            distinct[next_final] = None
+        for text in distinct:
+            # 无其他命中需要联合检查时，原样进入整篇精修的唯一键由该入口复核。
+            # 它以已核准的合并稿为坐标，能保留其中已有的等价改写。
+            if text == next_final and not replies:
+                return False
+            previous = cache.get_final(
+                model=config.model, api_base=config.api_base, markdown=text,
+            )
+            if previous is not None:
+                replies.append(previous)
+    # 段命中组成的输入本身即为可达证据。即使整篇从未成功、没有回复或被
+    # 禁用，也不能先把段回复中的新线索遮掉再检查另一段的来源。
+    drafts = [RefinedResult(markdown=text) for text in dict.fromkeys(inputs)]
+    for reply in (*drafts, *replies):
+        await asyncio.to_thread(
+            _check_untrusted_reply, reply, policy.guard, trusted_text=source,
+        )
+    if policy.reply_source_edits:
         policy.reply_redaction_fallback = True
         return True
     return policy.block_cloud
@@ -6146,10 +6226,12 @@ class Pipeline:
         segmented_offset = 0
         segment_index = 0
         refined_results: list[RefinedResult] = []
-        # 私有旧段可能因现行规则被拒，保留本任务连续命中的旧输入链供整篇复核。
-        prior_segments: list[RefinedResult] | None = (
-            [] if guard and cache.enabled and llm_cfg.enable_final_refine else None
-        )
+        # 私有续跑的切点不能依赖上一个文档的耗时或本轮恰好缺失哪一段。
+        review = None
+        policy = current_egress_policy()
+        if guard and cache.enabled and policy is not None:
+            review = _SegmentReview(RateController(llm_cfg).target_segment_chars())
+            policy.cache_review_pending = True
         source_joins: list[str] = []
         all_gaps: list[Gap] = []
         entity_lexicon: EntityLexicon | None = None
@@ -6238,7 +6320,7 @@ class Pipeline:
                             refined_results, all_gaps, report_fn,
                             cache, llm_cfg, quality,
                             source_joins=source_joins,
-                            prior_segments=prior_segments,
+                            review=review,
                             guard=guard, entity_lexicon=entity_lexicon,
                         )
                     )
@@ -6272,7 +6354,7 @@ class Pipeline:
                     refined_results, all_gaps, report_fn,
                     cache, llm_cfg, quality,
                     source_joins=source_joins,
-                    prior_segments=prior_segments,
+                    review=review,
                     guard=guard, entity_lexicon=entity_lexicon,
                 )
             )
@@ -6294,7 +6376,7 @@ class Pipeline:
                             refiner, remaining, segment_index, 0,
                             cache, llm_cfg, quality,
                             overlap_lines=tail_overlap_n,
-                            prior_segments=prior_segments,
+                            review=review,
                             guard=guard,
                             entity_lexicon=entity_lexicon,
                             source_checked=guard is not None,
@@ -6315,6 +6397,17 @@ class Pipeline:
                     message_key="progress.refineStream",
                     message_params={"index": str(segment_index)},
                 )
+
+        if review is not None and policy is not None and guard is not None:
+            if (refined_results and not repeat_fallback and not pii_block_cloud
+                    and not policy.block_cloud and refiner is not None):
+                await self._complete_segment_review(
+                    review, policy, guard, merger, source_joins, refined_results,
+                    refiner, controller, cache, llm_cfg, quality,
+                    references.source_names,
+                )
+                all_gaps = [gap for result in refined_results for gap in result.gaps]
+            policy.cache_review_pending = False
 
         await self._save_debug(
             output_dir, "merged_raw.md", merger.get_markdown(),
@@ -6341,13 +6434,73 @@ class Pipeline:
             cache, llm_cfg, quality,
             pii_cfg=pii_cfg,
             source_joins=source_joins,
-            prior_segments=prior_segments,
             block_cloud=pii_block_cloud,
             references=references,
             local_document=False,
             pii_incomplete=pii_incomplete,
             repeat_fallback=repeat_fallback,
         )
+
+    async def _complete_segment_review(
+        self, review: _SegmentReview, policy: CloudEgressPolicy, guard: PIIGuard,
+        merger: IncrementalMerger, joins: list[str], results: list[RefinedResult],
+        refiner: LLMRefiner, controller: RateController, cache: LLMCache,
+        config: LLMConfig, quality: QualityReport | None, page_names: Collection[str],
+    ) -> None:
+        """先按确定的本地回退复核拼接证据，之后才按原顺序提交缺段。"""
+        source = merger.get_markdown()
+        if not len(review.original) == len(review.resolved) == len(results):
+            raise PrivateProcessingFailure("pii_reply_mapping_ambiguous")
+        cleanup = merger.page_count > 1 and OCRCleaner.needs_cleanup(source)
+
+        def assemble(parts: list[RefinedResult]) -> str:
+            doc = self._reassemble(
+                parts, MergedDocument(markdown=""), source_joins=joins,
+            )
+            return OCRCleaner().clean_text(doc.markdown) if cleanup else doc.markdown
+
+        # 全命中和部分命中都保留逐段回退的原稿。仅检查全部原命中与完整来源会
+        # 漏掉中间一次失败、其他段有合法改写的整稿。本轮投影不能代替任一旧键。
+        previous = assemble(review.original)
+        resolved = (previous if review.resolved == review.original
+                    else assemble(review.resolved))
+        current = resolved if results == review.resolved else assemble(results)
+        fallback = OCRCleaner().clean_text(source) if cleanup else source
+        contexts = (previous, resolved, current)
+        # 仅当整篇输入已经确定且在此之前没有补段、补缺或来源回退，才可以
+        # 交给紧接着的整篇入口。另一份旧上下文命中时仍须联合检查全部证据。
+        direct = (
+            config.enable_final_refine and hasattr(refiner, "final_refine")
+            and not review.pending and not policy.reply_source_edits
+            and not any(r.gaps for r in results) and previous == resolved == current
+            and _preserves_document(fallback, current, page_names, protected=True)
+        )
+        skip = await _review_final_contexts(
+            cache, config, keys=(*contexts, fallback), source=source,
+            inputs=contexts,
+            next_final=current if direct else None,
+        )
+        if skip or policy.reply_source_edits:
+            # 发送或缓存新段会改变下次复核需要的键。回退到同一受保护的来源。
+            policy.block_cloud = True
+            results[:] = [RefinedResult(markdown=_protect_reply_source(source))]
+            joins.clear()
+            return
+        policy.cache_review_pending = False
+        for pending in review.pending:
+            started = time.perf_counter()
+            with current_profiler().stage("llm.refine_pending", index=pending.index):
+                result, used = await self._submit_segment(
+                    refiner, pending.text, pending.index, 0, cache, config, quality,
+                    guard=guard, overlap_lines=pending.overlap_lines,
+                    input_incomplete=pending.incomplete,
+                )
+            if used:
+                controller.record_llm(
+                    len(pending.text), time.perf_counter() - started,
+                    target=review.target,
+                )
+            results[pending.index] = result
 
     async def _try_extract_and_refine(
         self,
@@ -6365,7 +6518,7 @@ class Pipeline:
         quality: QualityReport | None = None,
         *,
         source_joins: list[str],
-        prior_segments: list[RefinedResult] | None = None,
+        review: _SegmentReview | None = None,
         guard: PIIGuard | None = None,
         entity_lexicon: EntityLexicon | None = None,
     ) -> tuple[int, int]:
@@ -6381,7 +6534,7 @@ class Pipeline:
             len(md), segmented_offset, merger.page_count,
         )
         while True:
-            target = controller.target_segment_chars()
+            target = review.target if review else controller.target_segment_chars()
             seg = extractor.try_extract(md, segmented_offset, target)
             if seg is None:
                 logger.info(
@@ -6407,7 +6560,7 @@ class Pipeline:
                         refiner, seg_text, segment_index, 0,
                         cache, llm_cfg, quality,
                         overlap_lines=overlap_n,
-                        prior_segments=prior_segments,
+                        review=review,
                         guard=guard, entity_lexicon=entity_lexicon,
                         source_checked=guard is not None,
                     )
@@ -6456,7 +6609,6 @@ class Pipeline:
         pii_cfg: PIIConfig,
         local_document: bool,
         source_joins: Sequence[str] = (),
-        prior_segments: list[RefinedResult] | None = None,
         block_cloud: bool = False,
         references: PageReferences | None = None,
         pii_incomplete: bool = False,
@@ -6474,7 +6626,8 @@ class Pipeline:
         """
         profiler = current_profiler()
 
-        source_markdown = _protect_reply_source(merger.get_markdown())
+        checked_source = merger.get_markdown()
+        source_markdown = _protect_reply_source(checked_source)
         if repeat_fallback:
             # 已精修的前段不能与后续来源混拼，否则长行和页边界可能被改变。
             refined_results = []
@@ -6486,14 +6639,10 @@ class Pipeline:
         )
         with profiler.stage("reassemble"):
             doc = self._reassemble(refined_results, base, source_joins=source_joins)
-        previous = None
-        if prior_segments and len(prior_segments) == len(refined_results):
-            previous = self._reassemble(
-                prior_segments, base, source_joins=source_joins,
-            ).markdown
         if pii_cfg.enable and not local_document:
             doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
-        if merger.page_count > 1 and OCRCleaner.needs_cleanup(source_markdown):
+        cleanup = merger.page_count > 1 and OCRCleaner.needs_cleanup(source_markdown)
+        if cleanup:
             # 此时才具备跨页的开闭定界信息。来源和候选按各自的完整结构清理，
             # 避免清除真实按钮后又因段落比较失败而恢复旧稿。
             clean = OCRCleaner().clean_text
@@ -6501,8 +6650,6 @@ class Pipeline:
             candidate = (
                 source if doc.markdown == source_markdown else clean(doc.markdown)
             )
-            if previous is not None:
-                previous = candidate if previous == doc.markdown else clean(previous)
             doc = replace(doc, markdown=candidate)
             source_markdown = source
         registered = (
@@ -6516,18 +6663,11 @@ class Pipeline:
             cache.discard_used_segments()
             doc = replace(doc, markdown=source_markdown, gaps=[])
             all_gaps = []
-        if (previous is not None and previous != doc.markdown
-                and await _review_previous_final(
-                    cache, llm_cfg, previous=previous, source=source_markdown,
-                )):
-            # 不能把旧稿传入补缺或精修，也不能在复核前重新请求未遮盖的来源。
-            block_cloud = True
-            source_markdown = _protect_reply_source(source_markdown)
-            doc = replace(doc, markdown=source_markdown, gaps=[])
-            all_gaps = []
         if not local_document:
             await self._save_debug(output_dir, "reassembled.md", doc.markdown)
 
+        # 保留成对核验过的合并稿。整篇精修的编辑以该稿为坐标，回退另用来源稿。
+        checked_draft = doc.markdown
         truncated = False
         # fail-closed：实体检测失败时跳过 gap fill 与 final refine 两处云端调用，
         # 仅保留本地组装/去重/polish/render，避免人名/机构名外发到云端。
@@ -6552,7 +6692,9 @@ class Pipeline:
         # 出云闸口 N1 源头双保险（#67）：fail-closed（block_cloud）时不发起 dup-H2
         # 重试——此处从源头消除「重试在 block_cloud 守卫外」的物理缺陷；闸口层
         # 另在 _call_llm 兜底拒发，两层缺一仍安全。
-        if not (truncated or block_cloud or local_document or repeat_fallback):
+        policy = current_egress_policy()
+        if not (truncated or block_cloud or local_document or repeat_fallback
+                or (policy is not None and policy.reply_source_edits)):
             doc, truncated = await self._maybe_retry_final_refine_on_dup_h2(
                 doc, output_dir, llm, report_fn, cache, llm_cfg,
                 quality, initial_truncated=truncated,
@@ -6665,7 +6807,9 @@ class Pipeline:
                 ))
 
         # 整篇精修也可能新增来源编辑，比较和回退须使用相同的遮盖。
-        source_markdown = _protect_reply_source(source_markdown)
+        source_markdown = _protect_reply_source(
+            source_markdown, checked_draft=checked_draft,
+        )
         if pii_cfg.enable and not local_document:
             doc = replace(doc, markdown=_protect_reply_source(doc.markdown))
         # 补缺口和程序化清洗也可能改变跨页块，发布前仍以完整来源为准。
@@ -6903,7 +7047,7 @@ class Pipeline:
         *,
         overlap_lines: int = 0,
         slide_mode: bool = False,
-        prior_segments: list[RefinedResult] | None = None,
+        review: _SegmentReview | None = None,
         guard: PIIGuard | None = None,
         entity_lexicon: EntityLexicon | None = None,
         source_checked: bool = False,
@@ -6949,12 +7093,13 @@ class Pipeline:
                         policy.block_cloud = True
                 if guard.block_missing_entity_lexicon:
                     refiner = None
-        if guard is not None:
+        # 已通过输入检查的原段是旧键的唯一依据。前段回复可能刚改变重叠行。
+        if guard is not None and review is None:
             text = _protect_reply_source(text)
         # 段首 backward overlap（#19）：在 redact 之后按行数切开（redact 不增删换行，
         # 行数稳定）。body=剥除段首 overlap 的正文，overlap_head=供 LLM 去重的定位串。
         # 缓存键仍用完整 text（含 overlap），resume 命中行为不变。
-        overlap_head, body = _split_overlap_head(text, overlap_lines)
+        _, body = _split_overlap_head(text, overlap_lines)
 
         policy = current_egress_policy()
         if refiner is None or (policy is not None and policy.block_cloud):
@@ -6969,9 +7114,9 @@ class Pipeline:
                 text=text,
                 slide=slide_mode,
             )
+            if review is not None:
+                review.record(cached, text, body)
             if cached is not None:
-                if prior_segments is not None and len(prior_segments) == index:
-                    prior_segments.append(_without_echoed_context(cached, text, body))
                 checked_cached, cache_incomplete = await _recheck_cached_reply(
                     cached, guard, slide=slide_mode, trusted_text=text,
                     preserves=lambda value: (
@@ -6986,6 +7131,8 @@ class Pipeline:
                 if checked_cached is None:
                     return RefinedResult(markdown=_protect_reply_source(body)), False
                 if not cache_incomplete:
+                    if review is not None:
+                        review.accept()
                     logger.info(
                         "LLM 段级缓存命中 index=%d len=%d",
                         index + 1, len(text),
@@ -6997,6 +7144,32 @@ class Pipeline:
                         )
                     return _without_echoed_context(checked_cached, text, body), False
 
+        if review is not None:
+            review.pending.append(_PendingSegment(
+                index, text, overlap_lines,
+                source_incomplete or cache_incomplete,
+            ))
+            return RefinedResult(markdown=body), False
+        return await Pipeline._submit_segment(
+            refiner, text, index, total, cache, llm_cfg, quality, guard=guard,
+            overlap_lines=overlap_lines, slide_mode=slide_mode,
+            input_incomplete=source_incomplete or cache_incomplete,
+        )
+
+    @staticmethod
+    async def _submit_segment(  # noqa: C901
+        refiner: LLMRefiner, text: str, index: int, total: int,
+        cache: LLMCache, llm_cfg: LLMConfig, quality: QualityReport | None,
+        *, guard: PIIGuard | None, overlap_lines: int, input_incomplete: bool,
+        slide_mode: bool = False,
+    ) -> tuple[RefinedResult, bool]:
+        """先应用本轮已经确认的全部来源证据，重试沿用同一受保护输入。"""
+        policy = current_egress_policy()
+        if guard is not None:
+            text = _protect_reply_source(text)
+        overlap_head, body = _split_overlap_head(text, overlap_lines)
+        if policy is not None and (policy.block_cloud or policy.cache_review_pending):
+            return RefinedResult(markdown=body), False
         ctx = RefineContext(
             segment_index=index + 1,
             total_segments=total,
@@ -7119,7 +7292,7 @@ class Pipeline:
             )
 
         # 允许重新请求并不代表未完成复核的旧记录可以被新回复覆盖。
-        if not (source_incomplete or cache_incomplete or reply_incomplete):
+        if not (input_incomplete or reply_incomplete):
             cache.put_segment(
                 model=llm_cfg.model,
                 api_base=llm_cfg.api_base,
@@ -8153,13 +8326,21 @@ class Pipeline:
             _check_untrusted_reply, RefinedResult(markdown=doc.markdown), guard,
             trusted_text=doc.markdown,
         )
+        # 输入检查可能改键或直接回退。先取同键旧回复中的独立证据，再决定是否继续。
+        changed = (checked_input is None or checked_input.markdown != doc.markdown
+                   or (policy is not None
+                       and len(policy.reply_source_edits) > previous_edits))
+        if guard is not None and cache.enabled and not is_retry and changed:
+            await _review_final_contexts(
+                cache, llm_cfg, keys=(doc.markdown,), source=doc.markdown,
+            )
         if checked_input is None or (policy is not None and policy.block_cloud):
+            return replace(doc, markdown=_protect_reply_source(doc.markdown)), False
+        if policy is not None and len(policy.reply_source_edits) > previous_edits:
+            policy.reply_redaction_fallback = True
             return replace(doc, markdown=_protect_reply_source(doc.markdown)), False
         if guard is not None:
             doc = replace(doc, markdown=checked_input.markdown)
-        if policy is not None and len(policy.reply_source_edits) > previous_edits:
-            policy.reply_redaction_fallback = True
-            return doc, False
 
         # 先查缓存 — 整文档级精修通常是最昂贵的一步
         # cache key 以完整 markdown 为准，分块是纯实现细节、对缓存透明

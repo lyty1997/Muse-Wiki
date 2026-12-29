@@ -84,6 +84,8 @@ class CloudEgressPolicy:
     redaction_projection_failed: bool = False
     record_preservation_failed: bool = False
     reply_redaction_fallback: bool = False
+    #: 本次文档还有可复核的私有缓存证据，任何精修或重试都必须等到复核结束。
+    cache_review_pending: bool = False
     #: 本任务中新发现的来源编辑，只在内存中保留原始行和相对位置。
     reply_source_edits: list[tuple[str, RedactionSpan]] = field(
         default_factory=list, repr=False,
@@ -205,16 +207,8 @@ def update_egress_policy(
     policy.lexicon = lexicon
 
 
-def enforce_egress(kwargs: dict[str, object], provider: str) -> None:
-    """出云闸口：检查任务策略与实际载荷，在 ``_call_llm`` 熔断前调用。
-
-    ``kwargs`` 为 ``litellm.acompletion`` 入参，**原地**脱敏其 ``messages`` /
-    ``prediction``（均为本次调用新建，可安全 mutate）。
-
-    ``provider`` 和初始地址不能证明最终目标：代理、回退或重定向均可能改变路由。
-    本地和云端调用都执行同一策略；显式关闭脱敏时保留本地直连的正常使用。
-    """
-    del provider
+def _ready_policy() -> CloudEgressPolicy:
+    """实际提交前核对策略与证据收集状态，重试也必须经过该检查。"""
     policy = _egress_policy.get()
     if policy is None:
         raise CloudEgressBlockedError("出云策略缺失，已拒绝调用")
@@ -227,6 +221,8 @@ def enforce_egress(kwargs: dict[str, object], provider: str) -> None:
         raise CloudEgressBlockedError("出云策略不完整或与脱敏配置不一致，已拒绝调用")
     if policy.pii_enabled and policy.document_mode is None:
         raise CloudEgressBlockedError("出云策略缺少内容模式，已拒绝调用")
+    if policy.cache_review_pending:
+        raise CloudEgressBlockedError("文档缓存复核尚未完成，已拒绝调用")
     if policy.block_cloud:
         msg = "PII fail-closed：实体检测失败，已拒绝出云调用（block_cloud）"
         raise CloudEgressBlockedError(msg)
@@ -235,6 +231,18 @@ def enforce_egress(kwargs: dict[str, object], provider: str) -> None:
     if (guard is not None and not policy.document_mode
             and guard.block_missing_entity_lexicon and lexicon is None):
         raise CloudEgressBlockedError("PII 实体词表尚未就绪，已拒绝出云调用")
+    return policy
+
+
+def enforce_egress(kwargs: dict[str, object], provider: str) -> None:
+    """在 ``_call_llm`` 熔断前检查策略，原地保护本次新建的消息和预测。
+
+    提供方和初始地址不能证明最终目标，代理、回退或重定向均可能改变路由。
+    本地和云端调用都执行同一策略，显式关闭脱敏时保留本地直连的正常使用。
+    """
+    del provider
+    policy = _ready_policy()
+    guard, lexicon = policy.guard, policy.lexicon
     if guard is None:
         return
     if policy.document_mode:

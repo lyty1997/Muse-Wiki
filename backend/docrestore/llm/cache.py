@@ -46,7 +46,7 @@ import json
 import logging
 import os
 import stat
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -60,6 +60,14 @@ logger = logging.getLogger(__name__)
 _KIND_SEGMENT = "seg"
 _KIND_SLIDE = "slide"
 _KIND_FINAL = "final"
+
+
+@dataclass(repr=False)
+class _DocumentReview:
+    """任务内按键保留旧命中。变更为 None 表示删除，其他值是已编码的替换内容。"""
+
+    hits: set[Path] = field(default_factory=set)
+    changes: dict[Path, dict[str, object] | None] = field(default_factory=dict)
 
 
 class LLMCache:
@@ -77,8 +85,8 @@ class LLMCache:
         self._enabled = enabled
         self._private = private
         self._used_segment_paths: set[Path] = set()
-        # 任务实例独占，直到整篇检查完成才知道前面哪些命中仍是补遮盖的前提。
-        self._pending_discards: set[Path] | None = set() if defer_discards else None
+        # 用新内容覆盖同一键也会丢掉原记录，和删除遵守同一文档复核边界。
+        self._review = _DocumentReview() if defer_discards else None
         if enabled:
             # 提前建目录而不是 lazy，方便权限问题早暴露
             try:
@@ -163,8 +171,8 @@ class LLMCache:
         self._used_segment_paths.discard(path)
 
     def _discard_path(self, path: Path) -> None:
-        if self._pending_discards is not None:
-            self._pending_discards.add(path)
+        if self._review is not None:
+            self._review.changes[path] = None
             return
         try:
             path.unlink(missing_ok=True)
@@ -172,11 +180,15 @@ class LLMCache:
             logger.warning("无法失效未通过来源核验的精修缓存")
 
     def finish_review(self, *, keep_context: bool) -> None:
-        """提交整稿检查允许的失效。中途退出时没有文件会因暂记失效而消失。"""
-        pending, self._pending_discards = self._pending_discards, None
-        if pending and not keep_context:
-            for path in pending:
+        """整篇复核后才允许更改旧命中。中途退出或需要原链时不提交。"""
+        review, self._review = self._review, None
+        if review is None or keep_context:
+            return
+        for path, payload in review.changes.items():
+            if payload is None:
                 self._discard_path(path)
+            else:
+                self._write(path, payload)
 
     def get_final(
         self, *, model: str, api_base: str, markdown: str,
@@ -334,6 +346,8 @@ class LLMCache:
                 # 命中的都是 put 时未截断的（put 已过滤），这里稳妥取字段
                 truncated=bool(data.get("truncated", False)),
             )
+            if self._review is not None:
+                self._review.hits.add(path)
             if kind in {_KIND_SEGMENT, _KIND_SLIDE}:
                 self._used_segment_paths.add(path)
             return result
@@ -361,7 +375,7 @@ class LLMCache:
         path = self._path(kind, key)
         aliases = active_aliases.get()
         gaps = [asdict(g) for g in result.gaps]
-        payload = {
+        payload: dict[str, object] = {
             "markdown": aliases.pack(result.markdown) if aliases else result.markdown,
             "gaps": [
                 {k: aliases.pack(v) if isinstance(v, str) else v for k, v in g.items()}
@@ -370,12 +384,22 @@ class LLMCache:
             "truncated": result.truncated,
             "input_len": len(text),
         }
+        review = self._review
+        if review is not None and (path in review.hits or path in review.changes):
+            # 在当前别名作用域内完成编码。新键照常落盘，保留中断续跑能力。
+            review.changes[path] = payload
+        elif not self._write(path, payload):
+            return
+        if kind in {_KIND_SEGMENT, _KIND_SLIDE}:
+            self._used_segment_paths.add(path)
+
+    def _write(self, path: Path, payload: dict[str, object]) -> bool:
         # 独占创建同目录临时文件，不能跟随旧文件或符号链接。
         tmp: Path | None = None
         try:
             if path.is_symlink():
                 self._warn("目标为符号链接，跳过写入", path)
-                return
+                return False
             with NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=self._dir,
                 prefix=f".{path.name}.", suffix=".tmp", delete=False,
@@ -383,13 +407,10 @@ class LLMCache:
                 tmp = Path(file.name)
                 json.dump(payload, file, ensure_ascii=False, indent=2)
             tmp.replace(path)
-            if self._pending_discards is not None:
-                # 同一实例后来成功写入的版本没有被前一次检查拒绝。
-                self._pending_discards.discard(path)
-            if kind in {_KIND_SEGMENT, _KIND_SLIDE}:
-                self._used_segment_paths.add(path)
+            return True
         except OSError as exc:
             self._warn("写入失败（忽略）", path, exc)
+            return False
         finally:
             if tmp is not None:
                 with contextlib.suppress(OSError):

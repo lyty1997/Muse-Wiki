@@ -71,6 +71,36 @@ def test_alias_cache_roundtrip_rebinds_only_generated_positions(tmp_path: Path) 
         )
 
 
+def test_review_packs_replacements_before_alias_scope_ends(tmp_path: Path) -> None:
+    """整篇复核后才落盘，别名和缺口必须仍属于创建替换结果的任务。"""
+    word, alias = "Sample Team", "A17"
+    cfg = PIIConfig(
+        enable=True, custom_sensitive_words=[CustomWord(word=word, code=alias)],
+    )
+    cache = LLMCache(tmp_path / ".cache" / "cfg", private=True, defer_discards=True)
+    guard = PIIGuard(cfg)
+    with alias_scope(cfg):
+        cache.put_final(
+            model="m", api_base="", markdown="source", result=_make_result(),
+        )
+    with alias_scope(cfg):
+        assert cache.get_final(
+            model="m", api_base="", markdown="source",
+        ) == _make_result()
+        ref = guard.redact_structured(word)
+        cache.put_final(
+            model="m", api_base="", markdown="source",
+            result=RefinedResult(markdown=ref, gaps=[Gap("page.jpg", alias, ref)]),
+        )
+    cache.finish_review(keep_context=False)
+    with alias_scope(cfg):
+        current = guard.redact_structured(word)
+        assert current != ref
+        assert cache.get_final(
+            model="m", api_base="", markdown="source",
+        ) == RefinedResult(markdown=current, gaps=[Gap("page.jpg", alias, current)])
+
+
 def _make_result(
     md: str = "refined",
     *,
@@ -215,6 +245,30 @@ def test_private_cache_write_failure_cleans_temporary_without_logging_details(
     assert "写入失败" in caplog.text
 
 
+def test_private_refresh_failure_keeps_old_bytes_and_omits_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    marker = "unused-sensitive-test-marker"
+    cache = LLMCache(tmp_path / marker / "cfg", private=True, defer_discards=True)
+    old, new = _make_result("before"), _make_result("after")
+    cache.put_segment(model="m", api_base="", text="source", result=old)
+    assert cache.get_segment(model="m", api_base="", text="source") == old
+    path = _segment_path(cache, "source")
+    saved = path.read_bytes()
+    cache.put_segment(model="m", api_base="", text="source", result=new)
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        del self, target
+        raise OSError(marker)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    cache.finish_review(keep_context=False)
+    assert path.read_bytes() == saved
+    assert list(path.parent.iterdir()) == [path]
+    assert marker not in caplog.text
+    assert "写入失败" in caplog.text
+
+
 def test_without_nofollow_private_cache_misses_and_normal_cache_checks_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -242,7 +296,7 @@ class TestSegmentCache:
     def test_private_discards_wait_for_document_review(
         self, tmp_path: Path, *, keep_context: bool,
     ) -> None:
-        """任务中段拒绝不动磁盘。结束时只处理该实例拒绝且未被替换的条目。"""
+        """暂记拒绝后又有合法更新，整篇无需保留原链时才能让替换生效。"""
         root = tmp_path / ".cache" / "config"
         initial = LLMCache(root, private=True)
         old, fresh = _make_result("old"), _make_result("new")
@@ -259,12 +313,49 @@ class TestSegmentCache:
         assert resumed.get_segment(model="m", api_base="", text="rejected") == old
         assert resumed.get_final(model="m", api_base="", markdown="source") == old
         current.put_segment(model="m", api_base="", text="replaced", result=fresh)
+        assert resumed.get_segment(model="m", api_base="", text="replaced") == old
         current.finish_review(keep_context=keep_context)
         expected = old if keep_context else None
         assert resumed.get_segment(model="m", api_base="", text="rejected") == expected
         assert resumed.get_final(model="m", api_base="", markdown="source") == expected
-        assert resumed.get_segment(model="m", api_base="", text="replaced") == fresh
+        assert resumed.get_segment(
+            model="m", api_base="", text="replaced",
+        ) == (old if keep_context else fresh)
         assert resumed.get_segment(model="m", api_base="", text="other") == old
+
+    @pytest.mark.parametrize("keep_context", [True, False])
+    def test_private_replacements_wait_for_document_review(
+        self, tmp_path: Path, *, keep_context: bool,
+    ) -> None:
+        """改写过的旧命中仍须能复核。新段则在中断后也能复用。"""
+        root = tmp_path / ".cache" / "config"
+        seed = LLMCache(root, private=True)
+        old, fresh = _make_result("old"), _make_result("new", gap_count=1)
+        seed.put_segment(model="m", api_base="", text="source", result=old, slide=True)
+        seed.put_final(model="m", api_base="", markdown="source", result=old)
+        current = LLMCache(root, private=True, defer_discards=True)
+
+        def check(cache: LLMCache, expected: RefinedResult) -> None:
+            assert cache.get_segment(
+                model="m", api_base="", text="source", slide=True,
+            ) == expected
+            assert cache.get_final(
+                model="m", api_base="", markdown="source",
+            ) == expected
+
+        check(current, old)
+        current.put_segment(model="m", api_base="", text="first", result=fresh)
+        current.put_segment(
+            model="m", api_base="", text="source", result=fresh, slide=True,
+        )
+        current.put_final(model="m", api_base="", markdown="source", result=fresh)
+        check(current, old)
+        resumed = LLMCache(root, private=True)
+        check(resumed, old)
+        assert resumed.get_segment(model="m", api_base="", text="first") == fresh
+        current.finish_review(keep_context=keep_context)
+        check(resumed, old if keep_context else fresh)
+        assert resumed.get_segment(model="m", api_base="", text="first") == fresh
 
     def test_discard_only_segments_used_by_this_instance(self, tmp_path: Path) -> None:
         old = LLMCache(tmp_path)
