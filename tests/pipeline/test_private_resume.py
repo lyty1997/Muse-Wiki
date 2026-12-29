@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from docrestore.llm.circuit_breaker import reset_all_breakers
 from tests.pipeline.resume_cases import (
-    ADDED, CLUE, ENTITY, FINAL_CLUE, FIRST, LAST, SECOND, ResumeCase, install_transport,
+    ADDED, CLUE, FINAL_CLUE, FIRST, SECOND, ResumeCase, crossed_failures,
+    install_transport,
 )
 
 pytestmark = pytest.mark.usefixtures("stub_canvas_stages")
@@ -122,43 +122,7 @@ async def test_successive_interruptions_keep_fallback_key(
 ) -> None:
     """先断次段，后断整篇。仅中间那一段回退时仍须查到首轮整稿。"""
     install_transport(monkeypatch)
-    case = ResumeCase(
-        tmp_path, 0, False, seed_context="whole", fail_first=missing,
-        fail_second=True, third=third,
-    )
-    await case.run(protected=())
-    assert [call.stage for call in case.calls] == (
-        ["first", "second"] + (["third"] if third else []) + ["final"]
-    )
-    first_input = case.calls[-1].body
-    if third:
-        assert ENTITY in case.calls[-2].body
-        assert LAST in first_input
-        assert ENTITY not in first_input
-    assert SECOND in first_input
-    assert FINAL_CLUE not in first_input
-    assert any(CLUE.encode() in raw for raw in case.entries().values())
-
-    # 模拟重启后的第二次预热。磁盘记录保留，上次进程的端点故障窗口已结束。
-    reset_all_breakers()
-    case.seed_context = "recovered"
-    case.fail_second, case.fail_final = False, True
-    await case.run(protected=())
-    assert [call.stage for call in case.calls] == (
-        (["first"] if missing else []) + ["second", "final"]
-    )
-    assert FINAL_CLUE in case.calls[-1].body
-    old = case.entries()
-    assert len(old) == 3 + int(third) - int(missing)
-    assert any(FINAL_CLUE.encode() in raw for raw in old.values())
-
-    case.recognize = True
-    case.seed_context, case.fail_final, case.fail_first = "none", False, False
-    for _ in range(3):
-        codes = await case.run(protected=(FIRST, SECOND))
-        assert "pii_reply_redaction_fallback" in codes
-        assert not case.calls
-        assert case.entries() == old
+    await crossed_failures(tmp_path, missing=missing, third=third)
 
 
 async def test_rejected_neighbor_preserves_actual_fallback_evidence(

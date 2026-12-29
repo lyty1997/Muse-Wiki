@@ -21,6 +21,7 @@ const sample = z.strictObject({
   key: z.string(), library: ids, stage: ids, source: z.string(),
   responses: z.record(z.string(), z.unknown()),
   terms: strings.min(3), displayed: z.string().min(1), approximate: strings,
+  original: z.record(z.string(), z.string().min(1)),
   target: z.strictObject({ source_id: ids, revision_id: ids }),
   stagePaths: strings, fixedPaths: strings, stageWhole: spans,
   images: z.array(z.strictObject({ alt: z.string(), bytes: z.string() })).min(1),
@@ -29,7 +30,15 @@ const sample = z.strictObject({
   })).min(2),
 });
 type Sample = z.infer<typeof sample>;
-const cases = z.array(sample).min(7).parse(__READING_RESPONSES__);
+const cases = z.array(sample).parse(__READING_RESPONSES__);
+const required = [
+  "list", "table", "entity", "next", "footnote", "style", "active",
+  "mail", "encoded", "boundary", "domain",
+];
+const keys = new Set(cases.map((row) => row.key));
+if (keys.size !== cases.length || required.some((key) => !keys.has(key))) {
+  throw new Error("阅读组合样本缺失或重复");
+}
 const encode = (s: string): Uint8Array => new TextEncoder().encode(s);
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -106,15 +115,19 @@ function checkReading(
         range.setStart(n, offset);
         range.setEnd(n, offset + term.length);
         const hits = select(root, row.source, range);
-        const start = encode(row.source.slice(0, row.source.indexOf(term))).length;
-        const end = start + encode(term).length;
+        const quote = row.original[term] ?? term;
+        const offsetInSource = row.source.indexOf(quote);
+        expect(offsetInSource).toBeGreaterThanOrEqual(0);
+        expect(offsetInSource).toBe(row.source.lastIndexOf(quote));
+        const start = encode(row.source.slice(0, offsetInSource)).length;
+        const end = start + encode(quote).length;
         if (row.approximate.includes(term)) {
-          // 跨段 HTML 表在重建后无法精确定位首段。同格 Markdown 读数仍须精确。
+          // 跨段重建或实体内部端点沿用近似。完整实体节点与相邻正文另验精确回读。
           expect(hits.some((hit) => hit.start <= start && end <= hit.end)).toBe(true);
           expect(hits.every((hit) => hit.approximate)).toBe(true);
           expect(hits.map((hit) => [hit.start, hit.end])).toEqual(expected);
         } else {
-          expect(hits).toEqual([{ start, end, approximate: false, quote: term }]);
+          expect(hits).toEqual([{ start, end, approximate: false, quote }]);
         }
       }
     }

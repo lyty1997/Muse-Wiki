@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from docrestore.llm.base import BaseLLMRefiner
 from docrestore.llm.circuit_breaker import reset_all_breakers
+from docrestore.llm.egress_gate import current_egress_policy
 from docrestore.models import LayoutRegion
 from docrestore.output.doc_meta_sidecar import load_doc_meta
 from docrestore.output.layout_sidecar import load_doc_layout
@@ -34,6 +36,9 @@ LAST = "Last section"
 ENTITY = "&#64;"
 ADDED = "Sonia Ferris"
 _ACTIVE: ContextVar[ResumeCase] = ContextVar("synthetic_document")
+_REVIEWER = "Nina Parks"
+_APPROVAL = " reviewed the draft."
+Fields = tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -43,9 +48,14 @@ class Request:
     stage: str
     endpoint: str
     model: str
-    messages: str
+    fields: Fields
     body: str
     prediction: str | None
+    protected_document: bool
+
+    @property
+    def messages(self) -> str:
+        return "\n".join(text for _, text in self.fields)
 
 
 @dataclass
@@ -67,6 +77,7 @@ class ResumeCase:
     outage: bool = False
     rewrite_first: bool = False
     calls: list[Request] = field(default_factory=list)
+    expected: list[Fields] = field(default_factory=list)
 
     @property
     def endpoint(self) -> str:
@@ -103,6 +114,11 @@ class ResumeCase:
         return [text[m.start:m.end] for m in self.detect_occurrences(text)], []
 
     def detect_occurrences(self, text: str) -> tuple[EntityOccurrence, ...]:
+        # 动态提示独有的已知项，独立于文稿的识别时机和故障。另一处同形技术名不遮盖。
+        reviewer = text.find(_REVIEWER + _APPROVAL)
+        if reviewer >= 0:
+            end = reviewer + len(_REVIEWER)
+            return (EntityOccurrence(reviewer, end, "person_name"),)
         if not self.recognize or not any(c in text for c in (CLUE, FINAL_CLUE, ADDED)):
             return ()
         if self.outage:
@@ -121,6 +137,7 @@ class ResumeCase:
     async def run(self, *, protected: tuple[str, ...]) -> set[str]:
         """经真实 process_many、磁盘和请求构造，分别核对各处预标保护。"""
         self.calls.clear()
+        self.expected.clear()
         llm = LLMConfig(
             provider="cloud", model="openai/stub", api_key="fixture",
             api_base=self.endpoint, enable_refine=True, enable_final_refine=self.final,
@@ -153,9 +170,11 @@ class ResumeCase:
             _ACTIVE.reset(token)
 
         # 断言在传输替身之外执行，精修失败回退不能吞掉测试中的异常。
-        for call in self.calls:
+        for call, fields in zip(self.calls, self.expected, strict=True):
+            assert call.fields == fields
             assert call.endpoint == self.endpoint
             assert call.model == llm.model
+            assert call.protected_document
             assert call.body
             assert call.prediction == (call.body if self.prediction else None)
             for name in protected:
@@ -196,9 +215,14 @@ async def _send(
         stage = "retry" if "这是重试调用" in user else "final"
         kind = "文档"
     body = user.partition(f"---{kind}开始---\n")[2].partition(f"\n---{kind}结束---")[0]
+    # 只保留传输发生时的事实，不能事后读取仍会改变的任务策略。
+    policy = current_egress_policy()
     case.calls.append(Request(
-        stage, base_url, model, "\n".join(m["content"] for m in messages),
+        stage, base_url, model, tuple((m["role"], m["content"]) for m in messages),
         body, prediction["content"] if prediction is not None else None,
+        policy is not None and policy.document_mode is True
+        and policy.pii_enabled is True and policy.guard is not None
+        and not policy.block_cloud,
     ))
     if (stage == "first" and case.fail_first or stage == "second" and case.fail_second
             or stage == "final" and case.fail_final):
@@ -223,7 +247,70 @@ async def _send(
 
 def install_transport(patch: pytest.MonkeyPatch) -> None:
     """只装一次替身，检测结果和请求队列随调用上下文隔离。"""
+    # 替换 acompletion 本身就会导入客户端，须先阻止其初始化时联网取价。
+    patch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     reset_all_breakers()
     patch.setattr(guard, "get_detector", lambda _: _ACTIVE.get())
     patch.setattr(document, "get_detector", lambda _: _ACTIVE.get())
     patch.setattr("litellm.acompletion", _send)
+    build = BaseLLMRefiner._build_kwargs
+
+    def with_prompt(
+        refiner: BaseLLMRefiner, messages: list[dict[str, str]], *,
+        prediction_content: str | None = None,
+    ) -> dict[str, object]:
+        case = _ACTIVE.get()
+        # 发往闸口前冻结模板与实际正文。正文及预测另由预标分段核对。
+        original = tuple((m["role"], m["content"]) for m in messages)
+        context = f" {_REVIEWER} protocol for {case.label}."
+        prompt = _REVIEWER + _APPROVAL + context
+        marked = PIIConfig().person_name_placeholder + _APPROVAL + context
+        roles = ("system", "user")
+        case.expected.append(tuple((role, marked) for role in roles) + original)
+        probes = [{"role": role, "content": prompt} for role in roles]
+        return build(refiner, probes + messages, prediction_content=prediction_content)
+
+    patch.setattr(BaseLLMRefiner, "_build_kwargs", with_prompt)
+
+
+async def crossed_failures(root: Path, *, missing: bool, third: bool) -> int:
+    """两轮不同阶段中断后，从真实回退拼接找回上一轮的整篇证据。"""
+    case = ResumeCase(
+        root, 0, False, seed_context="whole", fail_first=missing,
+        fail_second=True, third=third,
+    )
+    await case.run(protected=())
+    assert [call.stage for call in case.calls] == (
+        ["first", "second"] + (["third"] if third else []) + ["final"]
+    )
+    first_input = case.calls[-1].body
+    if third:
+        assert ENTITY in case.calls[-2].body
+        assert LAST in first_input
+        assert ENTITY not in first_input
+    assert SECOND in first_input
+    assert FINAL_CLUE not in first_input
+    assert any(CLUE.encode() in raw for raw in case.entries().values())
+
+    # 模拟重启后的第二次预热。磁盘记录保留，上次进程的端点故障窗口已结束。
+    reset_all_breakers()
+    case.seed_context = "recovered"
+    case.fail_second, case.fail_final = False, True
+    await case.run(protected=())
+    assert [call.stage for call in case.calls] == (
+        (["first"] if missing else []) + ["second", "final"]
+    )
+    assert FINAL_CLUE in case.calls[-1].body
+    old = case.entries()
+    assert len(old) == 3 + int(third) - int(missing)
+    assert any(FINAL_CLUE.encode() in raw for raw in old.values())
+
+    case.recognize = True
+    case.seed_context, case.fail_final, case.fail_first = "none", False, False
+    reruns = 3
+    for _ in range(reruns):
+        codes = await case.run(protected=(FIRST, SECOND))
+        assert "pii_reply_redaction_fallback" in codes
+        assert not case.calls
+        assert case.entries() == old
+    return 2 + reruns

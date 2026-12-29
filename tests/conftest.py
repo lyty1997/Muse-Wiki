@@ -62,6 +62,11 @@ def explicit_unredacted_egress() -> Iterator[None]:
 @pytest.fixture
 def stub_canvas_stages(monkeypatch: pytest.MonkeyPatch) -> None:
     """隔离只验证归并、脱敏或调度的合成用例；画布契约另由整链测试执行。"""
+    install_canvas_stubs(monkeypatch)
+
+
+def install_canvas_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """组合门禁与 pytest 共用相同的合成画布和审计结果。"""
     import hashlib
     import json
     import shutil

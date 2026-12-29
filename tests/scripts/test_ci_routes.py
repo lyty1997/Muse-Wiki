@@ -265,7 +265,11 @@ def test_quality_executes_selected_commands_and_fails_closed(gate: Path) -> None
     "frontend/tests/semantics/oracle.ts", "frontend/vitest.config.ts",
     "frontend/package.json", "frontend/package-lock.json", "pyproject.toml",
     "backend/docrestore/output/markdown_refs.py", "tests/semantics/__main__.py",
-    "scripts/check_quality.py", ".github/workflows/ci.yml",
+    "backend/docrestore/llm/cache.py", "backend/docrestore/pipeline/pipeline.py",
+    "backend/docrestore/llm/egress_gate.py", "tests/pipeline/resume_cases.py",
+    "tests/semantics/private.py", "tests/semantics/resume.py", "tests/conftest.py",
+    "frontend/tests/semantics/reader.contract.tsx", "scripts/ci_routes.py",
+    "scripts/check_quality.sh", "scripts/check_quality.py", ".github/workflows/ci.yml",
 ])
 def test_semantic_failure_blocks_each_route(gate: Path, path: str) -> None:
     selected = routes([path])

@@ -51,6 +51,7 @@ class Sample:
     indexed: str | None = None
     focus: tuple[str, ...] = ()
     approximate: tuple[str, ...] = ()
+    original: tuple[tuple[str, str], ...] = ()
 
 
 def samples() -> list[Sample]:
@@ -77,6 +78,18 @@ def samples() -> list[Sample]:
     style = f"<span style='display:/**/none'>{hidden}</span>"
     raw = "正文 &amp; \\* "
     active = f"<strong hidden>备注\n\n# 备注\n\n{second.literal}</strong>"
+    # 首次候选的前界不合法。内部标点后重新起始的邮箱结束旧链接，后面的图位可见。
+    # 同一附件在旧链接内外各出现一次。反向对照不允许暴露内图或后缀。
+    start = f"<a hidden>备注{first.literal}甲 "
+    mail = "b@example.org"
+    encoded = mail.replace("@", "&#64;")
+    inside = f" {last}{second.literal}</a>"
+    retry = start + "/a+"
+    escaped = start + "&amp; \\*\n/a+"
+    no_retry = start + "/a" + mail + inside
+    invalid = start + "文a@a._b" + inside
+    uses = (first, second, first)
+    after = f"{prefix}{mail} {last}{INSIDE}"
     return [
         Sample("list", f"{prefix}<ul>{li}<li>{suffix}</ul>",
                (li,), (second, first, first), plain),
@@ -97,6 +110,14 @@ def samples() -> list[Sample]:
                (style, definition), (first, other, first, marked),
                raw.replace("&amp;", "&").replace("\\*", "*") + INSIDE, raw + INSIDE),
         Sample("active", prefix + active + suffix, (active,), (second, first), plain),
+        Sample("mail", prefix + retry + mail + inside + suffix, (retry,), uses,
+               after, focus=(mail, last)),
+        Sample("encoded", prefix + escaped + encoded + inside + suffix,
+               (escaped,), uses, after, after.replace(mail, encoded),
+               focus=(mail, mail.split("@")[1], last),
+               approximate=(mail.split("@")[1],), original=((mail, encoded),)),
+        Sample("boundary", prefix + no_retry + suffix, (no_retry,), uses, plain),
+        Sample("domain", prefix + invalid + suffix, (invalid,), uses, plain),
     ]
 
 
@@ -260,6 +281,7 @@ async def _capture(
         "stagePaths": paths, "fixedPaths": fixed,
         "stageWhole": _whole(0, len(data), excluded),
         "terms": [START, INSIDE, END, *item.focus], "approximate": item.approximate,
+        "original": dict(item.original),
         "displayed": START + item.displayed + TITLE[2:] + TAIL,
         "images": [
             {"alt": use.alt,
