@@ -341,8 +341,9 @@ class _FakePipeline:
 
     async def _do_final_refine(  # type: ignore[no-untyped-def]
         self, doc, output_dir, llm, report_fn, cache, llm_cfg,
-        *, retry_hint: str = "", page_names: object = None,
+        *, retry_hint: str = "", page_names: object = None, quality: object = None,
     ):
+        del quality
         self.page_names = page_names
         self.call_hints.append(retry_hint)
         md, trunc = self._outputs.pop(0)

@@ -97,6 +97,7 @@ from docrestore.processing.record_preservation import (
     preserves_ui_examples,
 )
 from docrestore.processing.refinement_cleanup import Cleanup, clean_document
+from docrestore.processing.refinement_recovery import Rollback, recover_emphasis
 from docrestore.processing.refinement_structure import comparison_text
 from docrestore.processing.table_dedup import dedup_html_tables, table_signature_counts
 from docrestore.llm.prompts import (
@@ -2196,9 +2197,9 @@ def _check_untrusted_reply(
 
 async def _recheck_cached_reply(
     cached: RefinedResult, guard: PIIGuard | None, *, trusted_text: str,
-    preserves: Callable[[str], bool], discard: Callable[[], None], slide: bool = False,
+    discard: Callable[[], None], slide: bool = False,
 ) -> tuple[RefinedResult | None, bool]:
-    """命中后先检查隐私，再检查来源。仅在检查完成并拒绝该回复时失效当前键。"""
+    """先按原键检查隐私。调用方在同一文稿范围内复核来源和处理回退。"""
     policy = current_egress_policy()
     previous_edits = len(policy.reply_source_edits) if policy else 0
     checked, incomplete = await asyncio.to_thread(
@@ -2212,9 +2213,6 @@ async def _recheck_cached_reply(
         return None, incomplete
     if incomplete:
         return checked, True
-    if checked is not None and not preserves(checked.markdown):
-        _mark_record_preservation_failure()
-        checked = None
     if checked is None:
         discard()
     return checked, False
@@ -2356,16 +2354,52 @@ def _preserves_document(
     return revised is not None and preserves_tables_and_images(clean, revised)
 
 
+async def _rollback_document(
+    source: str, proposed: str | None, page_names: Collection[str] | None,
+    quality: QualityReport | None, phase: str, *, protected: bool,
+    segment_index: int = 0, checked_draft: str | None = None, truncated: bool = False,
+) -> str:
+    """已有完整性冲突。仅将能独立通过来源与隐私约束的编辑放回原稿。"""
+    _mark_record_preservation_failure()
+    policy = current_egress_policy()
+    if protected or (policy and (
+        policy.pii_enabled is not False or policy.guard or policy.block_cloud
+        or policy.reply_source_edits
+    )):
+        plan = Rollback.whole(source, "protected")
+    elif truncated:
+        plan = Rollback.whole(source, "truncated_cache")
+    elif checked_draft is not None and checked_draft != source and _preserves_document(
+        source, checked_draft, page_names, protected=False,
+    ):
+        plan = Rollback.whole(checked_draft, "verified_draft")
+    elif proposed is None:
+        plan = Rollback.whole(source, "unverified_cleanup")
+    else:
+        plan = recover_emphasis(source, proposed, page_names)
+        if plan.kept and not _preserves_document(
+            source, plan.text, page_names, protected=False,
+        ):
+            plan = Rollback.whole(source, "recheck_failed")
+    if quality is not None:
+        await quality.add(QualityIssue(
+            stage="llm_segment" if phase.startswith("segment") else "llm_final_refine",
+            code="llm.source_rollback", segment_index=segment_index,
+            message=("已恢复冲突记录，保留核验通过的独立强调" if plan.kept
+                     else "无法独立核实改动，已保留本阶段输入"),
+            metadata={
+                "phase": phase, "reason": plan.reason, "whole": not plan.kept,
+                "kept": plan.kept, "kept_count": len(plan.kept),
+                "restored": plan.restored, "restored_count": len(plan.restored),
+            },
+        ))
+    return plan.text
+
+
 def _mark_record_preservation_failure() -> None:
     policy = current_egress_policy()
     if policy is not None:
         policy.record_preservation_failed = True
-
-
-def _log_exception_details() -> bool:
-    """脱敏任务的异常文本可能包含 OCR 原文，不写入公共日志。"""
-    policy = current_egress_policy()
-    return policy is None or not policy.pii_enabled
 
 
 def _pick_cut_points(
@@ -6767,9 +6801,12 @@ class Pipeline:
         if proposed is None or (not local_document and not _preserves_document(
             source_markdown, proposed, registered, protected=pii_cfg.enable,
         )):
-            _mark_record_preservation_failure()
+            restored = await _rollback_document(
+                source_markdown, proposed, registered, quality, "segment",
+                protected=pii_cfg.enable or repeat_fallback,
+            )
             cache.discard_used_segments()
-            doc = replace(doc, markdown=source_markdown, gaps=[])
+            doc = replace(doc, markdown=restored, gaps=[])
             all_gaps = []
         elif proposed != doc.markdown:
             doc = replace(doc, markdown=proposed)
@@ -6778,6 +6815,7 @@ class Pipeline:
 
         # 保留成对核验过的合并稿。整篇精修的编辑以该稿为坐标，回退另用来源稿。
         checked_draft = doc.markdown
+        final_key: str | None = None
         truncated = False
         # fail-closed：实体检测失败时跳过 gap fill 与 final refine 两处云端调用，
         # 仅保留本地组装/去重/polish/render，避免人名/机构名外发到云端。
@@ -6794,10 +6832,13 @@ class Pipeline:
                     quality=quality,
                 )
             with profiler.stage("llm.final_refine"):
+                before_final = doc.markdown
                 doc, truncated = await self._do_final_refine(
                     doc, output_dir, llm, report_fn, cache, llm_cfg,
-                    page_names=registered,
+                    page_names=registered, quality=quality,
                 )
+                if not pii_cfg.enable and doc.markdown != before_final:
+                    final_key = before_final
 
         # A-2 信号 4：final_refine 输出仍有重复 H2 → 带提示重做一次
         # 出云闸口 N1 源头双保险（#67）：fail-closed（block_cloud）时不发起 dup-H2
@@ -6928,9 +6969,19 @@ class Pipeline:
             source_markdown, doc.markdown, registered,
             protected=pii_cfg.enable or local_document,
         ):
-            _mark_record_preservation_failure()
-            cache.discard_used_segments()
-            doc = replace(doc, markdown=source_markdown, gaps=[])
+            restored = await _rollback_document(
+                source_markdown, doc.markdown, registered, quality, "publish",
+                protected=pii_cfg.enable or local_document or repeat_fallback,
+                checked_draft=checked_draft,
+            )
+            # 分段稿已通过核验。组合冲突不能清除可复用的段而保留被拒终稿。
+            if final_key is not None:
+                cache.discard_final(
+                    model=llm_cfg.model, api_base=llm_cfg.api_base, markdown=final_key,
+                )
+            if pii_cfg.enable:
+                cache.discard_used_segments()
+            doc = replace(doc, markdown=restored, gaps=[])
             all_gaps = []
 
         if quality is not None:
@@ -7231,10 +7282,6 @@ class Pipeline:
             if cached is not None:
                 checked_cached, cache_incomplete = await _recheck_cached_reply(
                     cached, guard, slide=slide_mode, trusted_text=text,
-                    preserves=lambda value: (
-                        guard is None
-                        or _preserves_protected_records(body, value, prose=slide_mode)
-                    ),
                     discard=lambda: cache.discard_segment(
                         model=llm_cfg.model, api_base=llm_cfg.api_base,
                         text=text, slide=slide_mode,
@@ -7243,6 +7290,25 @@ class Pipeline:
                 if checked_cached is None:
                     return RefinedResult(markdown=_protect_reply_source(body)), False
                 if not cache_incomplete:
+                    if checked_cached.truncated or (
+                        guard is not None and not _preserves_protected_records(
+                            body, checked_cached.markdown, prose=slide_mode,
+                        )
+                    ):
+                        cache.discard_segment(
+                            model=llm_cfg.model, api_base=llm_cfg.api_base,
+                            text=text, slide=slide_mode,
+                        )
+                        if slide_mode:
+                            _mark_record_preservation_failure()
+                        else:
+                            await _rollback_document(
+                                body, None, None, quality, "segment_cache",
+                                protected=guard is not None, segment_index=index + 1,
+                                truncated=checked_cached.truncated,
+                            )
+                        safe = _protect_reply_source(body)
+                        return RefinedResult(markdown=safe), False
                     if review is not None:
                         review.accept()
                     logger.info(
@@ -7291,11 +7357,9 @@ class Pipeline:
         )
         try:
             result = await _refine_checked(refiner, text, ctx)
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "段 %d 精修失败，回退到原文",
-                index + 1,
-                exc_info=_log_exception_details(),
+                "段 %d 精修失败，回退到原文 (%s)", index + 1, type(exc).__name__,
             )
             if quality is not None:
                 await detect_llm_segment_quality(
@@ -7390,7 +7454,13 @@ class Pipeline:
         if guard is not None and not _preserves_protected_records(
             body, result.markdown, prose=slide_mode,
         ):
-            _mark_record_preservation_failure()
+            if slide_mode:
+                _mark_record_preservation_failure()
+            else:
+                await _rollback_document(
+                    body, None, None, quality, "segment",
+                    protected=True, segment_index=index + 1,
+                )
             return RefinedResult(markdown=body), False
 
         if quality is not None:
@@ -7614,10 +7684,10 @@ class Pipeline:
                 sub_result = await _refine_checked(refiner,
                     sub_text, sub_ctx_template,
                 )
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "段 %d 二分子段精修失败 (depth=%d)，整段回退原文",
-                    ctx.segment_index, depth, exc_info=_log_exception_details(),
+                    "段 %d 二分子段精修失败 (depth=%d)，整段回退原文 (%s)",
+                    ctx.segment_index, depth, type(exc).__name__,
                 )
                 return RefinedResult(
                     markdown=text, gaps=[], truncated=True,
@@ -7727,10 +7797,10 @@ class Pipeline:
         )
         try:
             retry_result = await _refine_checked(refiner, text, retry_ctx)
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "段 %d 短段截断重试失败，回退原文",
-                ctx.segment_index, exc_info=_log_exception_details(),
+                "段 %d 短段截断重试失败，回退原文 (%s)",
+                ctx.segment_index, type(exc).__name__,
             )
             return None
 
@@ -7789,10 +7859,10 @@ class Pipeline:
         )
         try:
             retry_result = await _refine_checked(refiner, text, retry_ctx)
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "段 %d 整页误删重试失败，回退原文",
-                ctx.segment_index, exc_info=_log_exception_details(),
+                "段 %d 整页误删重试失败，回退原文 (%s)",
+                ctx.segment_index, type(exc).__name__,
             )
             return RefinedResult(markdown=text, gaps=[], truncated=True)
 
@@ -7850,10 +7920,10 @@ class Pipeline:
         )
         try:
             retry_result = await _refine_checked(refiner, text, retry_ctx)
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "段 %d UI 噪音重试失败，保留首轮结果",
-                ctx.segment_index, exc_info=_log_exception_details(),
+                "段 %d UI 噪音重试失败，保留首轮结果 (%s)",
+                ctx.segment_index, type(exc).__name__,
             )
             return first_result
 
@@ -8304,7 +8374,7 @@ class Pipeline:
         - 检测 `doc.markdown` 中出现 ≥ 2 次的 H2 标题
         - 无重复 → 直接返回（no-op）
         - 有重复 → 构造 retry_hint，调 `_do_final_refine(retry_hint=...)`
-        - 比较两轮的重复 H2 数量，保留更少的那份；结果回写 quality report
+        - 保留重复 H2 更少的一轮，或在标题均未变化时仅保留可独立证明的强调
         - 重试截断 / 重试反而更糟 → 保留首轮
 
         返回 `(文档, 是否截断)`。首轮已截断时不触发重试，直接原路返回。
@@ -8333,7 +8403,7 @@ class Pipeline:
                 gaps=[],
             ),
             output_dir, llm, report_fn, cache, llm_cfg,
-            retry_hint=hint, page_names=page_names,
+            retry_hint=hint, page_names=page_names, quality=quality,
         )
         if retry_trunc:
             logger.warning(
@@ -8354,6 +8424,12 @@ class Pipeline:
             return doc, initial_truncated
 
         retry_dups = find_duplicate_h2_titles(retry_doc.markdown)
+        keep = len(retry_dups) < len(first_dups)
+        if (include_titles and first_dups == retry_dups
+                and doc.markdown != retry_doc.markdown):
+            # 合法同名章节不能减少。仅当全部变更就是独立强调时允许采用这一轮。
+            verified = recover_emphasis(doc.markdown, retry_doc.markdown, page_names)
+            keep = bool(verified.kept) and verified.text == retry_doc.markdown
         if quality is not None:
             await quality.add(QualityIssue(
                 stage="llm_final_refine",
@@ -8365,10 +8441,10 @@ class Pipeline:
                 metadata={
                     "first_dup_count": len(first_dups),
                     "retry_dup_count": len(retry_dups),
-                    "kept_retry": len(retry_dups) < len(first_dups),
+                    "kept_retry": keep,
                 },
             ))
-        if len(retry_dups) < len(first_dups):
+        if keep:
             # 重试更干净 → 采用；保留原 images，合并 gaps
             return MergedDocument(
                 markdown=retry_doc.markdown,
@@ -8388,6 +8464,7 @@ class Pipeline:
         *,
         retry_hint: str = "",
         page_names: Collection[str] | None = None,
+        quality: QualityReport | None = None,
     ) -> tuple[MergedDocument, bool]:
         """整篇文档级精修（去跨段重复 + 页眉水印）。
 
@@ -8405,7 +8482,7 @@ class Pipeline:
 
         return await self._final_refine(
             refiner, doc, output_dir, report_fn, cache, llm_cfg,
-            retry_hint=retry_hint, page_names=page_names,
+            retry_hint=retry_hint, page_names=page_names, quality=quality,
         )
 
     async def _final_refine(  # noqa: C901
@@ -8419,6 +8496,7 @@ class Pipeline:
         *,
         retry_hint: str = "",
         page_names: Collection[str] | None = None,
+        quality: QualityReport | None = None,
     ) -> tuple[MergedDocument, bool]:
         """整篇文档级精修，失败时回退到原文。返回 (文档, 是否截断)。
 
@@ -8473,9 +8551,6 @@ class Pipeline:
             if cached is not None:
                 checked_cached, cache_incomplete = await _recheck_cached_reply(
                     cached, guard, trusted_text=doc.markdown,
-                    preserves=lambda value: _preserves_document(
-                        doc.markdown, value, page_names, protected=guard is not None,
-                    ),
                     discard=lambda: cache.discard_final(
                         model=llm_cfg.model, api_base=llm_cfg.api_base,
                         markdown=doc.markdown,
@@ -8487,6 +8562,20 @@ class Pipeline:
                     ), False
                 if cache_incomplete:
                     cached = None
+                elif checked_cached.truncated or not _preserves_document(
+                    doc.markdown, checked_cached.markdown, page_names,
+                    protected=guard is not None,
+                ):
+                    cache.discard_final(
+                        model=llm_cfg.model, api_base=llm_cfg.api_base,
+                        markdown=doc.markdown,
+                    )
+                    restored = await _rollback_document(
+                        doc.markdown, checked_cached.markdown, page_names,
+                        quality, "final_cache", protected=guard is not None,
+                        truncated=checked_cached.truncated,
+                    )
+                    return replace(doc, markdown=restored), False
                 else:
                     if checked_cached != cached:
                         cache.put_final(
@@ -8554,10 +8643,9 @@ class Pipeline:
                     return_exceptions=True,
                 )
             )
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "整篇文档级精修调度失败，回退到原文",
-                exc_info=_log_exception_details(),
+                "整篇文档级精修调度失败，回退到原文 (%s)", type(exc).__name__,
             )
             return doc, False
 
@@ -8575,15 +8663,10 @@ class Pipeline:
                 # "块失败"吞掉回退原文，否则破坏结构化取消 / 资源回收。
                 raise r
             if isinstance(r, BaseException):
-                if guard is not None:
-                    logger.warning(
-                        "整篇精修第 %d/%d 块失败，回退到原文", i + 1, len(chunks),
-                    )
-                else:
-                    logger.warning(
-                        "整篇精修第 %d/%d 块失败，回退到原文: %s",
-                        i + 1, len(chunks), r,
-                    )
+                logger.warning(
+                    "整篇精修第 %d/%d 块失败，回退到原文 (%s)",
+                    i + 1, len(chunks), type(r).__name__,
+                )
                 return doc, False
             if r.truncated:
                 logger.warning(
@@ -8605,7 +8688,10 @@ class Pipeline:
             if guard is not None and not _preserves_protected_records(
                 chunks[i], r.markdown, prose=len(chunks) == 1,
             ):
-                _mark_record_preservation_failure()
+                await _rollback_document(
+                    doc.markdown, None, page_names, quality,
+                    "retry" if is_retry else "final", protected=True,
+                )
                 return doc, False
             merged_parts.append(r)
             merged_gaps.extend(r.gaps)
@@ -8621,8 +8707,11 @@ class Pipeline:
         if not _preserves_document(
             doc.markdown, merged_markdown, page_names, protected=guard is not None,
         ):
-            _mark_record_preservation_failure()
-            return doc, False
+            restored = await _rollback_document(
+                doc.markdown, merged_markdown, page_names, quality,
+                "retry" if is_retry else "final", protected=guard is not None,
+            )
+            return replace(doc, markdown=restored), False
         final_result = RefinedResult(
             markdown=merged_markdown,
             gaps=merged_gaps,
