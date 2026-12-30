@@ -86,6 +86,9 @@ class _Calls:
                 child.setattr(sys, "argv", args[1:])
                 if Path(args[1]).name == "preprocess.py":
                     preprocess.main()
+                    watch = kwargs.get("progress")
+                    if isinstance(watch, canvas_ocr._ProgressWatch) and watch.timing:
+                        await watch.timing.poll(final=True)
                     self.layouts.append(Path(args[3]))
                 else:
                     audit.main()

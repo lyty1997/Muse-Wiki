@@ -50,6 +50,7 @@ from docrestore.llm.prompts import (
     parse_gaps,
 )
 from docrestore.models import Gap, RefineContext, RefinedResult
+from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import LLMConfig
 from docrestore.pipeline.profiler import current_profiler
 
@@ -327,6 +328,9 @@ class BaseLLMRefiner:
                 # 排队或本机加载跨过熔断窗口时，旧名额不能绕开本轮的唯一探测。
                 generation = await breaker.before_call(generation)
                 wait_s = time.monotonic() - wait_start
+                photo_timing.record(
+                    "llm_wait", int(wait_start * 1e9), time.monotonic_ns(),
+                )
                 prof.record_external("llm.sem_wait", wait_s, model=model)
                 call_start = time.monotonic()
                 try:
@@ -334,7 +338,12 @@ class BaseLLMRefiner:
                         "llm.api_call", model=model, input_chars=msg_chars,
                     ):
                         try:
-                            response = await litellm.acompletion(**kwargs)
+                            with photo_timing.span(
+                                "llm_request",
+                                local=int(self._config.provider == "local"),
+                                prediction=int("prediction" in kwargs),
+                            ):
+                                response = await litellm.acompletion(**kwargs)
                         except Exception:
                             success = False
                             raise

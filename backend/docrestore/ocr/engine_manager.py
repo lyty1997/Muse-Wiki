@@ -45,6 +45,7 @@ from docrestore.ocr.base import (
 )
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
 from docrestore.ocr.router import _parse_model, create_engine
+from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import OCRConfig
 from docrestore.privacy.sanitization import (
     opaque_text_metadata,
@@ -152,7 +153,7 @@ async def gpu_operation(
         if lock is not None and lock is not manager.gpu_lock:
             raise ValueError("OCR 必须共享 GPU 锁")
         lock = manager.gpu_lock
-    async with lock if lock is not None else nullcontext():
+    async with photo_timing.lock(lock, "gpu") if lock is not None else nullcontext():
         if manager is not None:
             manager.check_inference_allowed()
             manager._raise_if_unexpected_runtime_exit()
@@ -453,14 +454,16 @@ class EngineManager:
             progress("正在释放旧引擎资源...")
         switch_observer = self._begin_observed_switch()
         try:
-            await self._shutdown_current(
-                preserve_ppocr_server=reuse_ppocr_server,
-            )
-            await self._prepare_ppocr_server(
-                config,
-                progress,
-                reuse_ppocr_server=reuse_ppocr_server,
-            )
+            with photo_timing.span("engine_shutdown"):
+                await self._shutdown_current(
+                    preserve_ppocr_server=reuse_ppocr_server,
+                )
+            with photo_timing.span("service_setup", reused=int(reuse_ppocr_server)):
+                await self._prepare_ppocr_server(
+                    config,
+                    progress,
+                    reuse_ppocr_server=reuse_ppocr_server,
+                )
 
             progress("正在初始化 OCR 引擎...")
             engine = create_engine(
@@ -472,7 +475,8 @@ class EngineManager:
                 ),
             )
             self._engine = engine
-            await engine.initialize(on_progress=on_progress)
+            with photo_timing.span("engine_load"):
+                await engine.initialize(on_progress=on_progress)
             self._current_model = target_model
             self._current_gpu = target_gpu
             self._current_gpu_name = _lookup_gpu_name(
@@ -547,7 +551,7 @@ class EngineManager:
         ):
             return self._engine  # type: ignore[return-value]
 
-        async with self._switch_lock:
+        async with photo_timing.lock(self._switch_lock, "switch"):
             self._raise_if_runtime_rejected()
             self.raise_if_termination_failed()
             # ready 后的 worker/server 意外退出是 host 终态，不是一次普通
@@ -567,7 +571,7 @@ class EngineManager:
             )
 
             # 获取 gpu_lock，等待当前 OCR 操作完成后再切换
-            async with self._gpu_lock:
+            async with photo_timing.lock(self._gpu_lock, "gpu"):
                 self._raise_if_runtime_rejected()
                 self.raise_if_termination_failed()
                 # 等待在途 OCR 时 worker/server 仍可能退出；真正拆旧进程前
@@ -606,7 +610,10 @@ class EngineManager:
 
     async def release_for_inference(self) -> None:
         """沿用切换锁顺序，确认旧 worker 和 server 退出后才允许占用同卡。"""
-        async with self._switch_lock, self._gpu_lock:
+        async with (
+            photo_timing.lock(self._switch_lock, "switch"),
+            photo_timing.lock(self._gpu_lock, "gpu"),
+        ):
             self.raise_if_termination_failed()
             self._raise_if_runtime_rejected()
             try:

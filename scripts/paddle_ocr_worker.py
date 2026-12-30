@@ -45,6 +45,7 @@ import stat
 import struct
 import sys
 import sysconfig
+import time
 from copy import copy
 from html.parser import HTMLParser
 from pathlib import Path
@@ -1581,6 +1582,21 @@ def _finalize_geometry_cache_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _execution_timing(model: object, start: int, stop: int) -> dict[str, object]:
+    """只回读当前 Paddle 解释器，不从请求或显存推断 VL 服务的执行卡。"""
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    try:
+        engine = getattr(model, "paddlex_pipeline", None)
+        selected = engine.device if engine is not None else None
+    except Exception:  # noqa: BLE001 — 旧运行时缺少查询能力不影响已完成的 OCR
+        selected = None
+    device = selected if selected in ("cpu", "gpu:0") else "unknown"
+    ordinal = (
+        int(mask) if device == "gpu:0" and re.fullmatch("[0-9]{1,5}", mask) else None
+    )
+    return {"start": start, "stop": stop, "device": device, "ordinal": ordinal}
+
+
 class Worker:
     """PaddleOCR worker 主类。"""
 
@@ -1949,6 +1965,7 @@ class Worker:
         min_image_size: int = 0,
         use_doc_unwarping: bool | None = None,
         include_quality_evidence: bool = False,
+        execution_timing: bool = False,
     ) -> dict[str, object]:
         """对单张图片执行 OCR。
 
@@ -1993,6 +2010,7 @@ class Worker:
             crop_sha256: dict[str, str] = {}
 
             effective_unwarping = False
+            prediction_start = time.monotonic_ns()
             # 非 basic 每次推理都显式传方向分类与去畸变开关，禁止 PaddleX
             # 默认值悄悄改变坐标空间。二次裁剪图由主进程显式传 False。
             if pipeline_kind != "basic":
@@ -2070,6 +2088,8 @@ class Worker:
                     candidate_coordinates if coordinates_extracted else []
                 )
 
+            # predict 可能返回惰性迭代器。计入消费期间的结果写出，不等于内核时间。
+            prediction_stop = time.monotonic_ns()
             # vl: 整理 markdown + 图片；basic: 跳过（无 markdown 产物）
             if (_sha256_file(img_path) != input_sha256
                     or _input_version(img_path) != version):
@@ -2170,6 +2190,10 @@ class Worker:
                 "coordinates": coordinates,
                 "text_lines": text_lines,
             }
+            if execution_timing:
+                response["execution"] = _execution_timing(
+                    self._pipeline, prediction_start, prediction_stop,
+                )
             if pipeline_kind != "basic":
                 response["coordinate_space"] = coordinate_space or "none"
                 response["coordinate_image_path"] = (
@@ -3075,6 +3099,7 @@ def main() -> None:
                     str(request.get("output_dir", "")),
                     min_image_size=min_img,
                     use_doc_unwarping=use_doc_unwarping,
+                    execution_timing=request.get("execution_timing") is True,
                     include_quality_evidence=(
                         include_quality_evidence_raw
                         if isinstance(include_quality_evidence_raw, bool)

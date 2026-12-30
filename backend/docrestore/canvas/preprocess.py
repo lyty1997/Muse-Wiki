@@ -41,6 +41,7 @@ from docrestore.processing.structure_crop_experiment import (
 )
 
 from docrestore.canvas import layout_cache
+from docrestore.canvas.activity import Phase, Recorder
 from docrestore.canvas.private_cli import private_ocr_command, record_failure
 
 _SUFFIXES = PHOTO_SUFFIXES | {".webp"}  # 独立对照命令也接受 WebP。
@@ -196,6 +197,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
     )
     parser.add_argument("--crop-policy", type=Path, help="原图坐标的任务裁剪设置")
     parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--activity-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--layout-scope", help=argparse.SUPPRESS)
     parser.add_argument(
         "--include",
@@ -210,6 +212,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
         help="额外用 PP-DocLayoutV3 的图表框保护正文边界，仅供消融",
     )
     args = parser.parse_args()
+    activity = Recorder(args.activity_file)
     source = args.input_dir.resolve(strict=True)
     target = args.output_dir.resolve()
     if not source.is_dir() or target.is_relative_to(source):
@@ -249,7 +252,8 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
     manifest: list[dict[str, Any]] = []
     runtime: dict[str, Any] = {}
     scope = None
-    for path in images:
+    for page_number, path in enumerate(images, 1):
+        activity.begin(Phase.DECODE, page_number)
         raw = path.read_bytes()
         try:
             decoded = (
@@ -263,6 +267,8 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
             record_failure("input_decode_failed")
             raise ValueError(f"无法解码输入：{path.name}")
         image = cast(Image, decoded)
+        activity.end()
+        activity.begin(Phase.TRANSFORM, page_number)
         manual = policy.source_box(path, image.shape[1], image.shape[0])
         automatic = policy.auto_crop and manual is None
         proposal = (
@@ -284,8 +290,10 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
             else path.stem
         )
         dest = target / f"{stem}.png"
-        if not cv2.imwrite(str(dest), candidate):
-            raise OSError("无法写入候选图片")
+        activity.end()
+        with activity.span(Phase.PNG_WRITE, page_number):
+            if not cv2.imwrite(str(dest), candidate):
+                raise OSError("无法写入候选图片")
         entry: dict[str, Any] = {
             "source": str(path),
             "source_sha256": hashlib.sha256(raw).hexdigest(),
@@ -354,7 +362,15 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 command.append("--guard-layout-v3")
             if args.progress_file is not None:
                 command.extend(("--progress-file", str(args.progress_file)))
+            if args.activity_file is not None:
+                # 隔离重名文件会改写候选名称。worker 只按候选名排序。
+                order = sorted(
+                    range(len(manifest)), key=lambda i: str(manifest[i]["candidate"]),
+                )
+                activity.order([i + 1 for i in order])
+                command.extend(("--activity-file", str(args.activity_file)))
             plan = None
+            activity.begin(Phase.CACHE)
             if args.layout_scope:
                 if (not args.managed_worker_group or not args.guard_layout_v3
                         or args.mode != "canvas-structure"):
@@ -370,6 +386,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 )
                 if plan:
                     command.extend(("--layout-plan", plan.digest))
+            activity.end()
             _run_worker(command, env, managed_group=args.managed_worker_group)
             runtime = _RuntimeEvidence.model_validate_json(
                 (Path(temp) / "runtime/metadata.json").read_bytes(),
@@ -381,7 +398,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
             ):
                 raise ValueError("画布 OCR 运行设备与准入选择不一致")
             hits = plan.accepted(Path(temp), runtime) if plan else {}
-            for entry in manifest:
+            for page_number, entry in enumerate(manifest, 1):
                 dest = target / str(entry["candidate"])
                 json_path = Path(temp) / f"{dest.stem}.json"
                 if dest.name in hits:
@@ -389,9 +406,11 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                     entry["layout_cache"] = "hit"
                 elif plan and dest.name in plan.expected and plan.worker == runtime:
                     entry["layout_cache"] = "invalid_evidence"
-                decoded = cv2.imread(str(dest))
+                with activity.span(Phase.CANDIDATE, page_number):
+                    decoded = cv2.imread(str(dest))
                 if decoded is None:
                     raise ValueError("无法重新读取候选图片")
+                activity.begin(Phase.CROP, page_number)
                 image = cast(Image, decoded)
                 payload = json_path.read_bytes()
                 if (dest.name in hits
@@ -559,6 +578,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                     ):
                         raise OSError("无法写入侧栏候选图片")
                     entry["navigation_boxes"] = boxes
+                activity.end()
     for entry in manifest:
         entry["candidate_sha256"] = _sha256(target / str(entry["candidate"]))
     (target / "manifest.json").write_text(

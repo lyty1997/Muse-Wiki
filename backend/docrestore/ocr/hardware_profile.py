@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from docrestore.ocr.gpu_detect import GPUInfo, current_gpus, list_gpus, pick_best_gpu
+from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import OCRConfig
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,11 @@ def canvas_device(requested: str, ocr: OCRConfig) -> tuple[str, str]:
     mask = os.environ.get("CUDA_VISIBLE_DEVICES")
     visible = mask.split(",") if mask is not None else None
     gpu = next((g for g in current_gpus() if g.index == index), None)
+    photo_timing.point(
+        "admission", free_mib=None if gpu is None else gpu.memory_free_mb,
+        threshold_mib=4096, reserve_mib=None,
+        configured_margin=ocr.gpu_memory_safety_margin_mib,
+    )
     if gpu is None:
         reason = "gpu_missing"
     elif visible is not None and (

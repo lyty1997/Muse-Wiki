@@ -153,6 +153,7 @@ from docrestore.pipeline.config import (
     PipelineConfig,
     PowerPointRestoreConfig,
 )
+from docrestore.pipeline import photo_timing
 from docrestore.pipeline.profiler import (
     MemoryProfiler,
     NullProfiler,
@@ -3648,7 +3649,7 @@ class Pipeline:
         if private and pptxs:
             raise ValueError("PPTX 直解析尚不支持对正文、插图和预览执行隐私脱敏")
         async with self._tree_scope(output_dir, private) as (profiler, failures):
-            with profiler.stage(
+            with photo_timing.tree(), profiler.stage(
                 "pipeline.total",
                 image_dir=str(image_dir),
                 mode="tree",
@@ -3868,7 +3869,7 @@ class Pipeline:
             on_progress, str(rel), index, total,
         )
 
-        with profiler.stage(
+        with photo_timing.ordinal(index + 1), profiler.stage(
             "pipeline.subdir",
             subdir=str(rel),
             index=index + 1,
@@ -3960,7 +3961,9 @@ class Pipeline:
                 image_dir=str(image_dir),
                 mode="many",
             ) if is_root else contextlib.nullcontext()
-            with root_stage:
+            with root_stage, photo_timing.book(
+                screen_document and not private_content, on_progress,
+            ):
                 # 出云闸口（#67）：每个 leaf 在此安装任务级出云策略（ContextVar
                 # task-local，process_tree 并发子目录互不串味）；guard 据请求级
                 # pii_cfg 建一次，block_cloud/lexicon 由三模式就绪后 update。
@@ -4088,6 +4091,8 @@ class Pipeline:
                                 logger.error("无法确认写者终止，发布失败诊断时发生中断")
                             raise safe_error from None
                         raise
+                    if not result.error:
+                        photo_timing.point("book_return")
                     return result
 
     async def _scan_task_images(
@@ -4218,7 +4223,12 @@ class Pipeline:
                 )
 
             report_canvas_progress(0, len(images))
-            async with self._canvas_lock:
+            photo_timing.configuration(
+                len(images), canvas_ocr_cfg.ocr_acceleration_profile,
+                canvas_ocr_cfg.resolved_ocr_acceleration_profile,
+                self._config.canvas_ocr.device,
+            )
+            async with photo_timing.lock(self._canvas_lock, "canvas"):
                 canvas_run = await prepare_canvas(
                     images, output_dir, self._config.canvas_ocr, canvas_ocr_cfg,
                     gpu_lock, self._engine_manager,
@@ -4329,9 +4339,11 @@ class Pipeline:
 
             if canvas_audit_supported:
                 _report("render", 0, 1, "核验 PP、VL 与成稿...")
-                review = await audit_canvas(
-                    canvas_run, output_dir, self._config.canvas_ocr,
-                )
+                photo_timing.audit_status()
+                with photo_timing.span("audit"):
+                    review = await audit_canvas(
+                        canvas_run, output_dir, self._config.canvas_ocr,
+                    )
             else:
                 await asyncio.to_thread(verify_canvas_inputs, canvas_run)
                 review = None
@@ -6221,7 +6233,7 @@ class Pipeline:
                 if overrides and images else None
             )
             expected_inputs = dict(render.pages) if render else {}
-            for page_root, group in batches:
+            for batch_number, (page_root, group) in enumerate(batches, 1):
                 batch: list[tuple[int, Path, Path, float]] = []
                 for i, img in group:
                     t0 = time.perf_counter()
@@ -6239,7 +6251,11 @@ class Pipeline:
                         )
                     batch.append((i, img, ocr_input, t0))
 
-                with private_ocr_write_scope(pii_cfg.enable, workspace=output_dir):
+                with private_ocr_write_scope(
+                    pii_cfg.enable, workspace=output_dir,
+                ), photo_timing.batch(
+                    batch_number, {path: idx + 1 for idx, _, path, _ in batch},
+                ):
                     pages = await self._run_ocr_pages(
                         binding,
                         [item[2] for item in batch],
@@ -6263,37 +6279,39 @@ class Pipeline:
                         and input_path.parent == page_root / ppt.rectify_debug_dir
                         else None
                     )
-                    await _finish_before_cancel(self._publish_ocr_page(
-                        page=page,
-                        original_image=original,
-                        ocr_input=input_path,
-                        output_dir=output_dir,
-                        engine_geometry_references=engine_geometry_references,
-                        input_geometry_references=input_geometry_references,
-                        cleaner=cleaner,
-                        sidebar=sidebar,
-                        guard=guard,
-                        quality=quality,
-                        controller=controller,
-                        pages_ref=pages_ref,
-                        queue=queue,
-                        report_fn=report_fn,
-                        started_at=started_at,
-                        current=idx + 1,
-                        total=total,
-                        defer_page_check=(local_document and pii_cfg.enable) or bool(
-                            guard and ppt and ppt.enable
-                        ),
-                        page_buffer=page_buffer,
-                        local_document=local_document,
-                        references=references,
-                        canvas_run=canvas_run,
-                        review_source_hashes=review_source_hashes,
-                        preserve_page_boundaries=preserve_page_boundaries,
-                        overlap_review=overlap_review,
-                        ppt_top_extend_ratio=ppt_top_ratio,
-                        review_slide_regions=bool(ppt and ppt.enable),
-                    ))
+                    with photo_timing.publishing(batch_number, idx + 1):
+                        await _finish_before_cancel(self._publish_ocr_page(
+                            page=page,
+                            original_image=original,
+                            ocr_input=input_path,
+                            output_dir=output_dir,
+                            engine_geometry_references=engine_geometry_references,
+                            input_geometry_references=input_geometry_references,
+                            cleaner=cleaner,
+                            sidebar=sidebar,
+                            guard=guard,
+                            quality=quality,
+                            controller=controller,
+                            pages_ref=pages_ref,
+                            queue=queue,
+                            report_fn=report_fn,
+                            started_at=started_at,
+                            current=idx + 1,
+                            total=total,
+                            defer_page_check=(
+                                (local_document and pii_cfg.enable)
+                                or bool(guard and ppt and ppt.enable)
+                            ),
+                            page_buffer=page_buffer,
+                            local_document=local_document,
+                            references=references,
+                            canvas_run=canvas_run,
+                            review_source_hashes=review_source_hashes,
+                            preserve_page_boundaries=preserve_page_boundaries,
+                            overlap_review=overlap_review,
+                            ppt_top_extend_ratio=ppt_top_ratio,
+                            review_slide_regions=bool(ppt and ppt.enable),
+                        ))
             if page_buffer is not None:
                 for last in await asyncio.to_thread(page_buffer.finish):
                     await self._enqueue_clean_page(
@@ -7322,6 +7340,7 @@ class Pipeline:
                         return RefinedResult(markdown=safe), False
                     if review is not None:
                         review.accept()
+                    photo_timing.point("segment_hit", segment=index + 1)
                     logger.info(
                         "LLM 段级缓存命中 index=%d len=%d",
                         index + 1, len(text),
@@ -8595,6 +8614,7 @@ class Pipeline:
                         )
                     cached = checked_cached
             if cached is not None:
+                photo_timing.point("final_hit")
                 logger.info(
                     "LLM 整文档精修缓存命中 input_len=%d",
                     len(doc.markdown),

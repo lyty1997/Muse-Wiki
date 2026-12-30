@@ -49,6 +49,7 @@ from docrestore.output.doc_meta_sidecar import (
     DOC_META_FILENAME, from_dict as doc_meta_from_dict,
     has_entity_check_notice, with_entity_check_notice,
 )
+from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
@@ -1034,7 +1035,9 @@ class TaskManager:
             await finish_before_cancel(self._claim_output(
                 task, peers, asyncio.current_task(),
             ))
-            with track_report_publications(
+            with photo_timing.task(
+                private=(task.pii or self._pipeline.config.pii).enable,
+            ), track_report_publications(
                 self._storage.path_for_key(output_prefix), task.published_reports,
             ):
                 results = await self._process_in_output_workspace(

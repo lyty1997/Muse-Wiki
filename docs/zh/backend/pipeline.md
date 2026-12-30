@@ -122,6 +122,8 @@ Pipeline 是端到端编排层，负责把各处理模块按确定顺序串起�
   在过滤空分册和准备 OCR 输入之前，按[同页核验](../pdf-mode.md)将任务的排除选择与
   手动裁剪框应用到改名的 PDF 页。用户照片和未核实的历史文件仍按原路径处理。
 - **进度上报**：通过 `on_progress` 回调（API/WS 层转发）持续推送 `TaskProgress`。
+  [照片调度诊断](../pipeline-scheduling.md#d-阶段诊断)沿用现有消息及插值，
+  子进程的观测事件不计入已完成页数，也不推迟超时。复用判据与进度彼此独立。
 - **并发与资源**：
   - GPU 串行：OCR 及 re-OCR 使用 `asyncio.Lock` 串行化（跨任务共享锁由 Scheduler 提供）。
   - LLM 限流：所有 LLM API 调用（refine / fill_gap / final_refine）通过

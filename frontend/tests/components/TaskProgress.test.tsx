@@ -68,6 +68,36 @@ function llmPhaseLabel(c: HTMLElement): string | undefined {
 }
 
 describe("TaskProgress 第二轨展示", () => {
+  it.each([
+    ["photo.prepare", "memory_low", "CPU", "?", "显存不足，前置使用 CPU", "设备未核实"],
+    ["photo.pp", "auto_gpu", "GPU-2", "GPU-2", "PP 版面和文字识别", "GPU-2"],
+    ["photo.allCached", "unknown", "?", "none", "全部复用，正在核验", "未调用"],
+    ["photo.waitGpu", "auto_gpu", "GPU-1", "?", "等待设备", "设备未核实"],
+  ])("区分所选执行器与实际调用 %s", (key, reason, selected, actual, title, device) => {
+    const ocr = {
+      ...frame(key === "photo.allCached" ? "ocr" : "preprocess"),
+      message_key: key,
+      message_params: { seconds: "18", hits: "1", reason, selected, actual },
+    };
+    const { container } = render(
+      <LanguageProvider>
+        <TaskProgress
+          taskId="t2"
+          progresses={{ "": { ocr } }}
+          wsState="open"
+          pollingEnabled={false}
+          refineEnabled={false}
+          mode="doc"
+        />
+      </LanguageProvider>,
+    );
+    const message = container.querySelector(".progress-message")?.textContent;
+    expect(message).toContain(title);
+    expect(message).toContain("18 秒 · 复用 1 页");
+    expect(message).toContain("实际 " + device);
+    expect(message).not.toContain("推理中");
+  });
+
   it("前置阶段显示独立页数和名称", () => {
     const { container } = render(
       <LanguageProvider>

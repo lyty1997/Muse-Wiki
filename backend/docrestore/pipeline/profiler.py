@@ -144,7 +144,7 @@ class MemoryProfiler:
 
     def __init__(self) -> None:
         self._events: list[StageEvent] = []
-        self._depth_stack: list[str] = []
+        self._depth: ContextVar[int] = ContextVar("profile_depth", default=0)
         # 线程锁：record_external 可能被 worker 回调跨线程调用
         self._lock = threading.Lock()
 
@@ -154,12 +154,12 @@ class MemoryProfiler:
     ) -> Iterator[None]:
         """标准嵌套 stage —— 进入时入栈，退出时记录事件。"""
         start = time.monotonic()
-        depth = len(self._depth_stack)
-        self._depth_stack.append(name)
+        depth = self._depth.get()
+        token = self._depth.set(depth + 1)
         try:
             yield
         finally:
-            self._depth_stack.pop()
+            self._depth.reset(token)
             duration = time.monotonic() - start
             with self._lock:
                 self._events.append(StageEvent(
@@ -174,13 +174,18 @@ class MemoryProfiler:
         self, name: str, duration_s: float, **attrs: Any,
     ) -> None:
         """外部事件：depth 统一为当前栈深度，不改变栈。"""
-        depth = len(self._depth_stack)
+        self.record_interval(name, time.monotonic() - duration_s, duration_s, **attrs)
+
+    def record_interval(
+        self, name: str, start_ts: float, duration_s: float, **attrs: Any,
+    ) -> None:
+        """接收同一主机单调时钟下的实际起点，避免把回读时刻当成执行起点。"""
         with self._lock:
             self._events.append(StageEvent(
                 name=name,
-                start_ts=time.monotonic(),  # 外部事件只关心 duration
+                start_ts=start_ts,
                 duration_s=duration_s,
-                depth=depth,
+                depth=self._depth.get(),
                 attrs=dict(attrs),
             ))
 

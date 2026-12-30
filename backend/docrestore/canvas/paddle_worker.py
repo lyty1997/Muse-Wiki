@@ -24,8 +24,10 @@ import cv2
 import numpy as np
 
 if TYPE_CHECKING or __package__:
+    from docrestore.canvas.activity import Phase, Recorder
     from docrestore.canvas.private_cli import private_ocr_command, record_failure
 else:
+    from activity import Phase, Recorder
     from private_cli import private_ocr_command, record_failure
 
 _STRUCTURE_MODELS = (
@@ -327,6 +329,7 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--parent-pid", type=int, required=True)
     parser.add_argument("--progress-file", type=Path)
+    parser.add_argument("--activity-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--pipeline", choices=("layout-lines", "structure"), default="layout-lines"
     )
@@ -348,14 +351,17 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
     active_models: tuple[_Model, ...] = active
     if args.guard_layout_v3:
         active_models = (*active, models["vl_layout"])
-    before = _runtime_info(args.device, active_models)
+    activity = Recorder(args.activity_file)
+    with activity.span(Phase.WEIGHTS):
+        before = _runtime_info(args.device, active_models)
     hits: set[str] = set()
     if args.layout_plan:
         identities = before["model_sha256"]
         if (not args.guard_layout_v3 or not isinstance(identities, dict)
                 or len(identities) != len(active_models)):
             raise ValueError("画布重用缺少完整模型身份")
-        hits = _reusable(args.output_dir, images, before, args.layout_plan)
+        with activity.span(Phase.CACHE):
+            hits = _reusable(args.output_dir, images, before, args.layout_plan)
     infer = len(hits) < len(images)
     if infer and args.device.startswith("gpu:"):
         # 只在需要推理时初始化 CUDA，禁止把不具备该设备的执行记为 GPU 结果。
@@ -366,27 +372,36 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
             raise ValueError("Paddle 无法使用指定的画布 GPU")
     with ExitStack() as stack:
         if args.pipeline == "structure":
-            structure = _structure_model(models, args.device, stack) if infer else None
+            structure = None
+            if infer:
+                with activity.span(Phase.PP_LOAD):
+                    structure = _structure_model(models, args.device, stack)
+                activity.executor(Phase.PP, structure)
             layout_model, line_model = None, None
         else:
             structure = None
             layout_model, line_model = _models(models, args.device, stack)
-        guard_model = (
-            _guard_model(models["vl_layout"], args.device, stack)
-            if args.guard_layout_v3 and infer
-            else None
-        )
+        guard_model = None
+        if args.guard_layout_v3 and infer:
+            with activity.span(Phase.GUARD_LOAD):
+                guard_model = _guard_model(models["vl_layout"], args.device, stack)
+            activity.executor(Phase.GUARD, guard_model)
         for index, path in enumerate(images, start=1):
             if path.name in hits:
-                _progress(args.progress_file, index, len(images), reused=True)
+                with activity.span(Phase.HIT, index):
+                    _progress(args.progress_file, index, len(images), reused=True)
                 continue
-            raw = path.read_bytes()
-            input_sha256 = hashlib.sha256(raw).hexdigest()
-            image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+            with activity.span(Phase.PNG_READ, index):
+                raw = path.read_bytes()
+                input_sha256 = hashlib.sha256(raw).hexdigest()
+                image = cv2.imdecode(
+                    np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR,
+                )
             if image is None:
                 raise ValueError("候选图片无法解码")
             if structure is not None:
-                layout, lines = _structure_evidence(structure, image)
+                with activity.span(Phase.PP, index):
+                    layout, lines = _structure_evidence(structure, image)
             else:
                 if layout_model is None or line_model is None:
                     raise RuntimeError("版面与行识别模型未初始化")
@@ -422,9 +437,10 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
                         lines.append(
                             {"bbox": coords, "text": str(text), "score": float(score)}
                         )
-            guard_layout = (
-                _guard_evidence(guard_model, image) if guard_model is not None else []
-            )
+            guard_layout = []
+            if guard_model is not None:
+                with activity.span(Phase.GUARD, index):
+                    guard_layout = _guard_evidence(guard_model, image)
             (args.output_dir / f"{path.stem}.json").write_text(
                 json.dumps(
                     {
@@ -440,7 +456,9 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
             _progress(args.progress_file, index, len(images), reused=False)
     metadata_dir = args.output_dir / "runtime"
     metadata_dir.mkdir(mode=0o700)
-    if before != _runtime_info(args.device, active_models):
+    with activity.span(Phase.WEIGHTS):
+        after = _runtime_info(args.device, active_models)
+    if before != after:
         raise RuntimeError("实验过程中模型文件发生变化")
     if args.layout_plan:
         (metadata_dir / "hits.json").write_text(

@@ -65,6 +65,7 @@ from docrestore.ocr.region_color import (
     sample_region_color,
 )
 from docrestore.output.markdown_refs import rendered_images
+from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import OCRConfig
 from docrestore.runtime.subprocess_environment import (
     build_production_ocr_subprocess_environment,
@@ -549,7 +550,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
     async def _restart_worker(self) -> None:
         """重启 worker 并重置 _ocr_count。"""
-        await super()._restart_worker()
+        with photo_timing.span("primary_restart"):
+            await super()._restart_worker()
         self._ocr_count = 0
 
     def _uses_geometry_cache(self) -> bool:
@@ -960,14 +962,29 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         page.layout_regions = _build_layout_regions(
             cached_geometry.coordinates, page.raw_text, image_labels,
         )
-        page.layout_regions = await self._sample_layout_colors(
-            cached_geometry.geometry_path,
-            cached_geometry.image_size,
-            page.layout_regions,
-        )
+        with photo_timing.span("colors", page=photo_timing.page(image_path)):
+            page.layout_regions = await self._sample_layout_colors(
+                cached_geometry.geometry_path,
+                cached_geometry.image_size,
+                page.layout_regions,
+            )
         return page
 
-    async def _load_reusable_cache(  # noqa: C901 — 三种 pipeline 严格缓存门禁
+    async def _load_reusable_cache(
+        self, image_path: Path, ocr_dir: Path, *,
+        geometry_input_path: Path | None = None,
+    ) -> PageOCR | None:
+        number = photo_timing.page(image_path)
+        with photo_timing.span("primary_check", page=number):
+            result = await self._checked_page(
+                image_path, ocr_dir, geometry_input_path=geometry_input_path,
+            )
+        item = photo_timing.current()
+        if item and number and result is None:
+            item.invalid.add(number)
+        return result
+
+    async def _checked_page(  # noqa: C901 — 三种 pipeline 严格缓存门禁
         self,
         image_path: Path,
         ocr_dir: Path,
@@ -1218,6 +1235,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                             "跳过已有OCR结果(cropped): %s",
                             self._log_value(image_path.name),
                         )
+                        photo_timing.primary_hit(image_path)
                         return cropped_cached
                 elif crop_box_norm is not None:
                     logger.info(
@@ -1242,6 +1260,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     output_dir,
                 )
                 if final is cached:
+                    photo_timing.primary_hit(image_path)
                     logger.info(
                         "跳过已有OCR结果: %s",
                         self._log_value(image_path.name),
@@ -1305,12 +1324,13 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         geometry_sha256: str | None = None
         coordinates_raw: object = resp.get("coordinates", [])
         if self._uses_geometry_cache():
-            loaded_geometry = await asyncio.to_thread(
-                self._load_coordinate_cache_sync,
-                ocr_dir,
-                self._geometry_cache_fingerprint(),
-                image_path,
-            )
+            with photo_timing.span("geometry", page=photo_timing.page(image_path)):
+                loaded_geometry = await asyncio.to_thread(
+                    self._load_coordinate_cache_sync,
+                    ocr_dir,
+                    self._geometry_cache_fingerprint(),
+                    image_path,
+                )
             if loaded_geometry is None:
                 if isinstance(coordinates_raw, list) and coordinates_raw:
                     logger.warning(
@@ -1377,11 +1397,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             coordinates_raw, raw_text, image_labels,
         )
         # 文字区域捕获期采样前景 / 背景色（§11），纯 CPU numpy 走 to_thread。
-        layout_regions = await self._sample_layout_colors(
-            geometry_image_path or image_path,
-            image_size,
-            layout_regions,
-        )
+        with photo_timing.span("colors", page=photo_timing.page(image_path)):
+            layout_regions = await self._sample_layout_colors(
+                geometry_image_path or image_path,
+                image_size,
+                layout_regions,
+            )
 
         return PageOCR(
             image_path=image_path,
@@ -1415,7 +1436,20 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         }
         if use_doc_unwarping is not None:
             command["use_doc_unwarping"] = use_doc_unwarping
-        return await self._send_command(command)
+        if photo_timing.current() is None:
+            return await self._send_command(command)
+        command["execution_timing"] = True
+        selected = (
+            "cpu" if self._config.resolved_ocr_acceleration_profile in {
+                "cpu", "cpu_structure",
+            } else f"gpu:{self._config.gpu_id}"
+        )
+        with photo_timing.primary(
+            image_path, self._worker_generation, selected,
+        ) as event:
+            response = await self._send_command(command)
+            event.update(ok=response.get("ok"), execution=response.get("execution"))
+            return response
 
     @staticmethod
     def _parse_image_size(
@@ -1633,11 +1667,12 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             self._log_value(cropped_path.name),
         )
 
-        resp = await self._send_ocr_cmd(
-            cropped_path,
-            output_dir,
-            use_doc_unwarping=False,
-        )
+        with photo_timing.derived(image_path, cropped_path):
+            resp = await self._send_ocr_cmd(
+                cropped_path,
+                output_dir,
+                use_doc_unwarping=False,
+            )
 
         if not resp.get("ok"):
             error = resp.get("error", "未知错误")

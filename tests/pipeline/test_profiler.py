@@ -137,7 +137,7 @@ class TestMemoryProfiler:
         assert len(p._events) == 1
         assert p._events[0].name == "failing"
         # 栈正确弹空
-        assert len(p._depth_stack) == 0
+        assert p._depth.get() == 0
 
     def test_record_external_uses_current_depth(self) -> None:
         p = MemoryProfiler()

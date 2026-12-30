@@ -238,6 +238,7 @@ class WorkerBackedOCREngine(ABC):
             default_supervisor() if supervisor is None else supervisor
         )
         self._process: SupervisedProcess | None = None
+        self._worker_generation: object | None = None
         self._ready = False
         # JSON Lines 命令序列号。每次 `_send_command` 前自增；worker 在响应里
         # 回显该 seq 以便协议失步时定位、丢弃旧响应。
@@ -492,6 +493,7 @@ class WorkerBackedOCREngine(ABC):
             # 它的独占组指纹仍会持久化，供下次 host 回收孙进程。
             die_with_parent=self._production_runtime,
         )
+        self._worker_generation = object()
         if self._production_runtime:
             try:
                 self._supervisor.track_for_emergency_cleanup(self._process)

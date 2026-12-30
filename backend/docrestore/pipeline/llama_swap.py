@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 import httpx
 from pydantic import BaseModel
 
+from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import LLMConfig, OCRConfig
 from docrestore.supervisor.base import ProcessTerminationError
 from docrestore.utils.async_lifecycle import finish_before_cancel
@@ -104,8 +105,8 @@ class LlamaSwap:
 
     @asynccontextmanager
     async def document(self) -> AsyncIterator[None]:
-        async with self._owner:
-            async with self._inference:
+        async with photo_timing.lock(self._owner, "owner"):
+            async with photo_timing.lock(self._inference, "model"):
                 try:
                     self.manager.raise_if_termination_failed()
                 except ProcessTerminationError as exc:
@@ -113,7 +114,8 @@ class LlamaSwap:
                     raise RuntimeError(
                         f"上次 OCR 进程终止未确认，服务不可用（{exc.code}）",
                     ) from exc
-                await _control("stop")
+                with photo_timing.span("llm_stop"):
+                    await _control("stop")
                 self._loaded = False
                 self._restore = None
                 self.can_reocr = False
@@ -129,18 +131,20 @@ class LlamaSwap:
 
     @asynccontextmanager
     async def inference(self) -> AsyncIterator[None]:
-        async with self._inference:
+        async with photo_timing.lock(self._inference, "model"):
             if not self._loaded:
                 if self.manager.engine is not None:
                     self._restore = self.manager.current_config
                     self.can_reocr = hasattr(self.manager.engine, "reocr_page")
-                await finish_before_cancel(
-                    self.manager.release_for_inference(),
-                    propagate=(ProcessTerminationError,),
-                )
+                with photo_timing.span("ocr_unload"):
+                    await finish_before_cancel(
+                        self.manager.release_for_inference(),
+                        propagate=(ProcessTerminationError,),
+                    )
                 try:
-                    await _control("start")
-                    await _ready(self.model)
+                    with photo_timing.span("llm_load"):
+                        await _control("start")
+                        await _ready(self.model)
                 except BaseException:
                     await _control("stop")
                     raise
@@ -148,12 +152,14 @@ class LlamaSwap:
             yield
 
     async def restore_ocr(self) -> None:
-        async with self._inference:
+        async with photo_timing.lock(self._inference, "model"):
             self.manager.raise_if_termination_failed()
             if self.manager.engine is not None:
                 return
             if self._restore is None:
                 raise RuntimeError("缺少本册的 OCR 引擎配置")
-            await _control("stop")
+            with photo_timing.span("llm_stop"):
+                await _control("stop")
             self._loaded = False
-            await self.manager.ensure(self._restore)
+            with photo_timing.span("ocr_restore"):
+                await self.manager.ensure(self._restore)

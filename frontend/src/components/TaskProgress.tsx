@@ -268,6 +268,31 @@ function ProgressRow({
   );
 }
 
+const cpuReasons = new Set([
+  "memory_low", "memory_unknown", "gpu_missing", "gpu_hidden", "profile_cpu",
+  "explicit_cpu", "unmanaged_cpu",
+]);
+
+function photoMessage(
+  progress: TaskProgressData,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  const { reason, selected, actual, seconds, hits } = progress.message_params;
+  const title = t(progress.message_key);
+  if (title === progress.message_key) return progress.message;
+  const device = (value: string | undefined): string =>
+    value === undefined || value === "?" ? t("photo.unknown") : value;
+  const detail = t("photo.metrics", {
+    seconds: seconds ?? "—",
+    hits: hits ?? "—",
+    selected: device(selected),
+    actual: actual === "none" ? t("photo.noCall") : device(actual),
+  });
+  const cause = reason !== undefined && cpuReasons.has(reason)
+    ? t(`photo.${reason}`) : "";
+  return [title, cause, detail].filter(Boolean).join(" · ");
+}
+
 /**
  * 优先展示后端下发的 i18n key（前端按语言渲染），缺失或为空时 fallback
  * 到原始 message（兼容 engine_manager 的 init 动态文案）。
@@ -280,9 +305,11 @@ function ProgressMessage({
   t: ReturnType<typeof useTranslation>["t"];
 }): React.JSX.Element | undefined {
   if (progress === undefined) return undefined;
-  const localized = progress.message_key === ""
-    ? progress.message
-    : t(progress.message_key, progress.message_params);
+  const localized = progress.message_key.startsWith("photo.")
+    ? photoMessage(progress, t)
+    : (progress.message_key === ""
+      ? progress.message
+      : t(progress.message_key, progress.message_params));
   if (localized === "") return undefined;
   return <p className="progress-message">{localized}</p>;
 }

@@ -28,6 +28,7 @@ from docrestore.models import TextLine
 from docrestore.ocr.base import private_ocr_workspace, private_ocr_writes_active
 from docrestore.ocr.engine_manager import EngineManager, gpu_operation
 from docrestore.ocr.hardware_profile import canvas_cpu_reason, canvas_device
+from docrestore.pipeline import canvas_timing, photo_timing
 from docrestore.pipeline.config import CanvasOCRConfig, OCRConfig
 from docrestore.source_formats import is_page_filename, scan_images
 from docrestore.supervisor.base import StdioSpec, SupervisedProcess
@@ -66,6 +67,7 @@ class _ManifestPage(BaseModel):
     content_box: tuple[int, int, int, int] | None
     content_box_space: Literal["canvas"]
     evidence: _Signals
+    layout_cache: object | None = None
 
 
 class _CoordinateRegion(BaseModel):
@@ -106,6 +108,7 @@ class _ProgressWatch:
     path: Path
     total: int
     on_progress: Callable[[int, int], None] | None
+    timing: canvas_timing.Reader | None = None
 
 
 class _Summary(BaseModel):
@@ -546,6 +549,9 @@ async def _wait_for_canvas_progress(
                 deadline = loop.time() + limit_seconds
                 if watch.on_progress is not None:
                     watch.on_progress(completed, watch.total)
+            if watch.timing is not None:
+                watch.timing.book.prepared = completed
+                await watch.timing.poll(final=bool(done))
             if done:
                 return waiter.result()
             if loop.time() >= deadline:
@@ -688,10 +694,13 @@ async def prepare_canvas(
     run.mkdir(mode=0o700)
     source, preocr, review = run / "source", run / "preocr", run / "review"
     cancelled = threading.Event()
-    hashes = await finish_before_cancel(
-        asyncio.to_thread(_snapshot, images, source, cancelled),
-        on_cancel=cancelled.set,
-    )
+    book = photo_timing.current()
+    photo_timing.status("snapshot")
+    with photo_timing.span("snapshot"):
+        hashes = await finish_before_cancel(
+            asyncio.to_thread(_snapshot, images, source, cancelled),
+            on_cancel=cancelled.set,
+        )
     from docrestore.pipeline.page_cache import page_cache_roots
 
     siblings = await asyncio.to_thread(scan_images, images[0].parent)
@@ -732,12 +741,23 @@ async def prepare_canvas(
     async with _canvas_device(config.device, ocr, gpu_lock, manager) as selection:
         device, reason = selection
         command.extend(("--device", device, "--device-reason", reason))
-        await _command(
-            command, run / "preocr.log", config.timeout_seconds, progress=progress,
-        )
+        if book:
+            book.selection(device, reason)
+            book.status("prepare")
+        with canvas_timing.observe(command, run / ".activity", images) as reader:
+            with photo_timing.span("preprocess"):
+                await _command(
+                    command, run / "preocr.log", config.timeout_seconds,
+                    progress=replace(progress, timing=reader),
+                )
     raw = await asyncio.to_thread((preocr / "manifest.json").read_bytes)
     manifest = await asyncio.to_thread(_Manifest.model_validate_json, raw)
-    inputs = await asyncio.to_thread(_inputs, images, hashes, preocr, manifest)
+    photo_timing.status("handoff")
+    with photo_timing.span("handoff"):
+        inputs = await asyncio.to_thread(_inputs, images, hashes, preocr, manifest)
+    if book and reuse:
+        codes = {Path(p.source).name: p.layout_cache for p in manifest.pages}
+        canvas_timing.check_cache([codes.get(image.name) for image in images])
     digest = None
     if reuse and manifest.layout_scope:
         digest = hashlib.sha256(raw).hexdigest()
