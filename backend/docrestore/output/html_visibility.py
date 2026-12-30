@@ -178,6 +178,11 @@ class HTMLScope(HTMLParser):
     def hidden(self) -> bool:
         return self._hidden > 0
 
+    @property
+    def at_root(self) -> bool:
+        """块界没有继承的容器、活动格式或未消费的标签。"""
+        return not (self._elements or self._formatting or self.rawdata)
+
     def is_open(self, tag: str) -> bool:
         nodes = self._formatting if tag in _FORMATTING else self._elements
         return any(node.tag == tag for node in reversed(nodes))

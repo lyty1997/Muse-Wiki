@@ -96,6 +96,7 @@ from docrestore.processing.record_preservation import (
     preserves_tables_and_images,
     preserves_ui_examples,
 )
+from docrestore.processing.refinement_structure import comparison_text
 from docrestore.processing.table_dedup import dedup_html_tables, table_signature_counts
 from docrestore.llm.prompts import (
     extract_first_heading,
@@ -2295,20 +2296,29 @@ def _preserves_protected_records(
 
 def _preserves_document(
     source: str, output: str, page_names: Collection[str] | None, *, protected: bool,
+    document: bool = True,
 ) -> bool:
     """先验证页序和来源，再按下载稿的连续语法核对表格与插图。"""
     if source == output:
         return True
+    def comparable(original: str, proposed: str) -> str | None:
+        if protected or not document:
+            return proposed
+        return comparison_text(original, proposed)
+
+    checked = comparable(source, output)
     check = _preserves_protected_records if protected else preserves_plain_records
-    if not check(source, output):
+    if checked is None or not check(source, checked):
         return False
-    return not page_names or (
-        preserves_crop_bindings(source, output, page_names)
-        and preserves_tables_and_images(
-            strip_page_markers(source, page_names),
-            strip_page_markers(output, page_names),
-        )
-    )
+    if checked != output and not preserves_page_positions(source, output):
+        return False
+    if not page_names:
+        return True
+    if not preserves_crop_bindings(source, output, page_names):
+        return False
+    clean = strip_page_markers(source, page_names)
+    revised = comparable(clean, strip_page_markers(output, page_names))
+    return revised is not None and preserves_tables_and_images(clean, revised)
 
 
 def _mark_record_preservation_failure() -> None:
@@ -4645,7 +4655,7 @@ class Pipeline:
         if bodies != source_bodies and not _preserves_document(
             slide_markdown(ordered_pages, references, source_bodies),
             slide_markdown(ordered_pages, references, bodies),
-            references.source_names.keys(), protected=guard is not None,
+            references.source_names.keys(), protected=guard is not None, document=False,
         ):
             _mark_record_preservation_failure()
             cache.discard_used_segments()

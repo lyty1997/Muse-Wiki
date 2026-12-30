@@ -182,6 +182,10 @@ class BaseLLMRefiner:
 
 `prompts.py` 负责所有提示词模板与解析逻辑：
 
+普通文档的分段及整篇提示均限定[可核实的结构恢复](../recovery-285.md#普通文档的结构恢复)。
+视觉行号、有效字符和空白都能定位时才可将独立代码表改成围栏。提示只提供候选约束，
+来源复核与本轮是否请求模型无关，读取旧缓存同样要复核。
+
 - 分段精修：
   - `REFINE_SYSTEM_PROMPT`
   - `REFINE_USER_TEMPLATE`

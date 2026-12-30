@@ -21,6 +21,11 @@ from docrestore.processing.cleaner import ui_button_lines
 from docrestore.processing.table_dedup import HTMLTableRecords
 
 _FIELD = re.compile(r"^\s*([^:：|<>]{1,32})\s*[:：]\s*(\S.{0,200})\s*$")
+# 连在读数之后的量纲也占据原记录的位置，不能用另一个段落的同值掩盖变更。
+_READING = re.compile(
+    r"(?<![\d.])[+−-]?(?:\d+(?:[.,]\d+)?|\.\d+)[ \t]*"
+    r"(?:[^\W\d_]|[°℃℉%‰])[\w/°℃℉%‰·⁻^-]*"
+)
 _Section = tuple[str, int] | None
 _Asset = tuple[_Section, str, str]
 _GRID = frozenset({"table", "tr", "td", "th"})
@@ -340,6 +345,8 @@ def _keeps_paragraph_order(source: list[_Paragraph], output: list[_Paragraph]) -
             if value and (not other or value in anchors and value != other):
                 continue
             if excluded and excluded != candidate.excluded:
+                continue
+            if _READING.findall(p.lines) != _READING.findall(candidate.lines):
                 continue
             if identity in records and identity != candidate.identity:
                 continue
