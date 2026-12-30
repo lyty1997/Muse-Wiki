@@ -87,6 +87,30 @@ def _setup_doc(root: Path) -> Path:
     return root / "document.md"
 
 
+@pytest.mark.parametrize("table", [False, True])
+def test_export_parses_each_syntax_once(tmp_path: Path, *, table: bool) -> None:
+    """块和插图分别读取同一正文。表格定位标记只在独立副本中出现一次。"""
+    from tests.recovery.bench import counts
+    from tests.recovery.samples import manuscript
+
+    path = tmp_path / "document.md"
+    body = "\n".join(
+        s for s in manuscript().splitlines() if not s.startswith("<!-- page:")
+    )
+    if table:
+        body += "\n\n<table><tr><td>合计</td></tr></table>"
+    path.write_bytes(body.encode())
+    with counts() as work:
+        result = build_document_json(path, tmp_path / "images")
+    doc = result["document"]
+    assert isinstance(doc, dict)
+    assert doc["markdown"] == body
+    assert len(doc["blocks"]) == 240 + int(table)
+    assert sum(b["type"] == "html_table" for b in doc["blocks"]) == int(table)
+    assert len([b for b in doc["blocks"] if b["type"] == "image"]) == 80
+    assert work["parse"] == 1 + int(table)
+
+
 def test_doc_mode_full_recombine(tmp_path: Path) -> None:
     """doc 模式：三层重组 + 分类型几何命中 + 语义透出 + layout 透传。"""
     doc_md = _setup_doc(tmp_path / "out")
@@ -412,7 +436,7 @@ def test_display_formula_crosses_page_as_one_v1_paragraph() -> None:
         "<!-- page: a.png -->\n开头\n\n$$\na+b\n\n"
         "<!-- page: b.png -->\n=c\n$$\n\n收尾\n"
     )
-    blocks = _parse_blocks(md)
+    blocks, _ = _parse_blocks(md)
     assert [(b.type, b.payload["text"], b.page) for b in blocks] == [
         ("paragraph", "开头", "a.png"),
         ("paragraph", "$$\na+b\n\n=c\n$$", "a.png"),
@@ -425,7 +449,8 @@ def test_parse_blocks_page_attribution_no_blank_line() -> None:
     p1, p2 = "p1.JPG", "p2.JPG"
     t1, t2 = "第一页尾段内容", "第二页首段内容"
     md = f"<!-- page: {p1} -->\n{t1}\n<!-- page: {p2} -->\n{t2}\n"
-    by_text = {b.payload.get("text"): b.page for b in _parse_blocks(md)}
+    blocks, _ = _parse_blocks(md)
+    by_text = {b.payload.get("text"): b.page for b in blocks}
     # 派生断言：各段归属其所在页锚点，不被后一个 marker 串走
     assert by_text[t1] == p1
     assert by_text[t2] == p2
@@ -442,7 +467,7 @@ def test_consume_table_strips_interior_marker_and_tracks_page() -> None:
         "<tr><td>行2</td></tr></table>\n"
         f"{tail}\n"
     )
-    blocks = _parse_blocks(md)
+    blocks, _ = _parse_blocks(md)
     table = next(b for b in blocks if b.type == "html_table")
     assert "page:" not in str(table.payload["html"])  # 内联锚点不泄漏进 html
     assert table.page == p1  # 表格归起始页
@@ -460,7 +485,7 @@ def test_single_line_html_table_does_not_swallow_following_text() -> None:
         f"{tail}\n"
     )
 
-    blocks = _parse_blocks(md)
+    blocks, _ = _parse_blocks(md)
 
     assert [b.type for b in blocks] == ["html_table", "paragraph"]
     table = blocks[0]
@@ -505,7 +530,7 @@ def test_consume_code_fence_strips_interior_marker_and_tracks_page() -> None:
         "code_line_2\n```\n"
         f"{tail}\n"
     )
-    blocks = _parse_blocks(md)
+    blocks, _ = _parse_blocks(md)
     code = next(b for b in blocks if b.type == "code")
     assert "page:" not in str(code.payload["text"])  # 锚点不泄漏进 code text
     assert code.page == p1

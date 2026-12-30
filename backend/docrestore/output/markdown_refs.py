@@ -521,9 +521,15 @@ def markdown_lines(text: str, *, keepends: bool = False) -> list[str]:
 def markdown_blocks(
     text: str, kinds: Collection[str],
 ) -> Iterator[tuple[int, int, Token]]:
+    yield from _block_ranges(text, _PARSER.parse(text), kinds)
+
+
+def _block_ranges(
+    text: str, blocks: list[Token], kinds: Collection[str],
+) -> Iterator[tuple[int, int, Token]]:
     """将 Markdown 块的行区间转换为原文字符区间，半开区间包含行末换行。"""
     starts = [0, *(m.end() for m in _NEWLINE.finditer(text)), len(text)]
-    for token in _PARSER.parse(text):
+    for token in blocks:
         if token.type in kinds and token.map:
             yield starts[token.map[0]], starts[token.map[1]], token
 
@@ -1005,9 +1011,13 @@ def html_example_ranges(
 
 def html_example_rows(text: str) -> set[int]:
     """只排除行首处于完整 HTML 示例内的块，保留带有行内代码的真实标题。"""
+    return _example_rows(text, html_example_ranges(text))
+
+
+def _example_rows(text: str, ranges: Iterable[tuple[int, int]]) -> set[int]:
     starts: list[int] = []
     rows: set[int] = set()
-    for start, end in html_example_ranges(text):
+    for start, end in ranges:
         if not starts:
             starts = [0, *(m.end() for m in _NEWLINE.finditer(text))]
         rows.update(range(bisect_left(starts, start), bisect_left(starts, end)))
@@ -1854,6 +1864,28 @@ def placed_images(
         if for_reading and use.token.type == "image":
             alt = _alt_text(use.token)
         yield use.row, use.start, use.end, _image_path(use.src), alt
+
+
+class ExportDocument:
+    """成稿的块、表与用图共用当前原文。定位用的标记副本不参与正文解析。"""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.tables = tuple(rendered_tables(text))
+        self._blocks = _PARSER.parse(text)
+
+    def images(self) -> Iterator[tuple[int | None, int | None, int | None, str, str]]:
+        return placed_images(self.text, blocks=self._blocks)
+
+    def blocks(self, kinds: Collection[str]) -> Iterator[tuple[int, int, Token]]:
+        """表格和 HTML 代码示例里的标题、围栏等归属外层原文。"""
+        examples = _example_rows(self.text, merge(
+            html_example_ranges(self.text, tables=False),
+            (m.span() for m in self.tables),
+        ))
+        for start, end, token in _block_ranges(self.text, self._blocks, kinds):
+            if token.map and token.map[0] not in examples:
+                yield start, end, token
 
 
 def image_locations(

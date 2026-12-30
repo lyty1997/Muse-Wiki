@@ -39,8 +39,7 @@ from docrestore.output.layout_sidecar import DOC_LAYOUT_FILENAME
 from docrestore.output.layout_sidecar import from_dict as parse_doc_layout
 from docrestore.output.layout_sidecar import to_dict as doc_layout_dict
 from docrestore.output.markdown_refs import (
-    html_example_rows, markdown_blocks, page_marker_names, placed_images,
-    registered_page_names, rendered_tables,
+    ExportDocument, page_marker_names, registered_page_names,
 )
 from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME, current_layout_data
 from docrestore.output.ppt_layout import from_dict as parse_ppt_layout
@@ -94,12 +93,12 @@ class _Block:
 class _Images:
     """按全篇解析出的原文区间分派插图，不能在分块后重新解释语法。"""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, source: ExportDocument) -> None:
         self.refs: list[ImageRef] = []
-        self.text = text
+        self.text = source.text
         self.starts: list[int] = []
         self.items: list[tuple[int, int, ImageRef]] = []
-        for _, start, end, path, alt in placed_images(text):
+        for _, start, end, path, alt in source.images():
             ref = ImageRef(alt, path)
             self.refs.append(ref)
             if start is not None and end is not None and end > start:
@@ -130,13 +129,11 @@ class _Images:
         block.match_text = prose
 
 
-def _special_blocks(markdown: str) -> Iterator[tuple[int, int, _Block]]:
+def _special_blocks(source: ExportDocument) -> Iterator[tuple[int, int, _Block]]:
     """使用解析器的完整块边界，保留围栏内的短闭合符、字面页标和空行。"""
     kinds = {"fence", "code_block", "heading_open", "math_flow"}
-    examples = html_example_rows(markdown)
-    for start, end, token in markdown_blocks(markdown, kinds):
-        if token.map and token.map[0] in examples:
-            continue
+    markdown = source.text
+    for start, end, token in source.blocks(kinds):
         if token.type == "math_flow":
             text = markdown[start:end].rstrip("\r\n")
             yield start, end, _Block("paragraph", {"text": text}, text.strip(), None)
@@ -155,14 +152,14 @@ def _special_blocks(markdown: str) -> Iterator[tuple[int, int, _Block]]:
 
 
 def _parse_blocks(
-    markdown: str, images: _Images | None = None,
-    *, starts: list[tuple[int, str]] | None = None,
-) -> list[_Block]:
+    markdown: str, *, starts: list[tuple[int, str]] | None = None,
+) -> tuple[list[_Block], list[ImageRef]]:
     """成稿上按字符位置分块。跨页大块归起始页，块后使用最新的页标。"""
     if starts is None:
         # 直接解析内部带标记的材料时，调用方已登记全部独立页标。
         markdown, starts = split_page_markers(markdown, page_marker_names(markdown))
-    index = images or _Images(markdown)
+    source = ExportDocument(markdown)
+    index = _Images(source)
     positions = [pos for pos, _ in starts]
     names = [name for _, name in starts]
     blocks: list[_Block] = []
@@ -190,10 +187,10 @@ def _parse_blocks(
 
     tables = (
         (m.start(), m.end(), _Block("html_table", {"html": m[0]}, m[0], None))
-        for m in rendered_tables(markdown)
+        for m in source.tables
     )
     cursor = 0
-    ranges = merge(_special_blocks(markdown), tables, key=itemgetter(0))
+    ranges = merge(_special_blocks(source), tables, key=itemgetter(0))
     for start, end, block in ranges:
         if start < cursor:
             continue
@@ -203,7 +200,7 @@ def _parse_blocks(
         blocks.append(block)
         cursor = end
     paragraphs(cursor, len(markdown))
-    return blocks
+    return blocks, index.refs
 
 
 def _title_from_blocks(blocks: list[_Block], fallback: str) -> str:
@@ -522,8 +519,7 @@ def build_document_json(
         # 编辑后预览与成稿相同。未登记或重复的同形注释仍属于正文。
         source, starts = split_page_markers(markdown, set(names))
     starts = [(pos, references.page_key(name)) for pos, name in starts]
-    images = _Images(source)
-    blocks = _parse_blocks(source, images, starts=starts)
+    blocks, images = _parse_blocks(source, starts=starts)
     include_geometry = detail == "full"
     geo, layout = _load_geometry(
         doc_dir, mode, references, include_layout=include_geometry, body=body,
@@ -533,7 +529,7 @@ def build_document_json(
         for i, b in enumerate(blocks)
     ]
 
-    assets, referenced = _asset_records(doc_dir, images.refs, published)
+    assets, referenced = _asset_records(doc_dir, images, published)
     meta_dict = _doc_meta_to_dict(meta)
 
     result: dict[str, object] = {

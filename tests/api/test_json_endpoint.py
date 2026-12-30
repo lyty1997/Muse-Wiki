@@ -10,10 +10,15 @@ JSON_NOT_AVAILABLE / 多文档按索引 200 + 越界 400。
 
 from __future__ import annotations
 
+import asyncio
+import io
+import json
+import zipfile
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
+from PIL import Image
 
 from docrestore.api import routes
 from docrestore.api.errors import ApiBusinessError, APIErrorCode
@@ -24,6 +29,7 @@ from docrestore.output.layout_sidecar import (
     LayoutPage,
     write_doc_layout,
 )
+from docrestore.output.renderer import PUBLIC_IMAGES_FILENAME, write_image_manifest
 from docrestore.pipeline.task_manager import Task, TaskStatus
 
 _MD = "# 报告标题\n\n正文段落内容。\n"
@@ -102,6 +108,69 @@ async def test_detail_content(api_client: AsyncClient, tmp_path: Path) -> None:
     data = resp.json()
     assert "layout" not in data
     assert all("geometry" not in b for b in data["document"]["blocks"])
+
+
+@pytest.mark.asyncio
+async def test_exports_reread_current_result_and_publication(
+    api_client: AsyncClient, tmp_path: Path,
+) -> None:
+    """同名换图、编辑和清单撤回后，再次导出不能沿用先前的正文或附件。"""
+    root = tmp_path / "json"
+    doc = _write_doc(root)
+    image = root / "images" / "plot.png"
+    image.parent.mkdir()
+    key = "images/plot.png"
+    manifest = root / PUBLIC_IMAGES_FILENAME
+    write_image_manifest(manifest, [key])
+    body = _MD + "\n![图][a]\n\n[a]: images/plot.png\n"
+    doc.write_bytes(body.encode())
+    _inject("current", root, [
+        PipelineResult(output_path=doc, markdown=body, doc_dir=""),
+    ])
+    url = "/api/v1/tasks/current"
+
+    async def verify(text: str, *, published: bool) -> None:
+        full, short = await asyncio.gather(
+            api_client.get(url + "/result.json"),
+            api_client.get(url + "/result.json?detail=content"),
+        )
+        # 带格式下载需取得分册写占用，等两个共享读取结束再下载。
+        download = await api_client.get(url + "/download?formats=json")
+        assert full.status_code == short.status_code == download.status_code == 200
+        data = full.json()
+        assert data["document"]["markdown"] == text
+        assert data["document"]["blocks"][-2]["images"] == [
+            {"path": key, "alt": "图"},
+        ]
+        expected = {
+            "path": key, "alt": "图", "exists": True,
+            "size_bytes": image.stat().st_size,
+        }
+        assert data["assets"] == ([expected] if published else [])
+        assert data["unreferenced_assets"] == []
+        with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+            assert json.loads(archive.read("document.json")) == data
+            assert archive.read("document.md") == text.encode()
+            assert (key in archive.namelist()) == published
+            if published:
+                assert archive.read(key) == image.read_bytes()
+        data.pop("layout")
+        for block in data["document"]["blocks"]:
+            block.pop("geometry")
+        assert data == short.json()
+
+    with Image.new("RGB", (2, 2), "orange") as tile:
+        tile.save(image)
+    await verify(body, published=True)
+    with Image.new("RGB", (9, 7), "green") as tile:
+        tile.save(image)
+    await verify(body, published=True)
+    edited = body.replace("正文段落内容", "替换后的正文")
+    saved = await api_client.put(url + "/results/0", json={"markdown": edited})
+    assert saved.status_code == 200
+    await verify(edited, published=True)
+    write_image_manifest(manifest, [])
+    await verify(edited, published=False)
 
 
 @pytest.mark.asyncio
