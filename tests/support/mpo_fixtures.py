@@ -26,6 +26,16 @@ def mpo_photo(
     count = 1 + len(additional)
     assert 2 <= count <= 3
     images = [_jpeg((96, 64), level)] + [_jpeg((24, 16), i) for i in range(count - 1)]
+    frames = list(zip(additional, images[1:], strict=True))
+    return indexed_photo(images[0], frames, primary)
+
+
+def indexed_photo(
+    main: bytes, attachments: list[tuple[int, bytes]], primary: int = PRIMARY,
+) -> bytes:
+    """为已编码的 JPEG 写入 MP 索引，保持主图压缩数据不变。"""
+    count = 1 + len(attachments)
+    assert 2 <= count <= 3
     # TIFF 头、三项 IFD 及结束偏移共 50 字节。MP 表的每个条目占 16 字节。
     header = (
         b"II*\0" + pack("<IH", 8, 3)
@@ -34,10 +44,11 @@ def mpo_photo(
         + pack("<HHIII", 0xB002, 7, count * 16, 50, 0)
     )
     marker = b"\xff\xe2" + pack(">H", 6 + len(header) + count * 16) + b"MPF\0"
-    size = len(images[0]) + len(marker) + len(header) + count * 16
+    size = len(main) + len(marker) + len(header) + count * 16
     entries = pack("<IIIHH", primary, size, 0, 2, 3 if count == 3 else 0)
     offset = size - 2 - len(marker)  # 从首图 SOI 后 APP2 内的 TIFF 头起算。
-    for kind, frame in zip(additional, images[1:], strict=True):
+    for kind, frame in attachments:
         entries += pack("<IIIHH", kind, len(frame), offset, 0, 0)
         offset += len(frame)
-    return images[0][:2] + marker + header + entries + b"".join(images)[2:]
+    return (main[:2] + marker + header + entries + main[2:]
+            + b"".join(frame for _, frame in attachments))
