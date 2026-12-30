@@ -19,7 +19,8 @@ from typing import Literal, cast
 
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = "19ca6b1444758d076d5c3e66b78f68d0066a4694"
+# 使用本仓清理后的基线，原公开仓库的来源标识保留在文件头和来源清单中。
+BASELINE = "e81d31b268582df1963adf051efdb6b45316a62a"
 LICENSE_MIGRATION_SHA = "20edfc7af9e205a06fa5c2db92f831aa0562fec1"
 
 APACHE_MARKER = re.compile(
@@ -33,7 +34,6 @@ LicenseClass = Literal[
     "brand-binary",
     "deleted",
     "apache-derived",
-    "provenance",
     "special",
 ]
 
@@ -99,31 +99,8 @@ SPECIAL_PATHS = {
     "legal/drafts/EULA.template.txt",
 }
 
-PROVENANCE_PATHS = {
-    "test_images/book_photos/local_page_3237.jpg",
-    "test_images/book_photos/local_page_3240.jpg",
-    "test_images/book_photos/local_page_3247.jpg",
-    "test_images/book_photos/local_page_3250.jpg",
-    "test_images/book_photos/local_page_3258.jpg",
-    "test_images/book_photos/local_page_3303.jpg",
-    "test_images/book_photos/local_page_3312.jpg",
-    "test_images/book_photos/local_page_3315.jpg",
-    "test_images/book_photos/local_page_3323.jpg",
-    "test_images/book_photos/local_page_3327.jpg",
-    "test_images/screen_photos/1.jpg",
-    "test_images/screen_photos/2.jpg",
-    "test_images/screen_photos/3.jpg",
-    "test_images/screen_photos/4.jpg",
-    "test_images/screen_photos/5.jpg",
-    "test_images/screen_photos/6.jpg",
-    "test_images/screen_photos/7.jpg",
-    "test_images/screen_photos/8.jpg",
-    "test_images/screen_photos/9.jpg",
-    "test_images/screen_photos/10.jpg",
-    "test_images/screen_photos/11.jpg",
-    "tests/ocr/fixtures/issue_40_content_acceptance.json",
-    "tests/ocr/fixtures/issue_41_geometry_acceptance.json",
-}
+# 本地测试资料不能因带有 SPDX 或强制 git add 就进入公开树。
+LOCAL_DATA_ROOTS = ("test_images", "outputs", "tests/ocr/fixtures")
 
 
 def _run_git(*args: str) -> bytes:
@@ -171,10 +148,11 @@ def license_class(change: Change) -> LicenseClass:
         return "brand-binary"
     if change.path in SPECIAL_PATHS:
         return "special"
-    if change.path in PROVENANCE_PATHS:
-        return "provenance"
     if change.status == "D":
         return "deleted"
+    path = change.path.casefold()
+    if any(path == root or path.startswith(root + "/") for root in LOCAL_DATA_ROOTS):
+        raise ValueError("本地测试资料和衍生产物不得提交")
     if change.status == "A":
         if change.path in DERIVED_ADDITIONS:
             return "apache-derived"
@@ -295,6 +273,8 @@ def check_repository_contract() -> list[str]:
         ROOT / "OPEN_SOURCE_PROVENANCE.md"
     ).read_text(encoding="utf-8")
     migration_anchor = f"LICENSE_MIGRATION_SHA = {LICENSE_MIGRATION_SHA}"
+    if BASELINE not in provenance:
+        errors.append("OPEN_SOURCE_PROVENANCE.md is missing the sanitized baseline")
     if migration_anchor not in provenance:
         errors.append(
             "OPEN_SOURCE_PROVENANCE.md is missing frozen migration anchor: "
@@ -394,13 +374,6 @@ def check_changed_paths(changes: list[Change]) -> list[str]:
             continue
         if expected in {"deleted", "special"}:
             continue
-        if expected == "provenance":
-            if change.path not in provenance:
-                errors.append(
-                    f"{change.path}: missing explicit OPEN_SOURCE_PROVENANCE.md record",
-                )
-            continue
-
         path = ROOT / change.path
         try:
             head = path.read_text(encoding="utf-8")[:4096]

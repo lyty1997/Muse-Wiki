@@ -172,9 +172,7 @@ runtime，因此必须按平台分别生成 lock、SBOM 和 notice。
 
 | 资产 | 发现 | 处理 |
 |---|---|---|
-| `test_images/book_photos/` | 10 张书页实拍，含书籍内容及 EXIF | 仅内部测试；禁止进入安装包、Demo、宣传图和支持包 |
-| `test_images/screen_photos/` | 11 张公开基线测试照片 | 仍按开发测试数据处理，不进入运行包；用于宣传前逐张复核、去 EXIF |
-| OCR acceptance JSON | 主要是 hash/指标，但与书页样本关联 | 仅内部测试，不随商业包交付 |
+| 真实测试照片、文档及其 OCR、预览与逐页指纹 | 历史测试资产，未取得再分发许可 | 从维护的 Git 历史中移除，仅限获授权的本地处理 |
 | `frontend/public/icons.svg` | 含 GitHub、Discord、X、Bluesky 品牌图形，当前未使用 | 从商业构建 allowlist 排除；第三方商标不因源码许可而获得使用权 |
 | 公开基线 `logo_light.png` | C2PA 元数据明确记录由 Google Generative AI 创建并应用 SynthID | 作为公开历史与 provenance 保留；不把旧 payload 当作当前专有品牌资产 |
 | 当前 `logo_dark.png`、`logo_light.png` | 2026-07-31 由持权主体替换；当前 payload 未携带旧文件的 Google C2PA/SynthID 元数据，精确路径与 SHA-256 已纳入商业二进制门禁 | 可用于内部开发；对外品牌发布前仍须保存设计源文件、创作/委托记录、工具条款、素材清单和必要转让 |
