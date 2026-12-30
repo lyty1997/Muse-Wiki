@@ -55,9 +55,14 @@ DocRestore Pro modified this file after 2026-07-03.
 两小时内有新页完成就继续等待；后续成稿核验仍使用独立的运行时限。脱敏任务的进度文件只含计数，
 位于私有工作区。
 
+服务端默认按[设备与显存](backend/ocr.md#画布前置设备)自动选择前置设备。
+清单保留选择原因 `device_reason`。实际工作进程的 `device` 是进程内设备编号，
+使用 GPU 时结合 `cuda_visible_devices` 查物理卡。比较 CPU 和 GPU 时同时比对画布、框、
+文字行、裁图、最终报告和成稿，核对置信度变化是否跨越处理阈值。切换设备后重新核验缓存。
+
 本机离线命令可处理一篇或多篇照片文档，须指定新的输出目录。命令关闭通用 LLM 精修与补缺，
 VL 服务仅监听本机。未显式启用下述复核会话时不执行隐私脱敏，输出和详细报告均按原始用户内容
-保护。默认用 CPU 执行前置，选择 GPU 时前置与 VL 使用同一把 GPU 调度锁。
+保护。离线命令默认显式使用 CPU 前置，指定 GPU 时与 VL 使用同一把 GPU 调度锁。
 
 ```bash
 PYTHONPATH=backend python scripts/run_canvas_ocr.py /path/to/photos /path/to/new-output \

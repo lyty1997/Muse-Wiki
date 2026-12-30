@@ -115,7 +115,7 @@ from docrestore.models import (
 )
 from docrestore.ocr.base import OCREngine, OCRInputMismatch, private_ocr_write_scope
 from docrestore.supervisor.base import ProcessTerminationError
-from docrestore.ocr.engine_manager import EngineManager
+from docrestore.ocr.engine_manager import EngineManager, gpu_operation
 from docrestore.pipeline.llama_swap import LlamaSwap
 from docrestore.output.geometry_reference import (
     GEOMETRY_REFERENCE_DIRNAME,
@@ -2828,6 +2828,22 @@ def resolve_crop_boxes(
     return out
 
 
+@dataclass(repr=False)
+class _OCRBinding:
+    """本次请求的实际配置和降级状态不能被排队期间的预热或任务切换覆盖。"""
+
+    engine: OCREngine
+    config: OCRConfig | None
+    degraded_reason: str
+
+
+@dataclass(repr=False)
+class _DocumentOCR:
+    """仅由本册的生产者和消费者共享，在首个页面入队前确定。"""
+
+    binding: _OCRBinding | None = None
+
+
 @dataclass(frozen=True)
 class ImageOverrides:
     """任务级输入图覆盖：排除清单 + 用户手动裁剪框（key 已解析为绝对路径）。
@@ -4063,7 +4079,7 @@ class Pipeline:
         pages_ref: list[PageOCR] = []
         # #96：本任务 ensure() 时刻捕获的引擎降级原因（生产者同步写入）。绝不读共享
         # live 标志——并发混模式任务会互改全局 degraded_reason，造成误报/漏报。
-        degraded_sink: list[str] = []
+        document_ocr = _DocumentOCR()
         pii_cfg = pii or self._config.pii
 
         # 质量报告收集：每阶段的异常信号汇总到 .quality_report.json
@@ -4135,7 +4151,7 @@ class Pipeline:
             self._ocr_producer(
                 images, output_dir, gpu_lock, page_queue,
                 pages_ref, controller, _report, ocr_effective, pii_cfg,
-                degraded_sink=degraded_sink,
+                document_ocr=document_ocr,
                 quality=quality, ppt=ppt_cfg,
                 local_document=local_document,
                 references=(references if references.private and not code_cfg.enable
@@ -4185,6 +4201,7 @@ class Pipeline:
                     page_queue, pages_ref, output_dir,
                     llm, gpu_lock, pii_cfg, controller, _report,
                     quality=quality, references=references, refiner=document_refiner,
+                    document_ocr=document_ocr,
                     llm_cache_root=llm_cache_root,
                 )
         except BaseException as exc:
@@ -4314,9 +4331,11 @@ class Pipeline:
                 )
         # #96：VL 退本地推理降级，所有模式（doc/ppt/code）统一在此挂任务级 warning，让
         # "请求 VL 实际跑本地"在文档结果侧也可见。原因码由生产者在本任务 ensure() 时刻
-        # 同步捕获（degraded_sink），不读共享 live 标志，避免并发任务互相污染。
+        # 同步捕获，不读共享 live 标志，避免并发任务互相污染。
         # 无降级时返回空列表，extend 为 no-op（不加分支）。
-        captured_reason = degraded_sink[0] if degraded_sink else ""
+        captured_reason = (
+            document_ocr.binding.degraded_reason if document_ocr.binding else ""
+        )
         result.warnings = [
             *result.warnings, *self._engine_degraded_warnings(captured_reason),
         ]
@@ -5520,36 +5539,50 @@ class Pipeline:
         report_fn: ReportFn,
         gpu_lock: asyncio.Lock | None,
     ) -> AsyncIterator[OCREngine]:
-        """代码复识与引擎切换共用锁，等待期间换过引擎则重新获取。"""
+        """代码复识使用与主识别相同的排队和复核规则。"""
+        binding = await self._resolve_ocr_engine(ocr, report_fn)
+        async with self._locked_ocr_engine(binding, gpu_lock) as engine:
+            yield engine
+
+    def _bind_ocr_engine(self, engine: OCREngine) -> _OCRBinding:
         manager = self._engine_manager
-        lock = gpu_lock if gpu_lock is not None else (
-            manager.gpu_lock if manager else None
-        )
-        if lock is None:
-            yield await self._resolve_ocr_engine(ocr, report_fn)
-            return
+        if manager is None:
+            return _OCRBinding(engine, None, "")
+        return _OCRBinding(engine, manager.current_config, manager.degraded_reason)
+
+    @contextlib.asynccontextmanager
+    async def _locked_ocr_engine(
+        self, binding: _OCRBinding, gpu_lock: asyncio.Lock | None,
+    ) -> AsyncIterator[OCREngine]:
+        """等待时可能换过引擎，按原选择重新获取，避免持 GPU 锁再申请切换锁。"""
+        manager = self._engine_manager
         while True:
-            engine = await self._resolve_ocr_engine(ocr, report_fn)
-            async with lock:
-                if manager is not None and manager.engine is not engine:
-                    continue
-                yield engine
-                return
+            async with gpu_operation(manager, gpu_lock):
+                if manager is None or manager.engine is binding.engine:
+                    yield binding.engine
+                    return
+                if manager.engine is None:
+                    raise RuntimeError("OCR 引擎已释放")
+            replacement = await manager.ensure(binding.config)
+            if manager.degraded_reason != binding.degraded_reason:
+                raise RuntimeError("重新取得的 OCR 引擎降级状态已改变")
+            binding.engine = replacement
 
     async def _resolve_ocr_engine(
         self,
         ocr: OCRConfig | None,
         report_fn: ReportFn,
-    ) -> OCREngine:
+    ) -> _OCRBinding:
         """EngineManager 优先；无则用已注入的 `self._ocr_engine`（测试场景）。"""
         if self._engine_manager is not None:
             def _init_progress(msg: str) -> None:
                 report_fn("init", 0, 0, msg)
-            return await self._engine_manager.ensure(
+            engine = await self._engine_manager.ensure(
                 ocr, on_progress=_init_progress,
             )
+            return self._bind_ocr_engine(engine)
         if self._ocr_engine is not None:
-            return self._ocr_engine
+            return self._bind_ocr_engine(self._ocr_engine)
         msg = "OCR 引擎未初始化"
         raise RuntimeError(msg)
 
@@ -5608,7 +5641,7 @@ class Pipeline:
 
     async def _run_ocr_pages(
         self,
-        engine: OCREngine,
+        binding: _OCRBinding,
         image_paths: list[Path],
         output_dir: Path,
         gpu_lock: asyncio.Lock | None,
@@ -5619,10 +5652,7 @@ class Pipeline:
         profiler = current_profiler()
         if use_batch:
             with profiler.stage("ocr.batch", batch_size=len(image_paths)):
-                if gpu_lock is not None:
-                    async with gpu_lock:
-                        pages = await engine.ocr_batch(image_paths, output_dir)
-                else:
+                async with self._locked_ocr_engine(binding, gpu_lock) as engine:
                     pages = await engine.ocr_batch(image_paths, output_dir)
             if len(pages) != len(image_paths):
                 msg = (
@@ -5634,10 +5664,8 @@ class Pipeline:
 
         img = image_paths[0]
         with profiler.stage("ocr.single", stem=img.stem):
-            if gpu_lock is not None:
-                async with gpu_lock:
-                    return [await engine.ocr(img, output_dir)]
-            return [await engine.ocr(img, output_dir)]
+            async with self._locked_ocr_engine(binding, gpu_lock) as engine:
+                return [await engine.ocr(img, output_dir)]
 
     async def _publish_ocr_page(  # noqa: C901 — OCR 与 geometry 原子发布分支
         self,
@@ -6034,7 +6062,7 @@ class Pipeline:
         report_fn: ReportFn,
         ocr: OCRConfig | None,
         pii_cfg: PIIConfig,
-        degraded_sink: list[str] | None = None,
+        document_ocr: _DocumentOCR | None = None,
         quality: QualityReport | None = None,
         ppt: PowerPointRestoreConfig | None = None,
         content_crop: ContentCropConfig | None = None,
@@ -6053,7 +6081,7 @@ class Pipeline:
         异常路径也必须发哨兵（finally），避免 _stream_process 永远阻塞在
         `await queue.get()`。
 
-        ``degraded_sink`` 非空时在本任务 ensure() 返回后**同步**写入引擎降级原因码
+        ``document_ocr`` 非空时在本任务 ensure() 返回后**同步**写入配置和降级原因码
         （#96）：ensure 已由 ``_switch_lock`` 序列化、读写间无 await，不被并发任务的
         ensure 抢改——避免读共享 live 标志的误报/漏报。
         """
@@ -6081,15 +6109,13 @@ class Pipeline:
                 )
             ocr_cfg = ocr or self._config.ocr
             engine_geometry_references = _engine_provides_geometry(ocr_cfg)
-            engine = await self._resolve_ocr_engine(ocr, report_fn)
-            if (prepared_inputs is not None and self._engine_manager is not None
-                    and self._engine_manager.degraded_reason):
+            binding = await self._resolve_ocr_engine(ocr, report_fn)
+            if prepared_inputs is not None and binding.degraded_reason:
                 raise RuntimeError("画布 OCR 请求的引擎发生降级")
-            # 紧跟 ensure() 同步捕获本任务降级原因（下一行不得插入 await）。
-            if degraded_sink is not None and self._engine_manager is not None:
-                degraded_sink.append(self._engine_manager.degraded_reason)
+            if document_ocr is not None:
+                document_ocr.binding = binding
             batch_size = max(1, ocr_cfg.ocr_batch_size)
-            if not self._engine_supports_ocr_batch(engine):
+            if not self._engine_supports_ocr_batch(binding.engine):
                 batch_size = 1
 
             # 纳入本轮排除的同目录文件，确保过滤选页后仍使用同一份来源缓存。
@@ -6125,7 +6151,7 @@ class Pipeline:
 
                 with private_ocr_write_scope(pii_cfg.enable, workspace=output_dir):
                     pages = await self._run_ocr_pages(
-                        engine,
+                        binding,
                         [item[2] for item in batch],
                         page_root,
                         gpu_lock,
@@ -6204,6 +6230,7 @@ class Pipeline:
         quality: QualityReport | None = None,
         *, refiner: LLMRefiner | None, references: PageReferences | None = None,
         llm_cache_root: Path | None = None,
+        document_ocr: _DocumentOCR | None = None,
     ) -> PipelineResult:
         """消费 OCR 队列：增量合并 → 按 L* 切段 → LLM 精修 → 收齐终结化。"""
         profiler = current_profiler()
@@ -6467,6 +6494,7 @@ class Pipeline:
             local_document=False,
             pii_incomplete=pii_incomplete,
             repeat_fallback=repeat_fallback,
+            ocr_binding=document_ocr.binding if document_ocr else None,
         )
 
     async def _complete_segment_review(
@@ -6641,6 +6669,7 @@ class Pipeline:
         references: PageReferences | None = None,
         pii_incomplete: bool = False,
         repeat_fallback: bool = False,
+        ocr_binding: _OCRBinding | None = None,
     ) -> PipelineResult:
         """单文档终结化：reassemble → gap fill → final refine → render。
 
@@ -6707,6 +6736,7 @@ class Pipeline:
                     doc, all_gaps, pages_ref, output_dir,
                     llm, gpu_lock, report_fn, entity_lexicon,
                     pii_cfg=pii_cfg,
+                    ocr_binding=ocr_binding,
                     references=references,
                     quality=quality,
                 )
@@ -7840,6 +7870,7 @@ class Pipeline:
         pii_cfg: PIIConfig,
         references: PageReferences | None = None,
         quality: QualityReport | None = None,
+        ocr_binding: _OCRBinding | None = None,
     ) -> MergedDocument:
         """条件检查后调用 _fill_gaps，不满足条件直接返回原文档。
 
@@ -7853,11 +7884,7 @@ class Pipeline:
             return doc
 
         # OCR 引擎必须支持 reocr_page
-        active_engine = (
-            self._engine_manager.engine
-            if self._engine_manager is not None
-            else self._ocr_engine
-        )
+        active_engine = ocr_binding.engine if ocr_binding else self._ocr_engine
         if not hasattr(active_engine, "reocr_page") and not (
             self.llama_swap and self.llama_swap.can_reocr
         ):
@@ -7881,6 +7908,7 @@ class Pipeline:
             doc, gaps, page_map, page_order,
             gpu_lock, refiner, report_fn, entity_lexicon,
             pii_cfg=pii_cfg, references=references, quality=quality,
+            ocr_binding=ocr_binding,
         )
         if filled_count > 0:
             await self._save_debug(
@@ -7902,6 +7930,7 @@ class Pipeline:
         pii_cfg: PIIConfig,
         references: PageReferences | None = None,
         quality: QualityReport | None = None,
+        ocr_binding: _OCRBinding | None = None,
     ) -> tuple[MergedDocument, int]:
         """遍历 gap 列表，re-OCR + LLM 提取缺失内容并插入文档。
 
@@ -7953,24 +7982,25 @@ class Pipeline:
                         reocr_cache, gpu_lock, refiner,
                         entity_lexicon,
                         pii_guard=pii_guard,
+                        ocr_binding=ocr_binding,
                     )
-            except (OCRInputMismatch, _RepeatReviewRequired) as exc:
-                if isinstance(exc, OCRInputMismatch):
-                    code = "llm.gap_input_changed"
-                    message = "缺口重识别无法核对首遍输入，保留缺口待复核"
-                else:
-                    code = "llm.repeat_review_skipped"
-                    message = "重识别含未确认长重复，缺口保留待复核"
-                await _warn_unfilled_gap(quality, name, code, message)
+            except ProcessTerminationError:
+                # 受管树未确认退出时，不允许沿用普通补缺失败的交付路径。
+                raise
+            except OCRInputMismatch:
+                await _warn_unfilled_gap(
+                    quality, name, "llm.gap_input_changed",
+                    "缺口重识别无法核对首遍输入，保留缺口待复核",
+                )
+                continue
+            except _RepeatReviewRequired:
+                await _warn_unfilled_gap(
+                    quality, name, "llm.repeat_review_skipped",
+                    "重识别含未确认长重复，缺口保留待复核",
+                )
                 continue
             except Exception:
-                if pii_guard is not None:
-                    logger.warning("缺口补充失败，跳过")
-                else:
-                    logger.warning(
-                        "缺口补充失败（after_image=%s），跳过",
-                        gap.after_image, exc_info=True,
-                    )
+                logger.warning("缺口补充失败，跳过", exc_info=pii_guard is None)
                 await _warn_unfilled_gap(
                     quality, name, "llm.gap_failed", "缺口补充失败，保留缺口待复核",
                 )
@@ -8014,6 +8044,7 @@ class Pipeline:
         entity_lexicon: EntityLexicon | None = None,
         *,
         pii_guard: PIIGuard | None,
+        ocr_binding: _OCRBinding | None = None,
     ) -> str:
         """对单个 gap 做 re-OCR + LLM 提取。
 
@@ -8032,6 +8063,7 @@ class Pipeline:
         # re-OCR 当前页
         current_text = await self._reocr_cached(
             gap.after_image, page_map, reocr_cache, gpu_lock,
+            ocr_binding=ocr_binding,
         )
 
         # re-OCR 下一页（如果有）
@@ -8042,6 +8074,7 @@ class Pipeline:
             next_page_name = page_order[idx + 1]
             next_page_text = await self._reocr_cached(
                 next_page_name, page_map, reocr_cache, gpu_lock,
+                ocr_binding=ocr_binding,
             )
 
         # 重识别及模型返回均是新的来源，不能沿用首窗词表的覆盖假设。
@@ -8083,16 +8116,24 @@ class Pipeline:
         page_map: Mapping[str, PageOCR | Path],
         cache: dict[str, str],
         gpu_lock: asyncio.Lock | None,
+        *, ocr_binding: _OCRBinding | None = None,
     ) -> str:
         """带缓存的 re-OCR，同一页只跑一次。"""
-        text: str
-        if page_name in cache:
-            text = cache[page_name]
-            if OCRCleaner().has_suspected_degenerate_run(text):
-                raise _RepeatReviewRequired("重识别存在未经确认的长重复")
-            return text
+        if page_name not in cache:
+            cache[page_name] = await self._reocr_page(
+                page_map[page_name], gpu_lock, ocr_binding,
+            )
+        # 重识别绕过逐页清洗，不能在无来源证据时折叠或将长循环送入模型。
+        text = cache[page_name]
+        if OCRCleaner().has_suspected_degenerate_run(text):
+            raise _RepeatReviewRequired("重识别存在未经确认的长重复")
+        return text
 
-        page = page_map[page_name]
+    async def _reocr_page(
+        self, page: PageOCR | Path, gpu_lock: asyncio.Lock | None,
+        ocr_binding: _OCRBinding | None,
+    ) -> str:
+        """使用首遍的输入和设备选择，在互斥窗口内重识别。"""
         options = {}
         if isinstance(page, PageOCR):
             image_path = page.ocr_input_path or page.image_path
@@ -8102,25 +8143,18 @@ class Pipeline:
             image_path = page
         if self.llama_swap:
             await self.llama_swap.restore_ocr()
-        active_engine = (
-            self._engine_manager.engine
-            if self._engine_manager is not None
-            else self._ocr_engine
-        )
-        reocr = getattr(active_engine, "reocr_page", None)
-        if reocr is None:
-            raise RuntimeError("当前 OCR 引擎不支持重识别")
-        async with gpu_lock if gpu_lock is not None else contextlib.nullcontext():
+        if ocr_binding is None:
+            if self._ocr_engine is None or self._engine_manager is not None:
+                raise RuntimeError("缺少本册的 OCR 引擎")
+            ocr_binding = self._bind_ocr_engine(self._ocr_engine)
+        async with self._locked_ocr_engine(ocr_binding, gpu_lock) as engine:
+            reocr = getattr(engine, "reocr_page", None)
+            if reocr is None:
+                raise RuntimeError("当前 OCR 引擎不支持重识别")
             result: object = await reocr(image_path, **options)
         if not isinstance(result, str):
             raise TypeError("重识别结果必须为文本")
-        text = result
-
-        # reocr_page 绕过逐页清洗；不能在无来源证据时折叠或将长循环送入模型。
-        cache[page_name] = text
-        if OCRCleaner().has_suspected_degenerate_run(text):
-            raise _RepeatReviewRequired("重识别存在未经确认的长重复")
-        return text
+        return result
 
     @staticmethod
     def _insert_gap_content(

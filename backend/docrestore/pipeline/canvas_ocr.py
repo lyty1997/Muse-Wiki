@@ -15,7 +15,7 @@ import shutil
 import sys
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import CancelledError
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -26,6 +26,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from docrestore.canvas import layout_cache
 from docrestore.models import TextLine
 from docrestore.ocr.base import private_ocr_workspace, private_ocr_writes_active
+from docrestore.ocr.engine_manager import EngineManager, gpu_operation
+from docrestore.ocr.hardware_profile import canvas_cpu_reason, canvas_device
 from docrestore.pipeline.config import CanvasOCRConfig, OCRConfig
 from docrestore.source_formats import is_page_filename, scan_images
 from docrestore.supervisor.base import StdioSpec, SupervisedProcess
@@ -37,7 +39,6 @@ from docrestore.utils.workspace_writers import (
 
 if TYPE_CHECKING:
     from docrestore.models import PageOCR
-    from docrestore.ocr.engine_manager import EngineManager
     from docrestore.processing.ppvl_correction import CorrectionResult
     from docrestore.processing.ppvl_evidence import LineEvidence
 
@@ -561,21 +562,22 @@ async def _command(  # noqa: C901 — 在同一处协调进程身份、超时和
     progress: _ProgressWatch | None = None,
 ) -> None:
     """在受管进程组执行画布子命令，宿主异常退出时 watchdog 回收整组。"""
+    gpu = ""
+    if "--device" in command:
+        index = command.index("--device") + 1
+        if command[index].startswith("gpu:"):
+            gpu = command[index].removeprefix("gpu:")
+            command = [*command[:index], "gpu:0", *command[index + 1:]]
     if "DOCRESTORE_RUNTIME_PREFIX" in os.environ:
         from docrestore.runtime.subprocess_environment import (
             build_production_ocr_subprocess_environment,
         )
 
-        gpu = ""
-        if "--device" in command:
-            index = command.index("--device") + 1
-            if command[index].startswith("gpu:"):
-                gpu = command[index].removeprefix("gpu:")
-                command = [*command[:index], "gpu:0", *command[index + 1:]]
         env = build_production_ocr_subprocess_environment(cuda_visible_devices=gpu)
         command = [command[0], "-I", *command[1:]]
     else:
         env = dict(os.environ)
+        env.update(CUDA_VISIBLE_DEVICES=gpu, CUDA_DEVICE_ORDER="PCI_BUS_ID")
         # editable/source 使用当前加载的包；隔离 Paddle worker 会清除该路径。
         env["PYTHONPATH"] = str(_CANVAS_PACKAGE.parents[1])
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
@@ -639,6 +641,35 @@ async def _command(  # noqa: C901 — 在同一处协调进程身份、超时和
         raise CanvasCommandError(stage, reason, status)
 
 
+@contextlib.asynccontextmanager
+async def _canvas_device(
+    requested: str, ocr: OCRConfig, gpu_lock: asyncio.Lock | None,
+    manager: EngineManager | None,
+) -> AsyncIterator[tuple[str, str]]:
+    """GPU 从实时准入到子树退出都持锁，CPU 前置无需占用推理窗口。"""
+    if manager is not None:
+        manager.check_inference_allowed()
+    cpu_reason = canvas_cpu_reason(requested, ocr)
+    if cpu_reason is not None:
+        yield "cpu", cpu_reason
+        return
+    if manager is None:
+        if requested != "auto":
+            raise ValueError("GPU 画布 OCR 必须共享 GPU 锁和 EngineManager")
+        yield "cpu", "unmanaged_cpu"
+        return
+    async with gpu_operation(manager, gpu_lock):
+        device, reason = await finish_before_cancel(
+            asyncio.to_thread(canvas_device, requested, ocr),
+        )
+        # 顶层在等待 GPU 锁之前就会撤回身份，探测期间可能已经被拒绝。
+        manager.check_inference_allowed()
+        if device != "cpu":
+            yield device, reason
+            return
+    yield device, reason
+
+
 async def prepare_canvas(
     images: list[Path], output_dir: Path, config: CanvasOCRConfig, ocr: OCRConfig,
     gpu_lock: asyncio.Lock | None, manager: EngineManager | None,
@@ -646,7 +677,7 @@ async def prepare_canvas(
     manual_boxes: dict[str, tuple[int, int, int, int]] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> CanvasRun:
-    """生成快照和裁图，显式 GPU 前置与 OCR 共用调度锁。"""
+    """生成快照和裁图，GPU 前置与 OCR 共用调度锁。"""
     if not ocr.paddle_python:
         raise ValueError("画布 OCR 必须显式配置 paddle_python")
     root = output_dir.resolve() / ".ppvl_runs"
@@ -668,7 +699,7 @@ async def prepare_canvas(
     command = [
         sys.executable, str(_CANVAS_PACKAGE / "preprocess.py"),
         str(source), str(preocr), "--mode", "canvas-structure", "--paddle-python",
-        ocr.paddle_python, "--device", config.device,
+        ocr.paddle_python,
         "--guard-layout-v3", "--managed-worker-group",
     ]
     progress_file = run / ".page-progress.json"
@@ -698,14 +729,9 @@ async def prepare_canvas(
         command.extend(("--paddle-profile", *identity))
     else:
         command.extend(("--model-root", config.model_root))
-    if config.device.startswith("gpu:"):
-        if gpu_lock is None or manager is None or manager.gpu_lock is not gpu_lock:
-            raise ValueError("GPU 画布 OCR 必须共享 GPU 锁和 EngineManager")
-        async with gpu_lock:
-            await _command(
-                command, run / "preocr.log", config.timeout_seconds, progress=progress,
-            )
-    else:
+    async with _canvas_device(config.device, ocr, gpu_lock, manager) as selection:
+        device, reason = selection
+        command.extend(("--device", device, "--device-reason", reason))
         await _command(
             command, run / "preocr.log", config.timeout_seconds, progress=progress,
         )

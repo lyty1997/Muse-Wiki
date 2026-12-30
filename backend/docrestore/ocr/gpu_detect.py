@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -55,6 +62,19 @@ _cache_lock = threading.Lock()
 _cached: list[GPUInfo] | None = None
 
 
+def _probe() -> list[GPUInfo]:
+    gpus = _probe_pynvml()
+    if gpus is None:
+        gpus = _probe_nvidia_smi()
+    return gpus or []
+
+
+def current_gpus() -> list[GPUInfo]:
+    """仅向当轮准入提供当前余量，不用瞬时负载改写服务的推荐卡。"""
+    with _cache_lock:
+        return _probe()
+
+
 def list_gpus(*, use_cache: bool = True) -> list[GPUInfo]:
     """枚举系统内所有可见的 NVIDIA GPU，按物理索引升序返回。
 
@@ -67,13 +87,8 @@ def list_gpus(*, use_cache: bool = True) -> list[GPUInfo]:
     with _cache_lock:
         if use_cache and _cached is not None:
             return _cached
-        gpus = _probe_pynvml()
-        if gpus is None:
-            gpus = _probe_nvidia_smi()
-        if gpus is None:
-            gpus = []
-        _cached = gpus
-        return gpus
+        _cached = _probe()
+        return _cached
 
 
 def refresh() -> list[GPUInfo]:
@@ -141,7 +156,11 @@ def _probe_pynvml() -> list[GPUInfo] | None:
         return None
 
     try:
-        count = pynvml.nvmlDeviceGetCount()
+        try:
+            count = pynvml.nvmlDeviceGetCount()
+        except Exception as exc:  # noqa: BLE001 — 与初始化失败沿用相同回退。
+            logger.debug("NVML 枚举失败，回退 nvidia-smi: %s", exc)
+            return None
         gpus: list[GPUInfo] = []
         for i in range(count):
             try:

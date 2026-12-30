@@ -280,6 +280,9 @@ docrestore/
 - 备用引擎：DeepSeek-OCR-2（高精度 grounding OCR，需大显存 GPU）
 - **统一子进程架构**：两个引擎均以 subprocess worker 运行在各自的 conda 环境中，通过 JSON Lines 协议通信，后端不直接依赖 torch/vllm
 - **EngineManager**：按需切换引擎，同一时刻只有一个引擎占用 GPU。前端选择引擎后，后端自动启动/关闭对应 worker 和 ppocr-server
+- 照片画布按[前置设备策略](backend/ocr.md#画布前置设备)在服务端选择执行设备。
+  GPU 前置与 OCR 使用同一调度锁和终止状态。后续持锁者先确认前一项已退出，
+  不切换用户选择的引擎、模型或精修策略。
 - OCR Router：统一工厂函数，根据模型标识符创建对应引擎
 - **basic 模型兼容**：开发环境显式选择 PP-OCRv6 时，worker 在构造模型前检查 PaddleOCR 与
   PaddleX 均不低于 3.7；不兼容时报告升级方式，不静默切换模型。开发者可显式配置受旧环境支持的

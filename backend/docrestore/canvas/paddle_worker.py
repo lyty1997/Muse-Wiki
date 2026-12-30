@@ -357,6 +357,13 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
             raise ValueError("画布重用缺少完整模型身份")
         hits = _reusable(args.output_dir, images, before, args.layout_plan)
     infer = len(hits) < len(images)
+    if infer and args.device.startswith("gpu:"):
+        # 只在需要推理时初始化 CUDA，禁止把不具备该设备的执行记为 GPU 结果。
+        import paddle
+
+        if (not paddle.device.is_compiled_with_cuda()
+                or paddle.device.cuda.device_count() <= int(args.device.split(":")[1])):
+            raise ValueError("Paddle 无法使用指定的画布 GPU")
     with ExitStack() as stack:
         if args.pipeline == "structure":
             structure = _structure_model(models, args.device, stack) if infer else None

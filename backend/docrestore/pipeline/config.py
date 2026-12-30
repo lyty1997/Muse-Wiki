@@ -560,7 +560,9 @@ class CanvasOCRConfig(BaseModel):
     model_root: str = Field(
         default_factory=lambda: str(Path.home() / ".paddlex/official_models"),
     )
-    device: str = Field(default="cpu", pattern=r"^(cpu|gpu:(0|[1-9][0-9]{0,2}))$")
+    device: str = Field(
+        default="auto", pattern=r"^(auto|cpu|gpu:(0|[1-9][0-9]{0,2}))$",
+    )
     #: 前置逐页进展的空闲超时；成稿核验使用独立的总时限。
     timeout_seconds: int = Field(default=7200, ge=1)
 

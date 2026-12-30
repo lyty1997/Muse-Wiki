@@ -351,6 +351,26 @@ def test_atomic_publication_under_contention(tmp_path: Path) -> None:
         list(pool.map(write, runs[1:]))
 
 
+async def test_wrong_execution_device_cannot_publish_a_cache_hit(
+    book: _Calls, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await book.run([71, 86], [71, 86])
+    before = book.marker.read_bytes()
+    worker = preprocess._run_worker
+
+    def changed(cmd: list[str], env: dict[str, str], *, managed_group: bool) -> None:
+        worker(cmd, env, managed_group=managed_group)
+        meta = Path(cmd[3]) / "runtime/metadata.json"
+        data = json.loads(meta.read_bytes())
+        data["device"] = "gpu:0"
+        meta.write_text(json.dumps(data))
+
+    monkeypatch.setattr(preprocess, "_run_worker", changed)
+    with pytest.raises(ValueError, match="运行设备"):
+        await book.pipeline.process_many(book.source, book.output)
+    assert book.marker.read_bytes() == before
+
+
 async def test_after_worker_transfer_checks_final_evidence_bytes(
     book: _Calls, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -25,6 +25,7 @@ import pytest
 from httpx import AsyncClient
 
 from docrestore.models import LayoutRegion, PageOCR, RefinedResult, TaskProgress
+from docrestore.ocr import gpu_detect
 from docrestore.ocr.base import OCREngine
 from docrestore.ocr.engine_manager import EngineManager
 from docrestore.pipeline import canvas_ocr
@@ -926,6 +927,11 @@ async def test_gpu_preprocess_keeps_resident_engine_under_the_shared_lock(
     lock = asyncio.Lock()
     manager = EngineManager(OCRConfig(), lock)
     monkeypatch.setattr(EngineManager, "is_ready", property(lambda _: True))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(gpu_detect, "_probe_pynvml", lambda: [
+        gpu_detect.GPUInfo(index="0", name="synthetic", memory_total_mb=12282,
+                           memory_free_mb=6349),
+    ])
 
     with pytest.raises(ValueError, match="共享 GPU 锁"):
         await canvas_ocr.prepare_canvas(

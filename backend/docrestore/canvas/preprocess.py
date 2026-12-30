@@ -190,6 +190,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
         "--paddle-python", type=Path, help="独立 PaddleOCR 环境的 Python"
     )
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device-reason", help=argparse.SUPPRESS)
     parser.add_argument(
         "--managed-worker-group", action="store_true", help=argparse.SUPPRESS
     )
@@ -373,6 +374,12 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
             runtime = _RuntimeEvidence.model_validate_json(
                 (Path(temp) / "runtime/metadata.json").read_bytes(),
             ).model_dump(exclude_none=True)
+            mask = env.get("CUDA_VISIBLE_DEVICES")
+            if runtime["device"] != args.device or (
+                args.device.startswith("gpu:")
+                and runtime.get("cuda_visible_devices") != mask
+            ):
+                raise ValueError("画布 OCR 运行设备与准入选择不一致")
             hits = plan.accepted(Path(temp), runtime) if plan else {}
             for entry in manifest:
                 dest = target / str(entry["candidate"])
@@ -561,6 +568,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 "guard_layout_v3": args.guard_layout_v3,
                 "opencv": cv2.__version__,
                 "worker": runtime,
+                **({"device_reason": args.device_reason} if args.device_reason else {}),
                 **({"layout_scope": scope} if scope else {}),
                 "pages": manifest,
             },

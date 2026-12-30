@@ -32,26 +32,28 @@ from tests.pipeline.test_code_crop_geometry import _BasicLineEngine
 from tests.support.ocr_engine import FixtureOCREngine
 
 
-async def test_code_retry_reacquires_engine_after_switch_while_waiting() -> None:
+async def test_code_retry_reacquires_engine_after_switch_while_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """等 GPU 时引擎被换走，不使用已经退役的对象复识。"""
     lock = asyncio.Lock()
     await lock.acquire()
     ensured = asyncio.Event()
     first, second = _BasicLineEngine(), _BasicLineEngine()
 
-    class SwitchingManager:
-        gpu_lock = lock
-        engine = first
-        calls = 0
-
-        async def ensure(self, *_args: object, **_kwargs: object) -> _BasicLineEngine:
-            self.calls += 1
-            ensured.set()
-            return self.engine
-
-    manager = SwitchingManager()
     pipeline = Pipeline(PipelineConfig(llm=LLMConfig(model="")))
-    pipeline.set_engine_manager(cast(EngineManager, manager))
+    manager = EngineManager(PipelineConfig().ocr, lock)
+    calls = 0
+
+    async def ensure(*_args: object, **_kwargs: object) -> _BasicLineEngine:
+        nonlocal calls
+        calls += 1
+        ensured.set()
+        return cast(_BasicLineEngine, manager.engine)
+
+    monkeypatch.setattr(manager, "_engine", first)
+    monkeypatch.setattr(manager, "ensure", ensure)
+    pipeline.set_engine_manager(manager)
 
     async def selected() -> _BasicLineEngine:
         async with pipeline._locked_code_ocr_engine(  # noqa: SLF001
@@ -62,10 +64,10 @@ async def test_code_retry_reacquires_engine_after_switch_while_waiting() -> None
 
     task = asyncio.create_task(selected())
     await ensured.wait()
-    manager.engine = second
+    monkeypatch.setattr(manager, "_engine", second)
     lock.release()
     assert await task is second
-    assert manager.calls == 2
+    assert calls == 2
     assert not lock.locked()
 
 

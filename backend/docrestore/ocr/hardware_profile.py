@@ -13,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from docrestore.ocr.gpu_detect import GPUInfo, list_gpus, pick_best_gpu
+from docrestore.ocr.gpu_detect import GPUInfo, current_gpus, list_gpus, pick_best_gpu
 from docrestore.pipeline.config import OCRConfig
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,47 @@ _LOW_MEM_PPOCR_BACKEND_CONFIG = str(
     / "resources"
     / "ppocr_vl_backend_lowmem.yaml"
 )
+
+
+def canvas_cpu_reason(requested: str, ocr: OCRConfig) -> str | None:
+    """不需要查实时显存的情形在排队前决定，保留显式 CPU 和手动配置。"""
+    if requested == "cpu":
+        return "explicit_cpu"
+    current = ocr.resolved_ocr_acceleration_profile
+    cpu = {"cpu", "cpu_structure"}
+    if requested == "auto":
+        if (ocr.ocr_acceleration_profile in {*cpu, "manual"}
+                or current not in {"gpu_server", "gpu_balanced", "gpu_low"}):
+            return "profile_cpu"
+    elif (current in cpu or ocr.ocr_acceleration_profile in cpu
+          or (ocr.gpu_id is not None and requested != f"gpu:{ocr.gpu_id}")):
+        raise ValueError("画布 GPU 与指定的 OCR 设备冲突")
+    return None
+
+
+def canvas_device(requested: str, ocr: OCRConfig) -> tuple[str, str]:
+    """持有共享锁时按主引擎的物理选卡和实时余量判定，不改写任务配置。"""
+    auto = requested == "auto"
+    index = (ocr.gpu_id or pick_best_gpu()) if auto else requested.removeprefix("gpu:")
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible = mask.split(",") if mask is not None else None
+    gpu = next((g for g in current_gpus() if g.index == index), None)
+    if gpu is None:
+        reason = "gpu_missing"
+    elif visible is not None and (
+        index not in visible or not all(v.isdecimal() for v in visible)
+    ):
+        reason = "gpu_hidden"
+    elif gpu.memory_free_mb is None:
+        reason = "memory_unknown"
+    # 实测两页 PP 峰值增量约 2.8 GiB，给保护模型和较大画布预留余量。
+    elif gpu.memory_free_mb < 4096:
+        reason = "memory_low"
+    else:
+        return f"gpu:{index}", "auto_gpu" if auto else "explicit_gpu"
+    if not auto:
+        raise ValueError(f"画布 GPU 不可用或空闲显存不足（{reason}）")
+    return "cpu", reason
 
 
 class OCRAccelerationDecision(BaseModel):

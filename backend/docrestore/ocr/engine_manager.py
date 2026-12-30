@@ -28,13 +28,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import json
 import logging
 import os
 import re
 import socket
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 
 from docrestore.ocr.base import (
@@ -141,6 +141,27 @@ def _lookup_gpu_name(
         else:
             logger.debug("查询 GPU 型号失败", exc_info=True)
     return ""
+
+
+@asynccontextmanager
+async def gpu_operation(
+    manager: EngineManager | None, lock: asyncio.Lock | None,
+) -> AsyncIterator[None]:
+    """在共用锁内复查排队期间的终态，退出前锁存本次受管树清理失败。"""
+    if manager is not None:
+        if lock is not None and lock is not manager.gpu_lock:
+            raise ValueError("OCR 必须共享 GPU 锁")
+        lock = manager.gpu_lock
+    async with lock if lock is not None else nullcontext():
+        if manager is not None:
+            manager.check_inference_allowed()
+            manager._raise_if_unexpected_runtime_exit()
+        try:
+            yield
+        except ProcessTerminationError as exc:
+            if manager is not None:
+                manager._record_termination_failure(exc)
+            raise
 
 
 class EngineManager:
@@ -363,6 +384,11 @@ class EngineManager:
         """顶层身份握手拒绝后阻断所有复用与 spawn。"""
         if self._runtime_rejection_code is not None:
             raise RuntimeError(self._runtime_rejection_code)
+
+    def check_inference_allowed(self) -> None:
+        """外部画布和主 worker 一律遵守终止和运行时身份的永久拒绝。"""
+        self.raise_if_termination_failed()
+        self._raise_if_runtime_rejected()
 
     async def reject_runtime(self, code: str) -> None:
         """锁存顶层 runtime 拒绝并在 GPU 边界内关闭当前 worker/server。"""

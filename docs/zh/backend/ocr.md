@@ -183,6 +183,21 @@ ppocr-server 和 DeepSeek worker。自动推荐优先更高 CUDA compute capabil
 物理索引；前端任务表单调用 `GET /api/v1/gpus`（返回 `gpus + recommended`）渲染下拉；"自动（推荐）"
 项不提交字段，后端再次调 `pick_best_gpu` 保持权威。
 
+#### 画布前置设备
+
+服务端 `CanvasOCRConfig.device` 默认为 `auto`。硬件策略层仅在已应用 GPU 档位、可使用
+EngineManager 的共享锁时尝试加速。CPU、手动或未确定的档位保留 CPU 前置。
+显式 `cpu` 不参与 GPU 探测。显式 `gpu:N` 须与请求指定的物理卡、CPU 限制和共享锁一致，
+不允许无提示换卡。前置不去启动或卸载常驻识别服务。
+
+在得到共享锁后重新读取[当前空闲显存](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。
+本机冻结的三组 GPU 冷跑中观测到的最大额外用量为 2,796 MiB，按 4,096 MiB 做保守准入，
+这不保证任意页面或设备的峰值。保留请求的选卡逻辑，不用瞬时的空闲量改写全局推荐。
+目标卡不可见、余量未知或不足时自动模式记录原因并在锁外走 CPU，显式 GPU 请求报错。
+将物理卡限制到[工作进程可见集](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html)，
+仅使用该进程的逻辑卡 0。权重和实际运行环境按原有合同核对。GPU 推理启动失败须报告，
+不得自动切换模型、删减核验或回退云端。独立离线命令仍保留显式 CPU 默认值。
+
 ### 5.1.1 硬件感知 OCR 加速 Profile
 
 服务端启动时会在 `_auto_configure_paddle()` / `_auto_configure_deepseek()` 之后调用 `apply_ocr_acceleration_profile()`，按部署机器硬件生成最终 `OCRConfig`。这是服务端可信配置，不通过前端任务请求开放底层 vLLM / worker 参数。
