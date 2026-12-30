@@ -52,17 +52,8 @@ debug_image/
 
 # 仅匹配根目录的转换产物，保留 backend/docrestore/output/ 源码
 /output/
-/outputs/preview/
+/outputs
 
 # 本地样本与 OCR 派生数据。无尾斜杠的条目也匹配符号链接
-/test_images/*_OCR
-/test_images/demo_code
-/test_images/PPT
-/test_images/demo_source
-/test_images/ide_code_sample
-/test_images/linux_sdk
-/test_images/parallel_test
-/test_images/crop_compare/
-/test_images/pdf/
-/test_images/pdf_pages/
-/test_images/spike_sample/
+/test_images
+/tests/ocr/fixtures

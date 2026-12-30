@@ -97,12 +97,6 @@ def test_license_class_routes_notices_and_binary_assets_explicitly() -> None:
         ),
     ) == "special"
     assert checker.license_class(
-        checker.Change(
-            status="A",
-            path="test_images/book_photos/local_page_3237.jpg",
-        ),
-    ) == "provenance"
-    assert checker.license_class(
         checker.Change(status="M", path="frontend/public/logo-dark.png"),
     ) == "apache-derived"
     assert checker.license_class(
@@ -111,6 +105,22 @@ def test_license_class_routes_notices_and_binary_assets_explicitly() -> None:
     assert checker.license_class(
         checker.Change(status="A", path="frontend/public/other.png"),
     ) == "apache"
+
+
+@pytest.mark.parametrize("path", [
+    "test_images", "TEST_IMAGES/group/page.JPG", "outputs/preview/example.png",
+    "tests/ocr/fixtures/summary.json",
+])
+def test_local_data_stays_out_of_git_even_after_force_add(path: str) -> None:
+    """对真实路径不读文件、不打印名字，删除和相似前缀不被误拦。"""
+    checker = _load_checker()
+    for status in ("A", "R100", "M"):
+        assert checker.check_changed_paths([checker.Change(status, path)]) == [
+            "本地测试资料和衍生产物不得提交",
+        ]
+    assert checker.check_changed_paths([checker.Change("D", path)]) == []
+    nearby = checker.Change("A", "tests/ocr/fixtures_test.py")
+    assert checker.license_class(nearby) == "apache"
 
 
 def test_changed_project_files_require_apache_and_derived_notice(

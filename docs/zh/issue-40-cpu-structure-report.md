@@ -277,6 +277,6 @@ bbox 丢失/错位；CPU/GPU 使用同一开关契约，内存满足 16 GiB 目�
 precision/recall/F1 为 `.9588/.9272/.9425`，最差页为 `.9100/.8613/.8850`；好页字符比
 `.9970`。A6 三页峰值 `6380 MiB`，受控耗时 `239 s`，旧基线为 `314 s`。全部门禁通过。
 
-自动化入口为 `scripts/verify_ocr_acceptance.py`，脱敏快照为
-`tests/ocr/fixtures/issue_40_content_acceptance.json`；测试只从快照内两侧产物指纹重新计算门禁，不含
-固定正文断言。
+自动化入口为 `scripts/verify_ocr_acceptance.py`。上述数字是历史汇总。真实产物与逐页指纹
+仅限本地。常规回归在临时目录生成十页合成对照，按独立已知的字符数与窗口数验证门禁。
+重测真实质量需在获授权的本机提供输入和两侧产物。

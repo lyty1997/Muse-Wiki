@@ -45,47 +45,20 @@ comments are recorded below or in an artifact-specific notice.
 
 ## Explicit data and asset records
 
-### Public image path moves
+### Local test materials
 
-The following current paths are byte-identical path moves from the public
-baseline and remain public-baseline material:
+Real test photos, documents, OCR extracts, page fingerprints and previews
+are excluded from this repository and its distributions. Use synthetic
+fixtures in temporary directories for automated tests. Aggregate performance
+results do not grant rights to the underlying materials.
 
-```text
-test_images/screen_photos/1.jpg
-test_images/screen_photos/2.jpg
-test_images/screen_photos/3.jpg
-test_images/screen_photos/4.jpg
-test_images/screen_photos/5.jpg
-test_images/screen_photos/6.jpg
-test_images/screen_photos/7.jpg
-test_images/screen_photos/8.jpg
-test_images/screen_photos/9.jpg
-test_images/screen_photos/10.jpg
-test_images/screen_photos/11.jpg
-```
-
-### Material with unresolved distribution rights
-
-The following files have not been confirmed as redistributable:
-
-```text
-test_images/book_photos/local_page_3237.jpg
-test_images/book_photos/local_page_3240.jpg
-test_images/book_photos/local_page_3247.jpg
-test_images/book_photos/local_page_3250.jpg
-test_images/book_photos/local_page_3258.jpg
-test_images/book_photos/local_page_3303.jpg
-test_images/book_photos/local_page_3312.jpg
-test_images/book_photos/local_page_3315.jpg
-test_images/book_photos/local_page_3323.jpg
-test_images/book_photos/local_page_3327.jpg
-tests/ocr/fixtures/issue_40_content_acceptance.json
-tests/ocr/fixtures/issue_41_geometry_acceptance.json
-```
-
-The photographs may contain copyrighted pages, metadata, or private
-information. The JSON files are derived test evidence. Their presence in
-the source tree does not establish redistribution rights.
+The 2026-12-30 history cleanup retained the upstream attribution above.
+The corresponding sanitized baseline for local comparisons is
+`e81d31b268582df1963adf051efdb6b45316a62a`. The historical license
+migration maps to `08935cc1980d021f6e017e4d098c66dff2c87cde`.
+The holder's private Git email has been replaced with the verified GitHub
+noreply address. Author names and timestamps are unchanged.
+Old clones must not be merged into the sanitized history.
 
 `backend/docrestore/resources/ppocr_vl_backend_lowmem.yaml` is
 conservatively treated as a mixed file derived from a public OCR
