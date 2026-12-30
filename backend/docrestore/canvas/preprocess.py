@@ -40,6 +40,7 @@ from docrestore.processing.structure_crop_experiment import (
     propose_structure_crop,
 )
 
+from docrestore.canvas import layout_cache
 from docrestore.canvas.private_cli import private_ocr_command, record_failure
 
 _SUFFIXES = PHOTO_SUFFIXES | {".webp"}  # 独立对照命令也接受 WebP。
@@ -194,6 +195,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
     )
     parser.add_argument("--crop-policy", type=Path, help="原图坐标的任务裁剪设置")
     parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--layout-scope", help=argparse.SUPPRESS)
     parser.add_argument(
         "--include",
         action="append",
@@ -245,6 +247,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
     target.mkdir(mode=0o700, parents=True, exist_ok=False)
     manifest: list[dict[str, Any]] = []
     runtime: dict[str, Any] = {}
+    scope = None
     for path in images:
         raw = path.read_bytes()
         try:
@@ -350,19 +353,44 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 command.append("--guard-layout-v3")
             if args.progress_file is not None:
                 command.extend(("--progress-file", str(args.progress_file)))
+            plan = None
+            if args.layout_scope:
+                if (not args.managed_worker_group or not args.guard_layout_v3
+                        or args.mode != "canvas-structure"):
+                    raise ValueError("仅正式画布前置可读取已核验的 PP 证据")
+                scope = layout_cache.digest([
+                    args.layout_scope, cv2.__version__, np.__version__,
+                    str(args.paddle_python), args.paddle_profile, str(args.model_root),
+                    _sha256(worker), _sha256(Path(__file__)),
+                ])
+                plan = layout_cache.stage(
+                    target, Path(temp), scope, manifest,
+                    policy.manual_boxes, policy.auto_crop,
+                )
+                if plan:
+                    command.extend(("--layout-plan", plan.digest))
             _run_worker(command, env, managed_group=args.managed_worker_group)
             runtime = _RuntimeEvidence.model_validate_json(
                 (Path(temp) / "runtime/metadata.json").read_bytes(),
             ).model_dump(exclude_none=True)
+            hits = plan.accepted(Path(temp), runtime) if plan else {}
             for entry in manifest:
                 dest = target / str(entry["candidate"])
+                json_path = Path(temp) / f"{dest.stem}.json"
+                if dest.name in hits:
+                    json_path = Path(temp) / "reuse" / json_path.name
+                    entry["layout_cache"] = "hit"
+                elif plan and dest.name in plan.expected and plan.worker == runtime:
+                    entry["layout_cache"] = "invalid_evidence"
                 decoded = cv2.imread(str(dest))
                 if decoded is None:
                     raise ValueError("无法重新读取候选图片")
                 image = cast(Image, decoded)
-                data = _PageEvidence.model_validate_json(
-                    (Path(temp) / f"{dest.stem}.json").read_bytes(),
-                )
+                payload = json_path.read_bytes()
+                if (dest.name in hits
+                        and hashlib.sha256(payload).hexdigest() != hits[dest.name]):
+                    raise ValueError("画布复用证据在移交期间发生变化")
+                data = _PageEvidence.model_validate_json(payload)
                 if _sha256(dest) != data.input_sha256:
                     raise ValueError("版面与候选输入哈希不一致")
                 evidence_path = target / ".layout_evidence" / f"{dest.stem}.json"
@@ -533,6 +561,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 "guard_layout_v3": args.guard_layout_v3,
                 "opencv": cv2.__version__,
                 "worker": runtime,
+                **({"layout_scope": scope} if scope else {}),
                 "pages": manifest,
             },
             ensure_ascii=False,

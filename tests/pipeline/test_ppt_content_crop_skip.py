@@ -229,7 +229,9 @@ async def test_doc_mode_analyzes_same_photo_and_audits_output(tmp_path: Path) ->
 
     assert len(results) == 1
     assert results[0].error == ""
-    run, = (output_dir / ".ppvl_runs").iterdir()
+    run, = (output_dir / ".ppvl_runs").glob("*/")
+    ready = json.loads((run.parent / ".layout-ready.json").read_bytes())
+    assert ready["run"] == run.name
     page, = json.loads((run / "preocr/manifest.json").read_text())["pages"]
     assert page["crop_policy"] == "auto"
     assert (run / "preocr" / page["candidate"]).is_file()
@@ -358,7 +360,9 @@ async def test_mpo_thumbnail_is_not_an_extra_document_page(
     assert engine.ocr.await_count == sum(map(len, expected.values()))
     for i, result in enumerate(results):
         leaf = result.doc_dir
-        run, = (output / leaf / ".ppvl_runs").iterdir()
+        run, = (output / leaf / ".ppvl_runs").glob("*/")
+        ready = json.loads((run.parent / ".layout-ready.json").read_bytes())
+        assert ready["run"] == run.name
         pages = json.loads((run / "preocr/manifest.json").read_text())["pages"]
         assert [Path(p["source"]).name for p in pages] == list(expected[leaf])
         assert result.markdown.count("<!-- page: ") == len(pages)

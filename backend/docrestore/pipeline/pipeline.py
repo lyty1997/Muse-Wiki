@@ -3918,7 +3918,7 @@ class Pipeline:
                             self.llama_swap.document() if self.llama_swap
                             else contextlib.nullcontext()
                         ):
-                            result = await self._stream_pipeline(
+                            result, canvas = await self._stream_pipeline(
                                 image_dir, work, on_progress,
                                 llm, gpu_lock, pii, ocr_effective, code, ppt,
                                 controller, overrides, local_document=local_document,
@@ -3926,6 +3926,9 @@ class Pipeline:
                                 screen_document=screen_document,
                                 llm_cache_root=output_dir,
                             )
+                        # 单卡交接也必须成功，未确认终止的分册不能更新复用指针。
+                        if canvas is not None and not (private_content or result.error):
+                            canvas.commit_layout()
                         if private_content:
                             review = active_layout_review()
                             if (review is not None and review.mode == "interactive"
@@ -4014,8 +4017,8 @@ class Pipeline:
         document_refiner: LLMRefiner | None,
         screen_document: bool,
         llm_cache_root: Path,
-    ) -> PipelineResult:
-        """process_many 的实际实现：启动 OCR Producer + Stream Processor。"""
+    ) -> tuple[PipelineResult, CanvasRun | None]:
+        """返回成稿和已核验的画布，交接成功后再由分册入口发布。"""
         await _finish_before_cancel(asyncio.to_thread(
             output_dir.mkdir, parents=True, exist_ok=True,
         ))
@@ -4340,7 +4343,7 @@ class Pipeline:
             await _finish_before_cancel(asyncio.to_thread(
                 _bind_pdf_result, render, image_dir, pages_ref, output_dir,
             ))
-        return result
+        return result, canvas_run
 
     @staticmethod
     async def _cancel_producer_log_real(

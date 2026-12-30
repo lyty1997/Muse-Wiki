@@ -87,7 +87,9 @@ def _bind_parent(expected_pid: int) -> None:
 def _runtime_info(device: str, models: tuple[_Model, ...]) -> dict[str, object]:
     """记录实际 worker 版本和模型文件，供候选图审计。"""
     versions = {}
-    for distribution in ("paddleocr", "paddlex", "paddlepaddle", "paddlepaddle-gpu"):
+    for distribution in (
+        "numpy", "paddleocr", "paddlex", "paddlepaddle", "paddlepaddle-gpu",
+    ):
         try:
             versions[distribution] = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
@@ -279,6 +281,40 @@ def _guard_evidence(model: Any, image: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _reusable(
+    output: Path, images: list[Path], before: dict[str, object], plan_digest: str,
+) -> set[str]:
+    """只有此解释器能证明当轮的模型与运行时身份。临时文件不符时须重新推理。"""
+    raw = (output / ".layout-plan").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != plan_digest:
+        raise ValueError("画布重用计划在传递期间被替换")
+    plan = json.loads(raw)
+    if plan["worker"] != {k: v for k, v in before.items() if v is not None}:
+        return set()
+    hits = set()
+    for image in images:
+        expected = plan["inputs"].get(image.name)
+        if expected is None:
+            continue
+        name = image.with_suffix(".json").name
+        with image.open("rb") as f, (output / "reuse" / name).open("rb") as g:
+            actual = [hashlib.file_digest(fp, "sha256").hexdigest() for fp in (f, g)]
+        if actual == expected:
+            hits.add(image.name)
+    return hits
+
+
+def _progress(progress: Path | None, index: int, total: int, *, reused: bool) -> None:
+    if progress is not None:
+        pending = progress.with_name(progress.name + ".tmp")
+        pending.write_text(
+            json.dumps({"completed": index, "total": total}), encoding="utf-8",
+        )
+        pending.replace(progress)
+    action = "核验复用" if reused else "识别"
+    print(f"版面与侧栏{action} {index}/{total}", flush=True)  # noqa: T201
+
+
 @private_ocr_command()
 def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批页的模型。
     parser = argparse.ArgumentParser(description=__doc__)
@@ -295,6 +331,7 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
         "--pipeline", choices=("layout-lines", "structure"), default="layout-lines"
     )
     parser.add_argument("--guard-layout-v3", action="store_true")
+    parser.add_argument("--layout-plan", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.guard_layout_v3 and args.pipeline != "structure":
         raise ValueError("保护模型仅适用于 PP-Structure 实验")
@@ -312,19 +349,30 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
     if args.guard_layout_v3:
         active_models = (*active, models["vl_layout"])
     before = _runtime_info(args.device, active_models)
+    hits: set[str] = set()
+    if args.layout_plan:
+        identities = before["model_sha256"]
+        if (not args.guard_layout_v3 or not isinstance(identities, dict)
+                or len(identities) != len(active_models)):
+            raise ValueError("画布重用缺少完整模型身份")
+        hits = _reusable(args.output_dir, images, before, args.layout_plan)
+    infer = len(hits) < len(images)
     with ExitStack() as stack:
         if args.pipeline == "structure":
-            structure = _structure_model(models, args.device, stack)
+            structure = _structure_model(models, args.device, stack) if infer else None
             layout_model, line_model = None, None
         else:
             structure = None
             layout_model, line_model = _models(models, args.device, stack)
         guard_model = (
             _guard_model(models["vl_layout"], args.device, stack)
-            if args.guard_layout_v3
+            if args.guard_layout_v3 and infer
             else None
         )
         for index, path in enumerate(images, start=1):
+            if path.name in hits:
+                _progress(args.progress_file, index, len(images), reused=True)
+                continue
             raw = path.read_bytes()
             input_sha256 = hashlib.sha256(raw).hexdigest()
             image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -382,18 +430,15 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
                 ),
                 encoding="utf-8",
             )
-            if args.progress_file is not None:
-                pending = args.progress_file.with_name(args.progress_file.name + ".tmp")
-                pending.write_text(
-                    json.dumps({"completed": index, "total": len(images)}),
-                    encoding="utf-8",
-                )
-                pending.replace(args.progress_file)
-            print(f"版面与侧栏识别 {index}/{len(images)}", flush=True)  # noqa: T201
+            _progress(args.progress_file, index, len(images), reused=False)
     metadata_dir = args.output_dir / "runtime"
     metadata_dir.mkdir(mode=0o700)
     if before != _runtime_info(args.device, active_models):
         raise RuntimeError("实验过程中模型文件发生变化")
+    if args.layout_plan:
+        (metadata_dir / "hits.json").write_text(
+            json.dumps(sorted(hits)), encoding="utf-8",
+        )
     (metadata_dir / "metadata.json").write_text(
         json.dumps(before, ensure_ascii=False, indent=2),
         encoding="utf-8",

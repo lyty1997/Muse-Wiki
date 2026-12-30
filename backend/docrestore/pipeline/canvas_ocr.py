@@ -23,8 +23,9 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from docrestore.canvas import layout_cache
 from docrestore.models import TextLine
-from docrestore.ocr.base import private_ocr_workspace
+from docrestore.ocr.base import private_ocr_workspace, private_ocr_writes_active
 from docrestore.pipeline.config import CanvasOCRConfig, OCRConfig
 from docrestore.source_formats import is_page_filename, scan_images
 from docrestore.supervisor.base import StdioSpec, SupervisedProcess
@@ -90,6 +91,7 @@ class _Manifest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     mode: Literal["canvas-structure"]
     pages: list[_ManifestPage]
+    layout_scope: str | None = Field(default=None, pattern=_HASH)
 
 
 class _PageProgress(BaseModel):
@@ -138,6 +140,12 @@ class CanvasRun:
     review: Path
     inputs: dict[Path, Path]
     source_hashes: dict[Path, str]
+    manifest_digest: str | None = None
+
+    def commit_layout(self) -> None:
+        """只发布首次读取时固定的版本。后续文件变化在读取时失效。"""
+        if self.manifest_digest is not None and not private_ocr_writes_active():
+            layout_cache.publish(self.preocr, self.manifest_digest)
 
 
 @dataclass(frozen=True)
@@ -229,8 +237,12 @@ def _candidate(root: Path, relative: str) -> Path:
 
 def _inputs(
     images: list[Path], source_hashes: dict[Path, str], preocr: Path,
+    manifest: _Manifest | None = None,
 ) -> dict[Path, Path]:
-    manifest = _Manifest.model_validate_json((preocr / "manifest.json").read_bytes())
+    if manifest is None:
+        manifest = _Manifest.model_validate_json(
+            (preocr / "manifest.json").read_bytes(),
+        )
     by_name = {Path(page.source).name: page for page in manifest.pages}
     if len(by_name) != len(manifest.pages) or set(by_name) != {p.name for p in images}:
         raise ValueError("画布清单与本次选中的页不一致")
@@ -660,6 +672,13 @@ async def prepare_canvas(
         "--guard-layout-v3", "--managed-worker-group",
     ]
     progress_file = run / ".page-progress.json"
+    reuse = not private_ocr_writes_active()
+    if reuse:
+        scope = layout_cache.digest([
+            str(images[0].parent.resolve()), str(root),
+            config.auto_correct, "canvas-structure-guard-v1",
+        ])
+        command.extend(("--layout-scope", scope))
     command.extend(("--progress-file", str(progress_file)))
     progress = _ProgressWatch(progress_file, len(images), on_progress)
     if not auto_crop or manual_boxes or isolated:
@@ -690,8 +709,13 @@ async def prepare_canvas(
         await _command(
             command, run / "preocr.log", config.timeout_seconds, progress=progress,
         )
-    inputs = await asyncio.to_thread(_inputs, images, hashes, preocr)
-    return CanvasRun(source, preocr, review, inputs, hashes)
+    raw = await asyncio.to_thread((preocr / "manifest.json").read_bytes)
+    manifest = await asyncio.to_thread(_Manifest.model_validate_json, raw)
+    inputs = await asyncio.to_thread(_inputs, images, hashes, preocr, manifest)
+    digest = None
+    if reuse and manifest.layout_scope:
+        digest = hashlib.sha256(raw).hexdigest()
+    return CanvasRun(source, preocr, review, inputs, hashes, digest)
 
 
 async def audit_canvas(
