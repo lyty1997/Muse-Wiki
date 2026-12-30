@@ -14,8 +14,8 @@ from urllib.parse import unquote
 
 from docrestore.output.html_visibility import Exclusion
 from docrestore.output.markdown_refs import (
-    MarkdownDocument, RecordText, html_image_attributes, local_image_reference,
-    markdown_lines, page_marker_sections, rendered_inline_text,
+    DocumentReader, MarkdownDocument, RecordText, html_image_attributes,
+    local_image_reference, markdown_lines, page_marker_sections, rendered_inline_text,
 )
 from docrestore.processing.cleaner import ui_button_lines
 from docrestore.processing.table_dedup import HTMLTableRecords
@@ -133,11 +133,13 @@ def _paragraphs(document: MarkdownDocument) -> list[_Paragraph]:
     return result
 
 
-def preserves_prose_paragraphs(source: str, output: str) -> bool:
+def preserves_prose_paragraphs(
+    source: str, output: str, *, read: DocumentReader = MarkdownDocument,
+) -> bool:
     """每个来源段落须由原所属标题下的不同输出段落按序承接。"""
     if source == output:
         return True
-    original, proposed = MarkdownDocument(source), MarkdownDocument(output)
+    original, proposed = read(source), read(output)
     source_lines, source_titles = _sections(original, h2_only=False)
     titles = {title for title, _ in source_titles}
     lines, sections = _sections(proposed, h2_only=False, titles=titles)
@@ -219,9 +221,9 @@ class _ReadingOrder(RecordText):
             self.table.handle_data(data)
 
     @classmethod
-    def read(cls, markdown: str) -> list[_Asset]:
+    def read(cls, document: MarkdownDocument) -> list[_Asset]:
         parser = cls()
-        for checked, html in MarkdownDocument(markdown).records():
+        for checked, html in document.records():
             if checked is None or parser.hidden:
                 parser.feed(html)
             elif parser.table is not None:
@@ -242,7 +244,9 @@ class _ReadingOrder(RecordText):
         return parser.records
 
 
-def preserves_tables_and_images(source: str, output: str) -> bool:
+def preserves_tables_and_images(
+    source: str, output: str, *, read: DocumentReader = MarkdownDocument,
+) -> bool:
     """表、插图及任务首段在原来的标题下按序出现，同形记录分次匹配。"""
     if source == output:
         return True
@@ -250,10 +254,10 @@ def preserves_tables_and_images(source: str, output: str) -> bool:
     if (not has_task and "|" not in source and "images/" not in source
             and "<table" not in source.lower()):
         return True
-    records = _ReadingOrder.read(source)
+    records = _ReadingOrder.read(read(source))
     if not has_task and not any(kind != "paragraph" for _, kind, _ in records):
         return True
-    proposed = _ReadingOrder.read(output)
+    proposed = _ReadingOrder.read(read(output))
     if has_task:
         states = {"checked", "unchecked", "/task"}
         if ([r for r in records if r[1] in states]
@@ -268,9 +272,8 @@ _Paragraphs = dict[_Section, list[_Paragraph]]
 
 
 def _section_paragraphs(
-    markdown: str, *, titles: set[str] | None = None,
+    document: MarkdownDocument, *, titles: set[str] | None = None,
 ) -> _Paragraphs:
-    document = MarkdownDocument(markdown)
     headings, sections = _sections(document, h2_only=titles is None, titles=titles)
     paragraphs: _Paragraphs = {section: [] for section in sections}
     paragraphs[None] = []
@@ -366,13 +369,15 @@ def _preserves_repeated_sections(source: _Paragraphs, output: _Paragraphs) -> bo
                for group in groups.values() if len(group) > 1)
 
 
-def preserves_distinct_record_fields(source: str, output: str) -> bool:
+def preserves_distinct_record_fields(
+    source: str, output: str, *, read: DocumentReader = MarkdownDocument,
+) -> bool:
     """同名异值字段须在原 H2 和顺序中保留；普通正文仍可精修。"""
     if source == output:
         return True
-    original = _section_paragraphs(source)
+    original = _section_paragraphs(read(source))
     proposed = _section_paragraphs(
-        output, titles={s[0] for s in original if s is not None},
+        read(output), titles={s[0] for s in original if s is not None},
     )
     if any(section not in proposed
            or not _keeps_paragraph_order(blocks, proposed[section])
@@ -400,7 +405,7 @@ def preserves_distinct_record_fields(source: str, output: str) -> bool:
     return True
 
 
-def _line_pages(parts: list[str]) -> dict[str, set[int]]:
+def _line_pages(parts: list[str], known: dict[str, str]) -> dict[str, set[int]]:
     """保留同形行的全部来源位置。行内加粗、链接等格式变化也能核对可见内容。"""
     positions: dict[str, set[int]] = defaultdict(set)
     for index, part in enumerate(parts):
@@ -409,12 +414,15 @@ def _line_pages(parts: list[str]) -> dict[str, set[int]]:
             if not any(c.isalnum() for c in line):
                 continue
             if any(mark in line for mark in "*_~`[<&\\"):
-                line = rendered_inline_text(line) or line
+                value = known[line] if line in known else rendered_inline_text(line)
+                line = value or line
             positions[" ".join(line.split())].add(index)
     return positions
 
 
-def preserves_page_positions(source: str, output: str) -> bool:
+def preserves_page_positions(
+    source: str, output: str, *, read: DocumentReader = MarkdownDocument,
+) -> bool:
     """核对完整页标序列和能在两份稿件中对照的正文行，允许同页内编辑。"""
     if source == output:
         return True
@@ -424,10 +432,14 @@ def preserves_page_positions(source: str, output: str) -> bool:
         return False
     if not names:
         return True
-    before = _line_pages(original)
+    def lines(text: str, parts: list[str]) -> dict[str, set[int]]:
+        known = {} if read is MarkdownDocument else dict(read(text).independent_lines())
+        return _line_pages(parts, known)
+
+    before = lines(source, original)
     return all(
         text not in before or pages <= before[text]
-        for text, pages in _line_pages(revised).items()
+        for text, pages in lines(output, revised).items()
     )
 
 
@@ -444,11 +456,13 @@ def preserves_ui_examples(source: str, output: str) -> bool:
     )
 
 
-def preserves_plain_records(source: str, output: str) -> bool:
+def preserves_plain_records(
+    source: str, output: str, *, read: DocumentReader = MarkdownDocument,
+) -> bool:
     """普通精修保留来源表格及冲突记录，允许改写其他说明。"""
     return (
-        preserves_page_positions(source, output)
+        preserves_page_positions(source, output, read=read)
         and preserves_ui_examples(source, output)
-        and preserves_tables_and_images(source, output)
-        and preserves_distinct_record_fields(source, output)
+        and preserves_tables_and_images(source, output, read=read)
+        and preserves_distinct_record_fields(source, output, read=read)
     )

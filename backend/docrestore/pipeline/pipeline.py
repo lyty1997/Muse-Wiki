@@ -98,7 +98,7 @@ from docrestore.processing.record_preservation import (
 )
 from docrestore.processing.refinement_cleanup import Cleanup, clean_document
 from docrestore.processing.refinement_recovery import Rollback, recover_emphasis
-from docrestore.processing.refinement_structure import comparison_text
+from docrestore.processing.refinement_structure import CheckDocuments, comparison_text
 from docrestore.processing.table_dedup import dedup_html_tables, table_signature_counts
 from docrestore.llm.prompts import (
     extract_first_heading,
@@ -129,8 +129,9 @@ from docrestore.output.geometry_reference import (
     remove_legacy_geometry_image,
 )
 from docrestore.output.markdown_refs import (
-    PageSyntax, iter_page_markers, markdown_lines, page_marker_candidates,
-    page_marker_names, preserves_crop_bindings, rendered_inline_text,
+    DocumentReader, MarkdownDocument, PageSyntax, iter_page_markers, markdown_lines,
+    page_marker_candidates, page_marker_names, preserves_crop_bindings,
+    rendered_inline_text,
 )
 from docrestore.output.original import ORIGINAL_FILENAME, bind_original
 from docrestore.output.renderer import (
@@ -2316,42 +2317,52 @@ async def _final_refine_checked(
 
 def _preserves_protected_records(
     source: str, output: str, *, prose: bool = True,
+    read: DocumentReader = MarkdownDocument,
 ) -> bool:
     """脱敏后同形的表、章节和正文段落仍须各自保留。"""
     return source == output or (
-        (not prose or preserves_page_positions(source, output))
+        (not prose or preserves_page_positions(source, output, read=read))
         and preserves_ui_examples(source, output)
-        and preserves_tables_and_images(source, output)
-        and not (rendered_heading_counts(source) - rendered_heading_counts(output))
-        and (not prose or preserves_prose_paragraphs(source, output))
+        and preserves_tables_and_images(source, output, read=read)
+        and not (rendered_heading_counts(source, read=read)
+                 - rendered_heading_counts(output, read=read))
+        and (not prose or preserves_prose_paragraphs(source, output, read=read))
     )
 
 
 def _preserves_document(
     source: str, output: str, page_names: Collection[str] | None, *, protected: bool,
-    document: bool = True,
+    document: bool = True, reuse: bool = True,
 ) -> bool:
     """先验证页序和来源，再按下载稿的连续语法核对表格与插图。"""
     if source == output:
         return True
+
+    read: DocumentReader = CheckDocuments() if reuse else MarkdownDocument
+
     def comparable(original: str, proposed: str) -> str | None:
         if protected or not document:
             return proposed
-        return comparison_text(original, proposed)
+        return comparison_text(original, proposed, read=read)
 
     checked = comparable(source, output)
     check = _preserves_protected_records if protected else preserves_plain_records
-    if checked is None or not check(source, checked):
+    if checked is None or not check(source, checked, read=read):
         return False
-    if checked != output and not preserves_page_positions(source, output):
+    if checked != output and not preserves_page_positions(source, output, read=read):
         return False
     if not page_names:
         return True
     if not preserves_crop_bindings(source, output, page_names):
         return False
     clean = strip_page_markers(source, page_names)
-    revised = comparable(clean, strip_page_markers(output, page_names))
-    return revised is not None and preserves_tables_and_images(clean, revised)
+    body = strip_page_markers(output, page_names)
+    if isinstance(read, CheckDocuments):
+        read.project(source, clean, output, body)
+    revised = comparable(clean, body)
+    return revised is not None and preserves_tables_and_images(
+        clean, revised, read=read,
+    )
 
 
 async def _rollback_document(

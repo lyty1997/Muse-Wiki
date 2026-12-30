@@ -208,6 +208,11 @@ def _document_start(state: StateCore) -> None:
     state.src = state.src.removeprefix("\ufeff")
 
 
+def _same_inline_input(raw: str) -> bool:
+    """独立行会先剥首尾空白、再按文首规则去 BOM。块内原串必须逐字等同。"""
+    return raw == raw.strip().removeprefix("\ufeff")
+
+
 FOOTNOTE_LABEL = rb"\[\^(?:[^\[\]\\ \t\r\n]++|\\[^\r\n \t])++\]"
 _NOTE = re.compile(FOOTNOTE_LABEL.decode("ascii") + ":")
 
@@ -317,10 +322,18 @@ def _table_with_rows(state: StateBlock, start: int, end: int, silent: bool) -> b
     return matched
 
 
+def _reading_parser() -> MarkdownIt:
+    """定位和投影共用同一块语法，包括原表行和引用定义。"""
+    parser = _source_parser(definitions=True)
+    parser.block.ruler.at(
+        "table", _table_with_rows, {"alt": ["paragraph", "reference"]},
+    )
+    return parser
+
+
 _PARSER = _source_parser()
-# 定义只在定位时占原文区间，不是普通渲染或块枚举的一部分。
-_READING = _source_parser(definitions=True)
-_READING.block.ruler.at("table", _table_with_rows, {"alt": ["paragraph", "reference"]})
+_READING = _reading_parser()
+_PROJECT_BLOCKS = _reading_parser().disable(["inline", "text_join"])
 # 取格时须在 text_join 把转义并入普通文字之前保留它的原文位置。
 _TABLE_LITERALS = _source_parser().disable(["text_join", "literal_links"])
 _TABLE_LITERALS.inline.ruler.at("escape", _with_position(parse_escape))
@@ -1526,10 +1539,36 @@ class RecordText(HTMLScope):
 class MarkdownDocument:
     """每份原稿拥有自己的定义环境和令牌。各投影不得从已解码文字重猜语法。"""
 
-    def __init__(self, text: str) -> None:
+    def __init__(
+        self, text: str, *, projection_of: MarkdownDocument | None = None,
+    ) -> None:
         self.text = text
         self.env: EnvType = {}
+        if projection_of is not None and not projection_of.env:
+            projected = self._project_blocks(projection_of)
+            if projected is not None:
+                self.blocks = projected
+                return
         self.blocks = _READING.parse(text, self.env)
+
+    def _project_blocks(self, original: MarkdownDocument) -> list[Token] | None:
+        """去页标后重判所有块。只有相同空环境、相同行内输入序列可承接只读子节点。"""
+        env: EnvType = {}
+        blocks = _PROJECT_BLOCKS.parse(self.text, env)
+        if env:
+            return None
+        before = iter(b for b in original.blocks if b.type == "inline")
+        for current in blocks:
+            if current.type != "inline":
+                continue
+            previous = next(before, None)
+            if (previous is None or current.content != previous.content
+                    or current.meta != previous.meta or current.children):
+                return None
+            # markdown-it 的行内位置相对于 content。行号和外层结构只用本次解析。
+            if previous.children:
+                current.children = [_copy_inline(child) for child in previous.children]
+        return blocks if next(before, None) is None else None
 
     @staticmethod
     def may_have_task(text: str) -> bool:
@@ -1560,6 +1599,20 @@ class MarkdownDocument:
         nodes = self.blocks if block is None else [block]
         return self._render([b for b in nodes if b.type != "definition"])
 
+    def independent_lines(self) -> Iterator[tuple[str, str]]:
+        """行内输入与独立行完全一致时，沿用无定义环境的渲染。跨行只承接行内闭合的强调。"""
+        if self.env:
+            return
+        for block in self.blocks:
+            if block.type != "inline" or block.meta:
+                continue
+            raw = block.content
+            if "\n" not in raw:
+                if _same_inline_input(raw) and any(c in raw for c in "*_~`[<&\\"):
+                    yield raw, _rendered_text(self.render(block))
+            elif "**" in raw:
+                yield from _emphasis_lines(block)
+
     def visible_headings(self) -> Iterator[tuple[int, int, str]]:
         """标题须在原有活动格式内读完。仅查看开启标签无法区分可见前后缀。"""
         if not any(b.type == "heading_open" for b in self.blocks):
@@ -1576,6 +1629,45 @@ class MarkdownDocument:
                     and (title := parser.text())):
                 yield opening.map[0], int(opening.tag[1:]), title
         parser.close()
+
+
+def _copy_inline(token: Token) -> Token:
+    """仅复用字符串、位置等原子值，不让两个语法视图共享可写容器。"""
+    return token.copy(
+        attrs=token.attrs.copy(), meta=token.meta.copy(),
+        map=token.map.copy() if token.map is not None else None,
+        children=([_copy_inline(c) for c in token.children]
+                  if token.children is not None else None),
+    )
+
+
+def _emphasis_lines(block: Token) -> Iterator[tuple[str, str]]:
+    """只读纯文字、双星号和软换行。保留无法原样拼回或存在跨行定界的行给独立解析。"""
+    if any(c in block.content for c in "_~`[<&\\$"):
+        return
+    raw: list[str] = []
+    visible: list[str] = []
+    depth = 0
+    lines = []
+    for child in block.children or ():
+        if child.type == "text" and "*" not in child.content:
+            raw.append(child.content)
+            visible.append(child.content)
+        elif child.type in {"strong_open", "strong_close"} and child.markup == "**":
+            raw.append(child.markup)
+            depth += child.nesting
+        elif child.type == "softbreak" and depth == 0:
+            lines.append(("".join(raw), "".join(visible)))
+            raw.clear()
+            visible.clear()
+        else:
+            return
+    lines.append(("".join(raw), "".join(visible)))
+    if not depth and "\n".join(line for line, _ in lines) == block.content:
+        yield from ((line, text) for line, text in lines if _same_inline_input(line))
+
+
+DocumentReader = Callable[[str], MarkdownDocument]
 
 
 def _body_runs(block: Token) -> Iterator[tuple[int, int]]:

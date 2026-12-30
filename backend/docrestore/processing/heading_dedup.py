@@ -52,7 +52,8 @@ from itertools import accumulate
 from markdown_it import MarkdownIt
 
 from docrestore.output.markdown_refs import (
-    MarkdownDocument, configure_markdown, html_example_rows, markdown_lines,
+    DocumentReader, MarkdownDocument, configure_markdown, html_example_rows,
+    markdown_lines,
 )
 
 logger = logging.getLogger(__name__)
@@ -164,11 +165,13 @@ def h2_title_counts(markdown: str) -> Counter[str]:
     return Counter(title for _, level, title in headings if level == 2 and title)
 
 
-def rendered_heading_counts(markdown: str, *, level: int | None = None) -> Counter[str]:
+def rendered_heading_counts(
+    markdown: str, *, level: int | None = None, read: DocumentReader = MarkdownDocument,
+) -> Counter[str]:
     """统计真实标题文字；层级可变更，代码和 HTML 示例不计入。"""
     return Counter(
         _normalize_title(title)
-        for _, depth, title in MarkdownDocument(markdown).visible_headings()
+        for _, depth, title in read(markdown).visible_headings()
         if level is None or level == depth
     )
 

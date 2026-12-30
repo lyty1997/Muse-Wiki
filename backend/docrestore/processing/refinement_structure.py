@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from html import unescape
 from itertools import accumulate
@@ -13,7 +14,68 @@ from itertools import accumulate
 from markdown_it.token import Token
 
 from docrestore.output.html_visibility import HTMLScope
-from docrestore.output.markdown_refs import MarkdownDocument, markdown_lines
+from docrestore.output.markdown_refs import (
+    DocumentReader, MarkdownDocument, markdown_lines, page_marker_candidates,
+)
+
+
+class _CheckDocument(MarkdownDocument):
+    def visible_headings(self) -> Iterator[tuple[int, int, str]]:
+        """纯文本标题可从现有节点读取。存在原生标签或混合标题时仍按整篇渲染。"""
+        cursor = 0
+        for marker in page_marker_candidates(self.text):
+            if ("<" in self.text[cursor:marker.start()]
+                    or any(mark in marker[1] for mark in ("<", ">", "--"))):
+                break
+            cursor = marker.end()
+        else:
+            if "<" not in self.text[cursor:] and not self.env:
+                headings = _text_headings(self)
+                if headings is not None:
+                    yield from headings
+                    return
+        yield from super().visible_headings()
+
+
+def _text_headings(doc: MarkdownDocument) -> list[tuple[int, int, str]] | None:
+    headings = []
+    for i, token in enumerate(doc.blocks):
+        if token.type != "heading_open":
+            continue
+        inline = doc.blocks[i + 1]
+        children = inline.children or []
+        if (not token.map or inline.type != "inline" or len(children) != 1
+                or children[0].type != "text"):
+            return None
+        title = " ".join(children[0].content.split())
+        if title:
+            headings.append((token.map[0], int(token.tag[1:]), title))
+    return headings
+
+
+class CheckDocuments:
+    """一次同步比较私有。读取方不改写令牌、定义或位置，只保留本轮的两种语法视图。"""
+
+    def __init__(self) -> None:
+        self._parsed: dict[str, MarkdownDocument] = {}
+
+    def __call__(self, text: str) -> MarkdownDocument:
+        if text not in self._parsed:
+            self._parsed[text] = _CheckDocument(text)
+        return self._parsed[text]
+
+    def project(self, source: str, clean: str, output: str, revised: str) -> None:
+        # 比对用的第三份规范化文字不进入交付。逐份释放锚稿，避免四棵树同时驻留。
+        anchored = {key: self._parsed[key] for key in (source, output)
+                    if key in self._parsed}
+        self._parsed.clear()
+        for original, text in ((source, clean), (output, revised)):
+            if text in self._parsed or original not in anchored:
+                continue
+            doc = anchored.pop(original)
+            self._parsed[text] = (
+                doc if original == text else _CheckDocument(text, projection_of=doc)
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,11 +307,13 @@ def _shape(doc: MarkdownDocument) -> tuple[dict[int, str], dict[int, int]]:
     return shape, breaks
 
 
-def structure_changes(source: str, output: str) -> tuple[StructureChange, ...] | None:
+def structure_changes(
+    source: str, output: str, *, read: DocumentReader = MarkdownDocument,
+) -> tuple[StructureChange, ...] | None:
     """空元组沿用普通编辑检查。发生结构恢复时必须能逐块回溯，None 表示拒绝。"""
     if source == output:
         return ()
-    before, after = MarkdownDocument(source), MarkdownDocument(output)
+    before, after = read(source), read(output)
     shapes, breaks = _shape(before)
     proposed, remaining = _shape(after)
     # 普通说明改写和已核准的补缺可能增加文字或行数，不能据此推断发生了合行。
@@ -273,9 +337,11 @@ def structure_changes(source: str, output: str) -> tuple[StructureChange, ...] |
     return tuple(changes)
 
 
-def comparison_text(source: str, output: str) -> str | None:
+def comparison_text(
+    source: str, output: str, *, read: DocumentReader = MarkdownDocument,
+) -> str | None:
     """只在记录核验中还原已证明的表示差异，交付和隐私核验都不使用替代文本。"""
-    changes = structure_changes(source, output)
+    changes = structure_changes(source, output, read=read)
     if changes is None:
         return None
     if not changes:
