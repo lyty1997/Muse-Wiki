@@ -38,6 +38,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from decimal import Decimal
 from difflib import SequenceMatcher
+from itertools import combinations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -236,23 +237,20 @@ def line_conflict_observations(
 
 def _flag_path_candidates(files: list[SourceFile]) -> None:
     """近名只提示复核，不能按组大小或编辑距离合并。"""
-    for index, first in enumerate(files):
-        for second in files[index + 1:]:
-            if first.path == second.path:
-                continue
-            first_dir = first.path.rpartition("/")[0]
-            second_dir = second.path.rpartition("/")[0]
-            same_name_suffix = first.filename == second.filename and (
-                first_dir.endswith("/" + second_dir)
-                or second_dir.endswith("/" + first_dir)
-            )
-            near_name = first_dir == second_dir and (
-                _is_near_duplicate(first, second)
-                or _is_near_duplicate(second, first)
-            )
-            if same_name_suffix or near_name:
-                _add_flag(first, "code.group.identity_unconfirmed")
-                _add_flag(second, "code.group.identity_unconfirmed")
+    for first, second in combinations(files, 2):
+        if first.path == second.path:
+            continue
+        first_dir = first.path.rpartition("/")[0]
+        second_dir = second.path.rpartition("/")[0]
+        same_name_suffix = first.filename == second.filename and (
+            first_dir.endswith("/" + second_dir)
+            or second_dir.endswith("/" + first_dir)
+        )
+        if same_name_suffix or (
+            first_dir == second_dir and _is_near_duplicate(first, second)
+        ):
+            _add_flag(first, "code.group.identity_unconfirmed")
+            _add_flag(second, "code.group.identity_unconfirmed")
 
 
 def _flag_cross_bucket_candidates(
@@ -437,27 +435,16 @@ def _orphan_matches_run(
 _NEAR_DUP_MAX_EDIT_DISTANCE = 2
 
 
-def _is_near_duplicate(big: SourceFile, small: SourceFile) -> bool:
-    """两个 SourceFile 是否近重复：filename 编辑距离 ≤ 2 或一方是另一方后缀。"""
-    big_name = big.filename.lower()
-    small_name = small.filename.lower()
-    if big_name.rpartition(".")[2] != small_name.rpartition(".")[2]:
+def _is_near_duplicate(first: SourceFile, second: SourceFile) -> bool:
+    """后缀须双向核对，同扩展名的编辑距离只需计算一次。"""
+    a, b = first.filename.lower(), second.filename.lower()
+    if a.rpartition(".")[2] != b.rpartition(".")[2]:
         return False
-    if big_name == small_name:
+    if a.endswith(b) or b.endswith(a):
         return True
-    # suffix 关系：``_decode_accelerator.cc`` 是 ``widget_video_decode_
-    # accelerator.cc`` 的真后缀（小组的 stem 长度 < 大组的 stem 长度）
-    if (
-        len(small_name) < len(big_name)
-        and big_name.endswith(small_name)
-    ):
-        return True
-    # 编辑距离 ≤ 2：page06873 ``acceleratorr.cc`` vs ``accelerator.cc``
-    if abs(len(big_name) - len(small_name)) <= _NEAR_DUP_MAX_EDIT_DISTANCE:
-        return _edit_distance_within(
-            big_name, small_name, _NEAR_DUP_MAX_EDIT_DISTANCE,
-        )
-    return False
+    if abs(len(a) - len(b)) > _NEAR_DUP_MAX_EDIT_DISTANCE:
+        return False
+    return _edit_distance_within(a, b, _NEAR_DUP_MAX_EDIT_DISTANCE)
 
 
 def _edit_distance_within(a: str, b: str, threshold: int) -> bool:
@@ -466,6 +453,11 @@ def _edit_distance_within(a: str, b: str, threshold: int) -> bool:
         return False
     if len(a) > len(b):
         a, b = b, a
+    # 相同前缀逐字匹配的代价为零，可以直接从首个不同的字符开始。
+    start = 0
+    while start < len(a) and a[start] == b[start]:
+        start += 1
+    a, b = a[start:], b[start:]
     prev = list(range(len(a) + 1))
     for j, cb in enumerate(b, 1):
         curr = [j] + [0] * len(a)

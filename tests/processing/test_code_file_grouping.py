@@ -17,8 +17,12 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
+from docrestore.output.code_renderer import render_code_files
 from docrestore.processing.code_assembly import CodeColumn, CodeLine
 from docrestore.processing.code_file_grouping import (
     PageColumn,
@@ -32,6 +36,8 @@ from docrestore.processing.ide_meta_extract import (
     extract_ide_metas,
 )
 from tests.processing.test_ide_meta_extract import _line, _make_layout_with_above
+from tests.recovery.bench import counts
+from tests.recovery.samples import columns as sample_columns
 
 
 def _meta(
@@ -93,6 +99,82 @@ def _pc(stem: str, col_idx: int, meta: IDEMeta, column: CodeColumn) -> PageColum
 
 
 # ---------- 单元测试 ----------
+
+_REVIEW = "code.group.identity_unconfirmed"
+
+
+def test_each_pair_needs_at_most_one_distance() -> None:
+    pages = sample_columns(40)
+    with counts() as work:
+        files = group_into_files(pages)
+    assert len(files) == len(pages)
+    assert {f.path: f.merged_text for f in files} == {
+        p.meta.path: p.column.code_text for p in pages
+    }
+    assert not any(_REVIEW in f.flags for f in files)
+    assert work["distance"] <= len(pages) * (len(pages) - 1) // 2
+
+
+@pytest.mark.parametrize(("a", "b", "review"), [
+    ("ab.cc", "long_ab.cc", True),
+    ("src/unit.cc", "src/UNIT.CC", True),
+    ("src/mode.cc", "src/modX.CC", True),
+    ("src/abcd.cc", "src/axyD.cc", True),
+    ("src/abcd.cc", "src/axydz.cc", False),
+    ("src/name.cc", "src/name.c", False),
+    ("src/a.cc", "other/src/a.cc", True),
+    ("src/a.cc", "other/zsrc/a.cc", False),
+    ("src/a.cc", "SRC/a.cc", False),
+    ("src/a.cc", "other/src/A.cc", False),
+    ("src/a.cc", "other/a.cc", False),
+    ("src/示例.cc", "src/示例一.cc", True),
+])
+def test_path_reviews_are_symmetric_without_merging(
+    a: str, b: str, *, review: bool,
+) -> None:
+    parts = [
+        _pc("shot", col, _meta(path.split("/")[-1], path),
+            _column((1, f"int v = {col};", 0), column_index=col))
+        for col, path in enumerate((a, b))
+    ]
+    for order in (parts, parts[::-1]):
+        with counts() as work:
+            files = group_into_files(order)
+        assert len(files) == 2
+        assert work["distance"] <= 1
+        assert all(f.flags.count(_REVIEW) == int(review) for f in files)
+        assert {f.path: (f.pages[0].column_index, f.merged_text) for f in files} == {
+            a: (0, "int v = 0;"), b: (1, "int v = 1;"),
+        }
+
+
+@pytest.mark.asyncio
+async def test_partial_directory_and_near_names_keep_their_own_files(
+    tmp_path: Path,
+) -> None:
+    paths = ["app/src/read.cc", "src/read.cc", "app/src/reader.cc"]
+    pages = []
+    for i, path in enumerate(paths):
+        meta = _meta(path.split("/")[-1], path, confidence=0.3 if i == 1 else 0.99)
+        col = i % 2
+        meta.column_index = col
+        pages.append(_pc(
+            f"shot{i // 2}", col, meta,
+            _column((1, f"int v = {i};", 0), column_index=col),
+        ))
+    for name, order in (("forward", pages), ("reverse", pages[::-1])):
+        output = await render_code_files(group_into_files(order), tmp_path / name)
+        entries = json.loads(output.index_path.read_bytes())
+        assert sorted(row["path"] for row in entries) == sorted(paths)
+        for row in entries:
+            i = paths.index(row["path"])
+            assert row["source_pages"] == [f"shot{i // 2}.col{i % 2}"]
+            assert row["quality"]["severity"] == "warn"
+            assert _REVIEW in row["quality"]["risk_codes"]
+            assert (output.files_dir / row["path"]).read_bytes() == (
+                f"int v = {i};\n".encode()
+            )
+
 
 @pytest.mark.parametrize(("first", "second"), [
     ("Client.ts", "Client.ts"[1:]), ("App.tsx", "App.ts"),
