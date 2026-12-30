@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """批内归属查找。索引只排除确实不相交的规范路径，交叠仍由任务管理器判定。"""
 

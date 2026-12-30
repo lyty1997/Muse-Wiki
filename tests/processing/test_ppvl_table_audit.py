@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """前置文字与 VL 表格列位分歧：正例、反例及画布偏移。"""
 

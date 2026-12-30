@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 -->
 
 # 可复现 WSL rootfs 与内部 artifact 契约
@@ -142,7 +142,7 @@ UID/GID 冲突门不得因此放宽：
       "sha256": "64-lowercase-hex",
       "source": "docrestore-runtime-prefix",
       "version": "1.0.0",
-      "license": "Apache-2.0"
+      "license": "AGPL-3.0-or-later"
     }
   ],
   "components": [

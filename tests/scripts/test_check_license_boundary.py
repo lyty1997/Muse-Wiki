@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """开源许可证、上游来源与品牌资产门禁测试。"""
 
@@ -53,7 +53,7 @@ def test_license_class_distinguishes_project_and_public_derived_additions() -> N
 
     assert checker.license_class(
         checker.Change(status="A", path="scripts/check_license_boundary.py"),
-    ) == "apache"
+    ) == "agpl"
     assert checker.license_class(
         checker.Change(
             status="A",
@@ -104,7 +104,7 @@ def test_license_class_routes_notices_and_binary_assets_explicitly() -> None:
     ) == "apache-derived"
     assert checker.license_class(
         checker.Change(status="A", path="frontend/public/other.png"),
-    ) == "apache"
+    ) == "agpl"
 
 
 @pytest.mark.parametrize("path", [
@@ -120,18 +120,20 @@ def test_local_data_stays_out_of_git_even_after_force_add(path: str) -> None:
         ]
     assert checker.check_changed_paths([checker.Change("D", path)]) == []
     nearby = checker.Change("A", "tests/ocr/fixtures_test.py")
-    assert checker.license_class(nearby) == "apache"
+    assert checker.license_class(nearby) == "agpl"
 
 
-def test_changed_project_files_require_apache_and_derived_notice(
+def test_changed_project_files_require_agpl_and_derived_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     checker = _load_checker()
     monkeypatch.setattr(checker, "ROOT", tmp_path)
     (tmp_path / "OPEN_SOURCE_PROVENANCE.md").write_text("")
-    (tmp_path / "added.py").write_text("# SPDX-License-Identifier: Apache-2.0\n")
+    marker = "# SPDX-License-Identifier: AGPL-3.0-or-later\n"
+    (tmp_path / "added.py").write_text(marker)
     (tmp_path / "derived.py").write_text(
-        "# SPDX-License-Identifier: Apache-2.0\n"
+        "# SPDX-License-Identifier: AGPL-3.0-or-later\n"
+        "# Original portions remain under Apache-2.0.\n"
         "# DocRestore Pro modified this file after 2026-07-03.\n",
     )
     changes = [
@@ -141,15 +143,28 @@ def test_changed_project_files_require_apache_and_derived_notice(
     assert checker.check_changed_paths(changes) == []
 
     (tmp_path / "added.py").write_text(
-        "# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Old\n",
+        marker + "# SPDX-License-Identifier: Apache-2.0\n",
     )
-    (tmp_path / "derived.py").write_text("# SPDX-License-Identifier: Apache-2.0\n")
+    (tmp_path / "derived.py").write_text(marker)
     errors = checker.check_changed_paths(changes)
-    assert any("added.py: first-party change must use Apache-2.0" in e for e in errors)
+    assert "added.py: first-party change must use AGPL-3.0-or-later" in errors
+    assert "derived.py: missing original Apache-2.0 notice" in errors
     assert any(
         "derived.py: missing public-baseline modification notice" in error
         for error in errors
     )
+
+
+@pytest.mark.parametrize("identifier", ["Apache-2.0", "AGPL-3.0-only", ""])
+def test_missing_or_incorrect_license_version_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identifier: str,
+) -> None:
+    checker = _load_checker()
+    monkeypatch.setattr(checker, "ROOT", tmp_path)
+    (tmp_path / "OPEN_SOURCE_PROVENANCE.md").write_text("")
+    (tmp_path / "added.py").write_text(f"# SPDX-License-Identifier: {identifier}\n")
+    errors = checker.check_changed_paths([checker.Change("A", "added.py")])
+    assert errors == ["added.py: first-party change must use AGPL-3.0-or-later"]
 
 
 def test_brand_binary_assets_accept_exact_regular_png(

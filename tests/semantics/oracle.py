@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """独立的前端语法树通过本地管道返回预期。异常、缺依赖和超时均阻断验收。"""
 

@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
@@ -381,8 +381,13 @@ docrestore/
 
 ## 许可状态 / License status
 
-DocRestore Pro 的首方代码和文档采用 [Apache License 2.0](LICENSE)，与原 DocRestore 一致。
-上游代码的版权、来源和修改记录见 [开源来源记录](OPEN_SOURCE_PROVENANCE.md)。
+Muse-Wiki 首方代码和文档采用 [GNU Affero General Public License](LICENSE)
+第 3 版或任一后续版本（`AGPL-3.0-or-later`）。原 DocRestore 与此前按
+[Apache License 2.0](LICENSES/Apache-2.0.txt) 授权的内容保留原有权利，
+详见[开源来源记录](OPEN_SOURCE_PROVENANCE.md)。
+
+修改后通过网络提供交互服务时，请按第 13 条向所有远程交互用户显著提供免费获取
+该版本对应源代码的途径。部署前核对实际版本，包括本地修改和构建脚本。
 
 第三方依赖、模型权重、字体、品牌素材和样本各自的权属与许可见
 [第三方声明](THIRD_PARTY_NOTICES.md)。源码许可变更不替代对这些素材和实际发行物的核对。

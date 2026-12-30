@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """base fragment 与 Paddle runtime prefix provenance 合并回归。"""
 
@@ -320,9 +320,9 @@ def test_combines_exact_base_and_prefix_provenance(
     }
     assert set(prefix_files) == actual
     project_profile = prefix_files["share/docrestore/paddle-runtime.json"]
-    assert project_profile["license"] == "Apache-2.0"
+    assert project_profile["license"] == "AGPL-3.0-or-later"
     project_manifest = prefix_files["share/docrestore/runtime-manifest.json"]
-    assert project_manifest["license"] == "Apache-2.0"
+    assert project_manifest["license"] == "AGPL-3.0-or-later"
     distribution_file = prefix_files[
         "runtime/control/lib/python3.12/site-packages/example.py"
     ]

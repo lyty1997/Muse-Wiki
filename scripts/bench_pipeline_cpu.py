@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """用合成页回放文档处理，不加载模型、不访问外部服务。用 python -m scripts.bench_pipeline_cpu 运行。"""
 

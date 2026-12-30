@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
@@ -28,7 +28,8 @@ DocRestore Pro modified this file after 2026-07-03.
 - 用户确认录入前不得建立 Source、索引或 embedding；问答须定位来源证据，实验数值、单位和样品标识
   不得静默猜测。原图、暂存产物、索引与 embedding 均按用户内容保护；不读取、打印或写入密钥，
   真实用户内容仅按授权处理。
-- 本仓首方代码和文档使用 Apache-2.0，公开前身基线为 `19ca6b1`，不得自动同步其他仓库。
+- 本仓首方代码和文档使用 AGPL-3.0-or-later。公开前身基线为 `19ca6b1`，
+  清理后的本仓对照为 `e81d31b`。保留此前 Apache-2.0 授权，不得自动同步其他仓库。
   修改公开基线文件时保留原版权、许可和显著修改声明。第三方组件、模型、用户内容与权属待核实的素材
   按各自来源处理；许可或发行改动前读 [许可与历史边界](docs/zh/commercial-boundary.md)。
 

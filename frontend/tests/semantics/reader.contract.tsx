@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 /** 由 python -m tests.semantics 提供实际工作台响应。只替换传输与对象 URL。 */
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";

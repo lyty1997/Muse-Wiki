@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """有界私有缓存轨迹、固定回放和跨文稿隔离。仅使用合成输入及受控传输。"""
 

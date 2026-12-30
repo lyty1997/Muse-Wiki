@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """按 Markdown 提供的 HTML 节点追踪隐藏子树，坐标始终对齐输入。"""
 

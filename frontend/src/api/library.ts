@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
 /** 资料库工作台只走认证请求。预览和文件不经查询串传递凭据。 */

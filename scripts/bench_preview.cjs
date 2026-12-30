@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 // #285 生产构建的分册对照。只监听回环，静态文件来自本地构建，所有 API 都是合成数据。
 "use strict";

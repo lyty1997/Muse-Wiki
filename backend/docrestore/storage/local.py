@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """``Storage`` 的本地文件系统实现 —— **现行为封装，不是重写**（#9 / Pro P0.1）。
 

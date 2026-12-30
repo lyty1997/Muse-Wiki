@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """用独立编码的 MP 索引标明 JPEG 主图和附图的用途，不依赖识别结果。"""
 

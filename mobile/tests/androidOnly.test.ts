@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {
   existsSync,
@@ -17,7 +17,7 @@ const mobileRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const packageSchema = z.object({
   private: z.literal(true),
-  license: z.literal('Apache-2.0'),
+  license: z.literal('AGPL-3.0-or-later'),
   scripts: z.record(z.string(), z.string()),
 });
 

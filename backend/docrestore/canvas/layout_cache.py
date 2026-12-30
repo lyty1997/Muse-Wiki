@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """普通照片仅重用上一轮已核验的 PP 读数。目录和文件名均由本轮决定。"""
 

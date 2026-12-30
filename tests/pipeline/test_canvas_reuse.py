@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """按调用次序核对画布前置、VL 缓存、交付和下一轮读取，不启动推理服务。"""
 

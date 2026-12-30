@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
 /** 分阶段在全新的 Chrome 会话中执行。测试身份只来自 Python 父进程的匿名管道。 */

@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """构造离线安装用的最小 wheel 和模型目录，共用只读字节，按测试独立落盘。"""
 

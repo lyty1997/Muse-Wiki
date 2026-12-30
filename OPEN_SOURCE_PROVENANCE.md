@@ -1,7 +1,7 @@
 # DocRestore Pro open-source provenance
 
 > Status: source-boundary record. First-party code and documentation use
-> Apache-2.0 as of 2026-12-02. This is not a complete third-party notice
+> AGPL-3.0-or-later as of 2026-12-30. This is not a complete third-party notice
 > or an audit of an installation package.
 
 ## Public DocRestore baseline
@@ -35,10 +35,13 @@ The pre-migration audit snapshot was private commit
 100%-similarity path renames; 316 public-baseline paths were otherwise
 unchanged.
 
-The holder chose Apache-2.0 for first-party code and documentation on
-2026-12-02. Public-baseline files retain their original copyright and
-license notices, and modified files retain a prominent modification notice.
-The exact original content is reproducible from the public baseline commit.
+The holder adopted Apache-2.0 for first-party code and documentation on
+2026-12-02. The 2026-12-30 revision and subsequent first-party work are
+licensed under [GNU AGPL version 3 or later](LICENSE). The SPDX identifier
+`AGPL-3.0-or-later` describes the current work as a whole. Files unchanged
+from the public baseline retain their original terms. Derived files preserve
+the Apache notices, attribution and a prominent statement of modification.
+Original portions and earlier Apache grants remain under Apache-2.0.
 Third-party files and materials with unresolved rights retain their own
 terms and records. JSON, images, and other formats that cannot safely carry
 comments are recorded below or in an artifact-specific notice.

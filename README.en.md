@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
@@ -337,10 +337,17 @@ docrestore/
 
 ## License
 
-DocRestore Pro first-party code and documentation use the
-[Apache License 2.0](LICENSE), the same license as the original DocRestore.
-See [open-source provenance](OPEN_SOURCE_PROVENANCE.md) for upstream
-copyright and modification records.
+Muse-Wiki first-party code and documentation are licensed under the
+[GNU Affero General Public License](LICENSE), version 3 or any later version
+(`AGPL-3.0-or-later`). Prior grants under the
+[Apache License 2.0](LICENSES/Apache-2.0.txt) remain in effect. See
+[open-source provenance](OPEN_SOURCE_PROVENANCE.md) for the original
+DocRestore notices and modification records.
+
+If you modify the program and allow remote interaction over a network,
+prominently offer all such users access to the Corresponding Source of
+your running version at no charge, as required by section 13. Include your
+local changes and the relevant build scripts.
 
 Third-party dependencies, model weights, fonts, brand assets and samples
 retain their own ownership and license terms. See

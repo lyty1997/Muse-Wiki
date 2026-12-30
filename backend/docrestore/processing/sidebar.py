@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """从同页版面与正文的精确对应中清除屏幕导航。原始 OCR 和坐标保留供核对。"""
 

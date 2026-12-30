@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """同一组合在独立解释器、同进程正逆序和五线程重叠时，按预标读数和图片字节回读。"""
 

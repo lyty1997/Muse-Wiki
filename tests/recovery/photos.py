@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """生成 #285 本机计时用两页照片、同像素主图的 MPO 和一页图像 PDF。"""
 

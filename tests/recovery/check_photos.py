@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """独立回读合成照片的冷暖运行。仅接受同一输入及同一配置下未改写的交付目录。"""
 

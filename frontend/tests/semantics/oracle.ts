@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 /** 独立解析对照。仅消费合成用例，不导入阅读器或后端的规则。 */
 import { createInterface } from "node:readline";
