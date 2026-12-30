@@ -38,7 +38,7 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -56,6 +56,8 @@ class GPUInfo(BaseModel):
     # 查询瞬刻可用显存，MiB；pynvml / nvidia-smi 回退路径都会填
     memory_free_mb: int | None = None
     compute_capability: str | None = None  # 形如 "8.9"；拿不到留空
+    # 只用于服务进程内核对设备重排，不能扩展 API 或序列化到配置。
+    _pci: str | None = PrivateAttr(default=None)
 
 
 _cache_lock = threading.Lock()
@@ -198,6 +200,12 @@ def _probe_pynvml() -> list[GPUInfo] | None:
                     compute_capability=cc,
                 ),
             )
+            with contextlib.suppress(Exception):
+                address = pynvml.nvmlDeviceGetPciInfo(handle).busId
+                if isinstance(address, bytes):
+                    address = address.decode("ascii")
+                if isinstance(address, str) and address:
+                    gpus[-1]._pci = address.lower()
         return gpus
     finally:
         with contextlib.suppress(Exception):
@@ -215,7 +223,7 @@ def _probe_nvidia_smi() -> list[GPUInfo] | None:
 
     argv = [
         nvidia_smi,
-        "--query-gpu=index,name,memory.total,memory.free,compute_cap",
+        "--query-gpu=index,name,memory.total,memory.free,compute_cap,pci.bus_id",
         "--format=csv,noheader,nounits",
     ]
     try:
@@ -262,4 +270,6 @@ def _probe_nvidia_smi() -> list[GPUInfo] | None:
                 compute_capability=cc or None,
             ),
         )
+        if len(fields) > 5 and fields[5]:
+            gpus[-1]._pci = fields[5].lower()
     return gpus

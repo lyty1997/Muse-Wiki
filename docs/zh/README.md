@@ -185,6 +185,7 @@ docs/zh/
 - [文档语义与跨模块验收](document-semantics.md) - 整篇解析、原文定位与 #269 验收边界
 - [功能与性能回归治理](recovery-285.md) - #285 的对照样本、原生依赖与停止条件
 - [照片处理与跨册调度](pipeline-scheduling.md) - #298 的资源约束、工作量和性能判据
+- [阶段需求与资源判定](backend/scheduling-resources.md) - 任务约束、执行器绑定和实测峰值
 - [#150 来源归并验收](issue-150-acceptance.md) - 按样本和模式核对来源、修复、评测及放行
 - [LLM 层](backend/llm.md) - 精修接口与 prompt
 - [PII 脱敏层](backend/privacy.md) - PII 检测与脱敏总览

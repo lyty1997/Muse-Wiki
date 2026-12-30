@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,6 +29,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Iterable, Sequence
+
+from docrestore.pipeline import resources
 
 
 class PipelineScheduler:
@@ -40,3 +51,14 @@ class PipelineScheduler:
     def llm_semaphore(self) -> asyncio.Semaphore:
         """LLM API 全局并发限流信号量（所有 pipeline 共享）。"""
         return self._llm_semaphore
+
+    @staticmethod
+    def feasible(
+        hardware: resources.Snapshot, candidates: Iterable[resources.Plan], *,
+        required: Sequence[resources.Request], max_age_ns: int,
+    ) -> resources.Options:
+        """只核对已授权、能实际执行和回读的计划；决定次序和装卸另有所有者。"""
+        return resources.options(
+            hardware, candidates, required=required, now_ns=time.monotonic_ns(),
+            max_age_ns=max_age_ns,
+        )

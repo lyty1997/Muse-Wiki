@@ -99,6 +99,7 @@ backend/docrestore/
 | 托管本地 LLM L1 详细设计（目标） | [../managed-local-llm-design.md](../managed-local-llm-design.md) | registry、事务、sandbox、API、任务身份和停机切换；尚未实现 |
 | PII 脱敏 | [privacy.md](privacy.md) | `PIIGuard.redact_for_cloud()`, `PIIGuard.detect_entities()`, `PIIRedactor.redact_snippet()` |
 | Pipeline 编排 | [pipeline.md](pipeline.md) | `Pipeline.process_many()`, `TaskManager` |
+| 阶段需求与资源判定 | [scheduling-resources.md](scheduling-resources.md) | `PipelineScheduler.feasible()` |
 | API 层 | [api.md](api.md) | REST + WebSocket + 上传 + 鉴权 |
 | Storage 抽象 | [storage.md](storage.md) | `Storage` Protocol、`LocalFileSystemStorage`（#9 / Pro P0.1） |
 | ProcessSupervisor 抽象 | [process-supervisor.md](process-supervisor.md) | `ProcessSupervisor` Protocol、`PosixProcessSupervisor`（#11 / Pro P0.3） |

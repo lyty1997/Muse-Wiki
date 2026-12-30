@@ -365,6 +365,9 @@ docrestore/
 - 代码 refine 模式对大 SourceFile 按行数/字符数自动切块，单个 chunk 失败只回退该 chunk；rewrite 模式不自动切块
 
 ### 5.4 并发模型
+
+- [资源判定](backend/scheduling-resources.md)在原有设备选择基础上核对本轮实际阶段、执行器和峰值。
+  能力枚举不改变运行状态。设备未知、授权不符和临时资源不足分别处理。
 - GPU 串行（`asyncio.Lock` 保护 OCR 调用 + 引擎切换）
 - `EngineManager.switch_lock` 防止并发切换，等待当前 OCR 操作释放 `gpu_lock` 后再切换引擎
 - 无组级并发（单任务独占 GPU）；任务级并发由 TaskManager 控制

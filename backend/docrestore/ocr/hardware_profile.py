@@ -19,6 +19,8 @@ from docrestore.pipeline.config import OCRConfig
 
 logger = logging.getLogger(__name__)
 
+CANVAS_GPU_MIN_MIB = 4096
+
 OCRAccelerationProfile = Literal[
     "auto",
     "manual",
@@ -69,7 +71,7 @@ def canvas_device(requested: str, ocr: OCRConfig) -> tuple[str, str]:
     gpu = next((g for g in current_gpus() if g.index == index), None)
     photo_timing.point(
         "admission", free_mib=None if gpu is None else gpu.memory_free_mb,
-        threshold_mib=4096, reserve_mib=None,
+        threshold_mib=CANVAS_GPU_MIN_MIB, reserve_mib=None,
         configured_margin=ocr.gpu_memory_safety_margin_mib,
     )
     if gpu is None:
@@ -81,7 +83,7 @@ def canvas_device(requested: str, ocr: OCRConfig) -> tuple[str, str]:
     elif gpu.memory_free_mb is None:
         reason = "memory_unknown"
     # 实测两页 PP 峰值增量约 2.8 GiB，给保护模型和较大画布预留余量。
-    elif gpu.memory_free_mb < 4096:
+    elif gpu.memory_free_mb < CANVAS_GPU_MIN_MIB:
         reason = "memory_low"
     else:
         return f"gpu:{index}", "auto_gpu" if auto else "explicit_gpu"

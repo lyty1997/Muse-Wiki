@@ -80,6 +80,7 @@ DocRestore 不运营中继，后续远程接入只使用用户自管基础设施
   [文档语义与跨模块验收](zh/document-semantics.md)约定整篇语法、可见性、图文归属与停止条件。
   [功能与性能回归治理](zh/recovery-285.md)记录 #285 的对照样本、验收口径和放行条件。
   [照片处理与跨册调度](zh/pipeline-scheduling.md)约定 #298 的资源边界与同机验收。
+  [资源判定](zh/backend/scheduling-resources.md)说明阶段需求、设备归属和执行证据。
 - 当前实现文档以 `docs/zh/` 为主；开发前优先查看 `architecture.md` 和对应模块文档。
 - `docs/zh/personal-library-product.md` 定义已确认的目标产品与路线，不代表其中能力已经实现。
 - `docs/zh/mobile-connectivity.md` 定义局域网配对/传输安全及未来用户自管远程接入边界。
