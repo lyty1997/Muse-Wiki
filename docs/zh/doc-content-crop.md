@@ -24,7 +24,8 @@ DocRestore Pro modified this file after 2026-07-03.
 待复核时任务结果与质量报告指出线索数量。开启脱敏时，原图快照、PP/VL 证据、未脱敏证据报告
 仅在本机私有工作目录用于核验，对外发布的质量摘要仅附统计。
 
-服务端通过 `CanvasOCRConfig` 配置前置设备、时限和局部纠错。常规任务使用 CPU 跑前置。
+服务端通过 `CanvasOCRConfig` 配置前置设备、时限和局部纠错。默认按任务的硬件档位、
+共享锁和可用显存[自动选择前置设备](backend/ocr.md#画布前置设备)。
 未脱敏任务的详细报告位于
 任务输出的 `.ppvl_runs/<运行编号>/review/00_阅读报告.md`，路径和统计写入 `.quality_report.json`
 的 `ppvl.audit` 项。报告及前置证据含原文与照片，须与原始用户资料一样保护。当前前端能看到待复核
@@ -55,8 +56,7 @@ DocRestore Pro modified this file after 2026-07-03.
 两小时内有新页完成就继续等待；后续成稿核验仍使用独立的运行时限。脱敏任务的进度文件只含计数，
 位于私有工作区。
 
-服务端默认按[设备与显存](backend/ocr.md#画布前置设备)自动选择前置设备。
-清单保留选择原因 `device_reason`。实际工作进程的 `device` 是进程内设备编号，
+前置清单保留选择原因 `device_reason`。实际工作进程的 `device` 是进程内设备编号，
 使用 GPU 时结合 `cuda_visible_devices` 查物理卡。比较 CPU 和 GPU 时同时比对画布、框、
 文字行、裁图、最终报告和成稿，核对置信度变化是否跨越处理阈值。切换设备后重新核验缓存。
 

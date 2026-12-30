@@ -453,7 +453,9 @@ DOCRESTORE_OCR_ACCELERATION_PROFILE=cpu_structure DOCRESTORE_OCR_CPU_THREADS=16 
 DOCRESTORE_OCR_ACCELERATION_PROFILE=gpu_server bash scripts/start.sh backend
 ```
 
-普通文档照片要求可用的 PaddleOCR-VL，前置 PP 默认使用 CPU。当前 VL 服务依赖 CUDA。
+普通文档照片要求可用的 PaddleOCR-VL，当前 VL 服务依赖 CUDA。服务端默认
+[自动选择画布前置设备](backend/ocr.md#画布前置设备)。在 GPU 档位下，前置 PP
+拿到共享锁后还会核对目标卡与空闲显存。独立离线命令 `run_canvas_ocr.py` 默认使用 CPU 前置。
 仅支持 basic 或 structure 的配置可用于相应的代码或 PDF 任务，无法单独完成照片成稿核验。
 
 文档照片须关闭 `ocr.paddle_use_doc_unwarping` 和 VL 二次裁图，以便将版面证据绑定到同一底图。
