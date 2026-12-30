@@ -26,39 +26,55 @@ _LOCAL_BREAK = re.compile(r"[_.+-]")
 _DOMAIN = re.compile(r"@[\w-]++(?:\.[\w-]++)++(?<=[a-zA-Z])", re.ASCII)
 _TEXT = {"text", "text_special"}
 _BREAK = re.compile(r"[ \t\\]*(?:\r\n?|\n)[ \t]*")
-_TRAIL = "!\"&'),.*:;<?]_~"
-_STOP = re.compile(r"[\s<]|\]\(")
+# JS 空白相对 Python 排除四个分隔控制符和 NEL，包含 BOM。
+_STOP = re.compile(r"[^\S\x1c-\x1f\x85]|[<\ufeff]|\](?=[(\[])")
+_TRAIL = "!\"'),.*:;?]_~"
 _HOST = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _raw_end(text: str, start: int) -> int:
+    """从终点回扫一次完整尾串，避免每个标点向前试读整个剩余路径。"""
+    stop = _STOP.search(text, start)
+    limit = end = stop.start() if stop else len(text)
+    while end > start and text[end - 1] in _TRAIL:
+        end -= 1
+        if text[end] == ";":
+            # 只要求 &、至少一个 ASCII 字母和分号。裸 & 和数字实体仍在路径内。
+            i = end
+            while i > start and text[i - 1].isascii() and text[i - 1].isalpha():
+                i -= 1
+            if start < i < end and text[i - 1] == "&":
+                end = i - 1
+    # 原文路径从左到右接受配对的右括号，遇到首个普通尾标即停止。
+    pairs = text.count("(", start, end) - text.count(")", start, end)
+    while pairs > 0 and end < limit and text[end] == ")":
+        end += 1
+        pairs -= 1
+    return end
 
 
 def _web_end(text: str, match: re.Match[str]) -> int | None:
     """字符分类与 GFM 的 www 和协议前缀分开判断。"""
     pos = match.end()
+    if pos == len(text):
+        return None
     www = match[0][0] in "wW"
     if www and match.start():
         prev = text[match.start() - 1]
         if prev not in " \t\r\n(*_[]~":
             return None
-    if not www and (pos == len(text) or text[pos].isspace()
-                    or category(text[pos])[0] in "CPS"):
+    if not www and (ord(text[pos]) < 32 or text[pos] == "\x7f" or gfm_edge(text[pos])):
         return None
-    stop = _STOP.search(text, pos)
-    end = stop.start() if stop else len(text)
-    value = text[match.start():end].rstrip(_TRAIL)
-    # 路径中已经配对的右括号属于地址。
-    paired = min(value.count("(") - value.count(")"), end - match.start() - len(value))
-    while paired > 0 and text[match.start() + len(value)] == ")":
-        value += ")"
-        paired -= 1
-    start = 0 if www else len(match[0])
-    domain = value[start:]
+    start = match.start() if www else pos
+    end = _raw_end(text, start)
+    domain = text[start:end]
     for i, char in enumerate(domain):
-        if char not in "-._" and category(char)[0] in "PS":
+        if char not in "-._" and gfm_edge(char):
             domain = domain[:i]
             break
-    if not domain or any("_" in label for label in domain.split(".")[-2:]):
+    if not domain or any("_" in label for label in domain.rsplit(".", 2)[-2:]):
         return None
-    return match.start() + len(value)
+    return end
 
 
 def web_link(state: StateInline) -> bool:
@@ -119,7 +135,16 @@ def _decoded_end(text: str, match: re.Match[str]) -> int | None:
     end = host.end()
     while end < len(text) and text[end] not in " \t\r\n":
         end += 1
-    return match.start() + len(text[match.start():end].rstrip("!\"&'),.:;<>?]}"))
+    value = text[start:end].rstrip("!\"&'),.:;<>?]}")
+    if not value:
+        return None
+    # 二次转换会连同右括号之前的尾标一起收回，与原文分词的判定不同。
+    last = start + len(value)
+    pairs = value.count("(") - value.count(")")
+    while pairs > 0 and (close := text.find(")", last, end)) >= 0:
+        last = close + 1
+        pairs -= 1
+    return last
 
 
 def _emails(text: str, start: int, stop: int) -> Iterator[tuple[int, int, str]]:

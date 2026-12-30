@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
 # SPDX-License-Identifier: Apache-2.0
 
-"""固定种子的四族语义生成。输入维度受设计约束，失败时由 Hypothesis 缩减。"""
+"""固定种子的语义生成。输入维度受设计约束，失败时由 Hypothesis 缩减。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import TypeVar
 from hypothesis import Phase, given, seed, settings, strategies as st
 
 from docrestore.output.exporters.html_table import parse_tables
-from docrestore.output.markdown_refs import ReadingDocument
+from docrestore.output.markdown_refs import _PARSER, ReadingDocument
 from docrestore.processing.table_dedup import table_signature_counts
 from tests.library.test_reading import parse
 
@@ -137,17 +137,44 @@ def _address(draw: st.DrawFn) -> Address:
     return Address((*parts, at, *domain, dot, *tail))
 
 
-_LINK = st.tuples(
-    _FORMAT, st.one_of(_address(), st.sampled_from(_LINKS)),
-    st.sampled_from(("", "> ", "- ", "## ")),
-    st.booleans(), st.booleans(), st.booleans(),
-    st.sampled_from(("span", "del", "strong", "button")),
-)
+@st.composite
+def _web_address(draw: st.DrawFn) -> str:
+    """分别生成协议、标签及尾串。以锁定的独立树决定原文或解码阶段是否接受。"""
+    prefix = draw(st.sampled_from((
+        "https://", "http://", "www.", "https&#58;//", r"https\://", "www&#46;",
+    )))
+    segment = st.sampled_from((
+        "lab", "org", "a_b", "🧪", "lab🧪_b", "例", "a-", "a÷_b", "x_", "",
+    ))
+    host = ".".join(draw(st.lists(segment, min_size=1, max_size=3)))
+    path = draw(st.sampled_from(("", "_", "._", "/(x", "/?x=1", "/((a.)")))
+    parts = st.sampled_from((
+        "&", "&amp;", "&#38;", "&abc;", "&a1;", "_", "!", ".", ")", "][tag]", "](u)",
+        "\u3000余", "\ufeff余", "?", "~",
+    ))
+    return prefix + host + path + "".join(draw(st.lists(parts, max_size=3)))
 
 
-def link(
-    checks: Checks, item: tuple[Format, str | Address, str, bool, bool, bool, str],
-) -> None:
+_LinkCase = tuple[Format, str | Address, str, bool, bool, bool, str]
+
+
+def _links(value: st.SearchStrategy[str | Address]) -> st.SearchStrategy[_LinkCase]:
+    return st.tuples(
+        _FORMAT, value, st.sampled_from(("", "> ", "- ", "## ")),
+        st.booleans(), st.booleans(), st.booleans(),
+        st.sampled_from(("span", "del", "strong", "button")),
+    )
+
+
+_LINK = _links(st.one_of(_address(), st.sampled_from(_LINKS)))
+_WEB = _links(_web_address())
+
+
+def web(checks: Checks, item: _LinkCase) -> None:
+    link(checks, item, check_web=True)
+
+
+def link(checks: Checks, item: _LinkCase, *, check_web: bool = False) -> None:
     fmt, value, prefix, split, same, html, scope = item
     token = value.raw if isinstance(value, Address) else value
     path = "images/a.png" if same else "images/b.png"
@@ -166,6 +193,16 @@ def link(
     assert one not in text
     assert (two in text) == (two in expected.text), (source, expected, text)
     assert three in text
+    if check_web:
+        # 只比较图位会漏掉错误截断的链接。样本中的链接只有一段网址文字。
+        actual = [
+            children[i + 1].content
+            for block in _PARSER.parse(source)
+            if (children := block.children)
+            for i, t in enumerate(children) if t.type == "link_open"
+        ]
+        assert actual == expected.links, (source, actual, expected.links)
+        checks.changes["网址成立" if actual else "网址未成立"] += 1
     if isinstance(value, Address):
         middle = expected.text.replace("\n", "").split("前", 1)[1].removesuffix(three)
         value.check(source, middle.removesuffix(" " + two), text)
@@ -317,3 +354,4 @@ def properties(oracle: Oracle, budget: int) -> None:
     _run(oracle, budget, 269_102, _LINK, link)
     _run(oracle, budget, 269_103, _CAPTION, caption)
     _run(oracle, budget, 269_104, _TABLE, table)
+    _run(oracle, budget, 269_106, _WEB, web)

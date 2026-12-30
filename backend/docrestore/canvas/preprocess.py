@@ -24,7 +24,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from docrestore.models import LayoutRegion, TextLine
-from docrestore.source_formats import PHOTO_SUFFIXES
+from docrestore.source_formats import PHOTO_SUFFIXES, validate_single_page_images
 from docrestore.pipeline.page_cache import page_cache_roots
 from docrestore.processing.preocr_experiment import (
     Image,
@@ -225,6 +225,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
             raise ValueError("所选输入图片不存在")
     if not images:
         raise ValueError("没有图片")
+    validate_single_page_images(images)
     policy = (
         CropPolicy.model_validate_json(args.crop_policy.read_bytes())
         if args.crop_policy
@@ -245,8 +246,6 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
     manifest: list[dict[str, Any]] = []
     runtime: dict[str, Any] = {}
     for path in images:
-        if path.suffix.lower() in {".tif", ".tiff"} and cv2.imcount(str(path)) > 1:
-            raise ValueError("单个 TIFF 含多页，请先拆为逐页图片以保留全部页面")
         raw = path.read_bytes()
         try:
             decoded = (
@@ -460,6 +459,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                         "outline_boxes": decision.outline_boxes,
                         "toolbar_boxes": decision.toolbar_boxes,
                         "header_boxes": decision.header_boxes,
+                        "interface_regions": decision.interface_regions,
                     }
                     if args.mode == "canvas-structure":
                         entry["layout_hypothesis"] = (
@@ -481,10 +481,22 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                                     *decision.outline_boxes,
                                 ],
                             )
+                            regions = {
+                                "pp_layout": data.layout,
+                                "guard_layout": data.guard_layout,
+                            }
                             threats = [
                                 item
                                 for item in conflicts
                                 if item.coverage is not None and item.coverage >= 0.50
+                                and not (
+                                    item.source in regions and item.index is not None
+                                    and (
+                                        regions[item.source][item.index].label,
+                                        item.bbox,
+                                    )
+                                    in decision.interface_regions
+                                )
                             ]
                             entry["crop_guard_conflicts"] = [
                                 asdict(item) for item in conflicts

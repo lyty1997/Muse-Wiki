@@ -3178,6 +3178,11 @@ class Pipeline:
         """注入引擎管理器（生产环境使用，支持按需切换）"""
         self._engine_manager = manager
 
+    def _check_handover(self) -> None:
+        """各模式都能回退原文，但只有本册独占的 OCR 交接已确认才允许交付。"""
+        if self.llama_swap is not None:
+            self.llama_swap.manager.raise_if_termination_failed()
+
     def set_refiner(self, refiner: LLMRefiner) -> None:
         """注入 LLM 精修器（允许外部传入 mock）"""
         self._refiner = refiner
@@ -4652,6 +4657,7 @@ class Pipeline:
         bodies = [_protect_reply_source(body) for body in bodies]
         # 单页保序组装 + 多页按文件序合并 document.md（复用 Renderer）；
         # bodies 为已重写 + 按页精修结果，render 直接拼装不再重复 rewrite。
+        self._check_handover()
         doc_path, memory_md = await _finish_before_cancel(render_ppt_document(
             ordered_pages, output_dir,
             output_config=self._config.output,
@@ -5362,6 +5368,7 @@ class Pipeline:
             renamed_pages = await asyncio.to_thread(
                 _check_code_metadata, sources, PIIGuard(pii_cfg), code_incomplete,
             )
+        self._check_handover()
         render_result = await _finish_before_cancel(render_code_files(
             sources, output_dir, enable_diagnostics=True, private=pii_cfg.enable,
         ))
@@ -6922,6 +6929,7 @@ class Pipeline:
             "render", 1, 1, "渲染输出...",
             message_key="progress.render",
         )
+        self._check_handover()
         with profiler.stage("render.write"):
             if local_document and pii_cfg.enable:
                 doc_path, final_md = await _finish_before_cancel(

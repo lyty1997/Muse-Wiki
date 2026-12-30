@@ -121,6 +121,50 @@ async def test_unconfirmed_worker_blocks_inference(
     assert swap.manager.engine is engine
 
 
+@pytest.mark.parametrize("aggregate", [False, True])
+async def test_release_failure_survives_cancellation_and_parallel_fallback(
+    setup_swap: tuple[Pipeline, LlamaSwap, AsyncMock], *, aggregate: bool,
+) -> None:
+    """验证请求和分册两个边界，避免只在成稿前检查而漏掉已被取消的分册。"""
+    _, swap, control = setup_swap
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def shutdown() -> None:
+        entered.set()
+        await release.wait()
+        raise ProcessTerminationError(42)
+
+    swap.manager._engine = MagicMock(shutdown=shutdown)
+
+    async def send() -> None:
+        async with swap.inference():
+            pytest.fail("未确认释放")
+
+    async def attempt() -> None:
+        if aggregate:
+            async with swap.document():
+                await asyncio.gather(send(), send(), return_exceptions=True)
+        else:
+            await send()
+
+    task = asyncio.create_task(attempt())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(ProcessTerminationError) as caught:
+            await task
+        assert caught.value.process_id == 42
+        assert [c.args[0] for c in control.await_args_list] == (
+            ["stop"] if aggregate else []
+        )
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_cancel_then_warmup(
     setup_swap: tuple[Pipeline, LlamaSwap, AsyncMock], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -16,8 +16,10 @@ import json
 import os
 import stat
 import tempfile
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Literal, Self
 
 from docrestore.source_formats import is_page_filename
@@ -159,6 +161,12 @@ def geometry_reference_path(output_dir: Path, page_filename: str) -> Path:
     return directory / f"{stem}.json"
 
 
+# 仅缓存本进程实际解码的尺寸。每次仍读取当前文件并核对摘要，路径和时间戳不作为身份。
+_DECODED_SIZES: OrderedDict[str, tuple[int, int]] = OrderedDict()
+_SIZE_LOCK = Lock()
+_SIZE_LIMIT = 512
+
+
 def _verify_image(
     path: Path,
     *,
@@ -186,11 +194,21 @@ def _verify_image(
         if not hmac.compare_digest(actual_sha256, expected_sha256):
             return False
 
+        with _SIZE_LOCK:
+            known = _DECODED_SIZES.get(actual_sha256)
+            if known is not None:
+                _DECODED_SIZES.move_to_end(actual_sha256)
+                return known == expected_size
+
         encoded = np.frombuffer(image_bytes, dtype=np.uint8)
         decoded = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
         if decoded is None:
             return False
         actual_size = (int(decoded.shape[1]), int(decoded.shape[0]))
+        with _SIZE_LOCK:
+            _DECODED_SIZES[actual_sha256] = actual_size
+            if len(_DECODED_SIZES) > _SIZE_LIMIT:
+                _DECODED_SIZES.popitem(last=False)
         return actual_size == expected_size
     except (OSError, ValueError, cv2.error):
         return False

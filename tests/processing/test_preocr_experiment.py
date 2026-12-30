@@ -24,6 +24,7 @@ from docrestore.processing.preocr_experiment import (
     detect_bright_quad,
     detect_navigation_boxes,
 )
+from tests.support.mpo_fixtures import FULL_HD, mpo_photo
 
 
 @pytest.fixture
@@ -93,6 +94,28 @@ def test_invalid_mask_box_raises_instead_of_altering_other_pixels() -> None:
     image = np.zeros((30, 30, 3), dtype=np.uint8)
     with pytest.raises(ValueError, match="候选文字框超出输入图"):
         blank_navigation_boxes(image, [(-1, 3, 20, 20)])
+
+
+def test_canvas_checks_only_selected_mpo_photos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docrestore.canvas import preprocess
+
+    source = tmp_path / "input"
+    source.mkdir()
+    photo = source / "page.jpg"
+    photo.write_bytes(mpo_photo(FULL_HD))
+    (source / "other.JPG").write_bytes(mpo_photo(FULL_HD, 0))
+    target = tmp_path / "canvas"
+    argv = ["preprocess.py", str(source), str(target), "--mode", "screen"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ValueError, match="MPO"):
+        preprocess.main()
+    assert not target.exists()
+    monkeypatch.setattr(sys, "argv", [*argv, "--include", photo.name])
+    preprocess.main()
+    page, = json.loads((target / "manifest.json").read_bytes())["pages"]
+    assert page["source_sha256"] == hashlib.sha256(photo.read_bytes()).hexdigest()
 
 
 def test_screen_cli_keeps_source_and_binds_candidate(

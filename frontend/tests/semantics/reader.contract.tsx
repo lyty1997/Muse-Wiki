@@ -34,6 +34,7 @@ const cases = z.array(sample).parse(__READING_RESPONSES__);
 const required = [
   "list", "table", "entity", "next", "footnote", "style", "active",
   "mail", "encoded", "boundary", "domain",
+  "bare", "named", "symbol", "invalid-symbol",
 ];
 const keys = new Set(cases.map((row) => row.key));
 if (keys.size !== cases.length || required.some((key) => !keys.has(key))) {

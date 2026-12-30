@@ -90,6 +90,13 @@ def samples() -> list[Sample]:
     invalid = start + "文a@a._b" + inside
     uses = (first, second, first)
     after = f"{prefix}{mail} {last}{INSIDE}"
+    address = "https://lab.org"
+    bare = start + address + "_&" + inside
+    named = address + "_&amp;"
+    # 原文分词把 _ 和实体留给后一个文字节点。整节点可精确回读，内部端点须标近似。
+    named_tail = f"_& {last}"
+    symbol = "https://🧪.example.org"
+    invalid_symbol = start + "https://lab🧪_b.org" + inside
     return [
         Sample("list", f"{prefix}<ul>{li}<li>{suffix}</ul>",
                (li,), (second, first, first), plain),
@@ -118,6 +125,15 @@ def samples() -> list[Sample]:
                approximate=(mail.split("@")[1],), original=((mail, encoded),)),
         Sample("boundary", prefix + no_retry + suffix, (no_retry,), uses, plain),
         Sample("domain", prefix + invalid + suffix, (invalid,), uses, plain),
+        Sample("bare", prefix + bare + suffix, (bare,), uses, plain),
+        Sample("named", prefix + start + named + inside + suffix, (start,), uses,
+               after.replace(mail, address + "_&"), after.replace(mail, named),
+               focus=(address, named_tail, last), approximate=(last,),
+               original=((named_tail, f"_&amp; {last}"),)),
+        Sample("symbol", prefix + start + symbol + inside + suffix, (start,), uses,
+               after.replace(mail, symbol), focus=(symbol, last)),
+        Sample("invalid-symbol", prefix + invalid_symbol + suffix,
+               (invalid_symbol,), uses, plain),
     ]
 
 

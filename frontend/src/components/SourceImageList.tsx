@@ -32,6 +32,7 @@ interface SourceImageListProps {
   readonly images: readonly SourceImageListItem[];
   readonly listClassName: string;
   readonly imageClassName: string;
+  readonly deferOffscreen?: boolean;
   readonly empty?: React.ReactNode;
   /** 光标块 bbox 高亮（仅命中页那张图叠矩形）；缺省不高亮。 */
   readonly highlight?: SourceImageHighlight | undefined;
@@ -54,7 +55,7 @@ export const SourceImageList = forwardRef<
   SourceImageListProps
 >(function SourceImageList(
   {
-    taskId, images, listClassName, imageClassName, empty, highlight,
+    taskId, images, listClassName, imageClassName, empty, highlight, deferOffscreen,
     processed = false, docDir, activePageKey, layoutPages, showOverlay = false,
   },
   scrollRef,
@@ -72,7 +73,8 @@ export const SourceImageList = forwardRef<
     <>
       <div ref={scrollRef} className={listClassName}>
         {images.length === 0 && empty}
-        {images.map((image) => {
+        {images.map((image, index) => {
+          const size = pageByKey.get(image.pageKey)?.image_size;
           const src = getSourceImageUrl(taskId, image.name);
           const activeClass =
             activePageKey === image.pageKey ? " active" : "";
@@ -97,6 +99,12 @@ export const SourceImageList = forwardRef<
                 // 重挂 <img>，清掉下面命令式写的 fellBack 标志；否则复用旧元素会带着
                 // 过期 fellBack='1'，新的处理图 URL 再次 404 时 onError 不回退 → 裂图。
                 key={displaySrc}
+                loading={deferOffscreen && index > 0 ? "lazy" : "eager"}
+                decoding={deferOffscreen ? "async" : "auto"}
+                // 图片下载前就给滚动锚点留出高度，避免全部挤进首屏而触发整册下载。
+                style={deferOffscreen ? {
+                  aspectRatio: size ? `auto ${String(size[0])} / ${String(size[1])}` : "auto 4 / 3",
+                } : undefined}
                 src={displaySrc}
                 alt={image.name}
                 title={image.name}

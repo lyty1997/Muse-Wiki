@@ -591,6 +591,7 @@ async function fetchOptionalLayout<T>(
   endpoint: string,
   schema: { parse: (data: unknown) => T },
   docDir?: string,
+  signal?: AbortSignal,
 ): Promise<T | undefined> {
   const query =
     docDir !== undefined && docDir !== ""
@@ -598,7 +599,7 @@ async function fetchOptionalLayout<T>(
       : "";
   const response = await fetch(
     `${API_BASE}/tasks/${taskId}/${endpoint}${query}`,
-    { headers: apiHeaders() },
+    { headers: apiHeaders(), ...(signal ? { signal } : {}) },
   );
   if (response.status === 404) {
     return undefined;
@@ -613,8 +614,9 @@ async function fetchOptionalLayout<T>(
 export function getTaskLayout(
   taskId: string,
   docDir?: string,
+  signal?: AbortSignal,
 ): Promise<LayoutPayload | undefined> {
-  return fetchOptionalLayout(taskId, "layout", LayoutPayloadSchema, docDir);
+  return fetchOptionalLayout(taskId, "layout", LayoutPayloadSchema, docDir, signal);
 }
 
 /**

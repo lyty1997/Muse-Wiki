@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """LLM provider 熔断器
 
 场景：provider 连续响应失败时，litellm 仍按 num_retries 盲目重试，多段并发下
@@ -24,7 +31,7 @@
 - **half_open**：只放行一个探测调用；成功 → closed + 重置冷却；
   失败 → 重回 open，冷却时长指数退避到 cool_down_max。
 
-每个 model 一个全局单例（`get_breaker(model)`）。
+模型和端点共同确定共享实例，准入窗口决定哪些结果仍属于本轮。
 """
 
 from __future__ import annotations
@@ -87,7 +94,7 @@ OpenListener = Callable[[str, float], None]
 
 
 class LLMCircuitBreaker:
-    """per-model 熔断器。"""
+    """同一模型和端点共享熔断器，调用方凭准入时取得的代次结算。"""
 
     def __init__(
         self,
@@ -104,6 +111,7 @@ class LLMCircuitBreaker:
         self._open_until: float = 0.0
         self._cool_down: float = self._config.cool_down_seconds
         self._probe_in_flight: bool = False
+        self._generation = 0
         self._listeners: list[OpenListener] = []
         self._lock = asyncio.Lock()
 
@@ -135,79 +143,63 @@ class LLMCircuitBreaker:
 
         return unsubscribe
 
-    async def before_call(self) -> None:
-        """调用前校验。
+    async def before_call(self, generation: int | None = None) -> int:
+        """准入并返回窗口代次。排队后凭原代次复核，窗口已变则重新竞争。
 
         - CLOSED：直接放行
         - OPEN：若冷却到期，翻转 HALF_OPEN 并放行一个探测；否则 fail-fast
         - HALF_OPEN：已有探测在途则 fail-fast；否则放行并标记 in_flight
         """
         async with self._lock:
-            now = self._clock()
             if self._state == CircuitState.CLOSED:
-                return
+                return self._generation
             if self._state == CircuitState.OPEN:
-                if now < self._open_until:
+                if self._clock() < self._open_until:
                     raise LLMCircuitOpenError(self._model, self._open_until)
                 # 冷却到期 → 进入半开
                 self._state = CircuitState.HALF_OPEN
-                self._probe_in_flight = True
                 logger.info(
                     "LLM circuit breaker → HALF_OPEN: model=%s",
                     self._model,
                 )
-                return
             # HALF_OPEN
-            if self._probe_in_flight:
+            if self._probe_in_flight and generation != self._generation:
                 raise LLMCircuitOpenError(self._model, self._open_until)
             self._probe_in_flight = True
+            return self._generation
 
-    async def on_success(self) -> None:
-        """调用成功回调。"""
+    async def after_call(self, generation: int, *, success: bool | None) -> None:
+        """只结算准入的窗口。未实际调用或被取消时，释放探测且不计成败。"""
         async with self._lock:
-            now = self._clock()
-            self._events.append((now, False))
-            self._evict_old(now)
+            # 旧请求可能比整轮冷却和下一次探测都晚。不能凭当前状态认领探测。
+            if generation != self._generation or self._state == CircuitState.OPEN:
+                return
             if self._state == CircuitState.HALF_OPEN:
-                # 探测成功：关闭熔断，重置冷却
-                self._state = CircuitState.CLOSED
                 self._probe_in_flight = False
+                if success is False:
+                    self._trip(self._clock())
+                    return
+                self._generation += 1
+                if success is None:
+                    return
+                self._state = CircuitState.CLOSED
                 self._cool_down = self._config.cool_down_seconds
                 self._open_until = 0.0
                 self._events.clear()
-                logger.info(
-                    "LLM circuit breaker → CLOSED: model=%s",
-                    self._model,
-                )
-
-    async def on_probe_aborted(self) -> None:
-        """探测调用被取消（CancelledError，既非成功也非失败）回调。
-
-        清除 HALF_OPEN 的 ``_probe_in_flight`` 占位，避免 before_call 设了探测位
-        但调用被取消、on_success/on_failure 都没跑，导致熔断器永久卡在
-        HALF_OPEN（此后每次调用都 fail-fast）。取消不是 provider 失败，故不计入
-        滑动窗口、不触发退避；状态保持不变，下次调用可重新探测。
-        """
-        async with self._lock:
-            self._probe_in_flight = False
-
-    async def on_failure(self) -> None:
-        """调用失败回调。"""
-        async with self._lock:
-            now = self._clock()
-            self._events.append((now, True))
-            self._evict_old(now)
-            if self._state == CircuitState.HALF_OPEN:
-                # 探测失败 → 重回 OPEN，指数退避冷却
-                self._probe_in_flight = False
-                self._trip(now)
+                logger.info("LLM circuit breaker → CLOSED: model=%s", self._model)
                 return
-            if self._state == CircuitState.CLOSED:
+
+            if success is None:
+                return
+            now = self._clock()
+            self._events.append((now, not success))
+            self._evict_old(now)
+            if not success:
+                failures = sum(1 for _, failed in self._events if failed)
                 total = len(self._events)
-                failures = sum(1 for _, f in self._events if f)
                 if (
-                    failures >= self._config.min_failures
-                    and total > 0
+                    total > 0
+                    and failures >= self._config.min_failures
                     and failures / total >= self._config.failure_rate_threshold
                 ):
                     self._trip(now)
@@ -219,6 +211,7 @@ class LLMCircuitBreaker:
 
     def _trip(self, now: float) -> None:
         """翻转到 OPEN，触发监听器。"""
+        self._generation += 1
         self._state = CircuitState.OPEN
         self._open_until = now + self._cool_down
         logger.warning(

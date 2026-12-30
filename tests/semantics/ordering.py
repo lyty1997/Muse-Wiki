@@ -208,10 +208,30 @@ def _slides(slides: Path, expected: list[tuple[str, str, bytes]]) -> list[str]:
     return hashes
 
 
+def _web(key: str) -> None:
+    """同一附件在链接内、外各出现一次。只改尾串，后缀显隐和精修结论须一起变化。"""
+    visible = key == "A"
+    url = "https://lab.org_" + ("&amp;" if visible else "&")
+    image = f"![图](images/{key}.png)"
+    head = "前<a hidden>备注 "
+    text = f"{head}{url} 后文{image}</a>尾{image}"
+    doc = ReadingDocument(text)
+    end = len(head.encode()) if visible else text.encode().index(b"</a>") + 4
+    assert doc.markup()[1] == [(len("前".encode()), end)]
+    assert [use.visible for _, use, _ in doc.images() if use] == [visible, True]
+    indexed = chunks(text)
+    assert "备注" not in indexed
+    assert "尾" in indexed
+    assert ("后文" in indexed) == visible
+    other = text.replace(url, url.removesuffix("amp;") if visible else url + "amp;")
+    assert not _preserves_document(text, other, None, protected=False)
+
+
 def _sample(key: str) -> list[str]:
     assert key in ("A", "B")
     definition = "[ref]: images/a.png"
     assert _PARSER.render(definition) == ""
+    _web(key)
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         output = [_table(root, key, explicit=flag) for flag in (True, False)]
@@ -253,7 +273,7 @@ def ordering() -> None:
     runs = 2 * len(order) * 2
     print("独立进程 A、B，串行", order, "逆序五线程，表格对照", runs,
           "等价接受", runs * 4, "五类破坏拒绝", runs * 4 * 5,
-          "另验三种页名配置、磁盘附件和 PPTX、XLSX", flush=True)
+          "另验网址与图位、三种页名配置、磁盘附件和 PPTX、XLSX", flush=True)
 
 
 if __name__ == "__main__":

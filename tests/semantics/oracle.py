@@ -28,6 +28,7 @@ class Image(BaseModel):
 class Expected(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     text: str
+    links: list[str]
     images: list[Image]
     cells: list[str]
     html: str

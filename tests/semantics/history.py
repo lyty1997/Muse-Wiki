@@ -65,6 +65,25 @@ def _links(checks: Checks) -> None:
             checks.compare(text, [image], ("前", "丙", "丁"))
     checks.changes["链接与标签的三种上下文"] += 3 * len(_LINKS)
 
+    for url, visible in (
+        ("https://lab.org_&", False), ("https://lab.org_&amp;", True),
+        ("https://lab.org_&#38;", False), ("https://lab.org_&a;&b;!", True),
+        ("https://🧪.example.org", True), ("https://lab🧪_b.org", False),
+        ("https://🧪", True), ("https&#58;//.", False),
+        ("www.lab.org_&&amp;", False), ("www.lab.org_][tag]", True),
+    ):
+        for prefix in _PREFIXES:
+            text = f"{prefix}{url} 丙{image}</a>丁"
+            tree = checks.compare(text, [image], ("前", "甲", "丙", "丁"))
+            assert tree.images[0].visible == visible
+            raw = text.encode()
+            end = len(prefix.encode()) if visible else raw.index(b"</a>") + 4
+            assert ReadingDocument(text).markup()[1] == [(raw.index(b"<a"), end)]
+            indexed = chunks(text)
+            assert "甲" not in indexed
+            assert ("丙" in indexed) == visible
+            checks.changes["原文网址与尾串"] += 1
+
     # 标注隐藏部分和允许重新起始的后缀。原文和解码后文字长度可能不同。
     suffix = "b@example.org"
     retries = [
@@ -118,6 +137,8 @@ def _link_records(checks: Checks) -> None:
         for tag, end, visible, hidden in (
             ("<a hidden>", "</a>", "/a+b@example.org", "/ab@example.org"),
             ("<a hidden>", "</a>", "文a@a.b", "文a@a.-b"),
+            ("<a hidden>", "</a>", "https://lab.org_&amp;", "https://lab.org_&"),
+            ("<a hidden>", "</a>", "https://🧪.example.org", "https://lab🧪_b.org"),
             ("<a><span hidden>", "</span></a>", "/a+b@example.org", "/ab@example.org"),
         ):
             template = wrapper.format(f"前{tag}甲 {{}} 丙{image}{end}丁")

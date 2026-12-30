@@ -50,8 +50,9 @@ LLM 精修层负责对 OCR 合并去重后的 markdown 进行“格式修复 + �
 | 文件 | 职责 |
 |---|---|
 | `llm/base.py` | `LLMRefiner` Protocol + `BaseLLMRefiner` 公共实现（litellm 调用、refine/fill_gap/final_refine） |
+| `llm/circuit_breaker.py` | 同一模型与端点共享失败窗口，每轮半开只允许一个探测 |
 | `llm/cloud.py` | `CloudLLMRefiner(BaseLLMRefiner)`（云端 provider 选型标识的薄子类；云端实体检测已 S4 删除，人名/机构名改本地 NER） |
-| `llm/local.py` | `LocalLLMRefiner(BaseLLMRefiner)`（本地实现，纯继承基类 refine/fill_gap/final_refine） |
+| `llm/local.py` | `LocalLLMRefiner(BaseLLMRefiner)`（共用精修接口，单卡模式在限流后准备本机推理） |
 | `llm/prompts.py` | prompt 模板 + GAP 解析（`parse_gaps()` 等） |
 | `llm/code_refine.py` | `CodeLLMRefiner`（代码模式字符级精修 / rewrite 模式） |
 | `llm/code_repair.py` | `DiagnosticCodeRepairer`（诊断驱动 scoped patch）+ `CodeConsistencyAuditor`（重诊断 + 接受门） |
@@ -140,6 +141,13 @@ class BaseLLMRefiner:
 服务导入和纯本地还原不加载 LiteLLM。第一次已获准的模型调用在原有出云检查线程内、
 检查通过后加载依赖，随后复用 Python 的模块缓存。首次调用承担加载开销。禁止的请求在
 加载前拒绝。加载失败直接向调用方报告，不能改用其他提供方或绕过限流。
+
+同一模型和端点共享[熔断状态](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker)。
+每次准入只结算一次。等待并发额度、交接 GPU、加载和核验模型时中断或失败，
+释放本次探测资格，下一次可立即重探。实际请求被取消也不计提供方失败。
+只有实际调用的成功或异常才结算相应结果。冷却后只放行一次探测，成功重置窗口，
+失败按既定退避重新熔断。排队跨过熔断窗口的请求在发送前重新申请资格，
+上轮迟到的成功、失败和取消均不得改变新一轮状态。
 
 关键点：
 - `refine()`：
@@ -303,6 +311,10 @@ Linux 开发入口 `scripts/start.sh` 从 `~/.config/muse-wiki/llama-swap-model`
 轮换模式下，分册与预热排队。先停专用单元，画布和 OCR 在原有 GPU 锁下运行。
 整册生产者结束前不启动精修。首个实际模型请求在出云策略检查后释放 OCR worker 和推理服务，
 确认退出后再启动专用单元，检查模型 ID。复识按本册配置恢复引擎。失败不回退云端。
+引擎管理器保留未能确认退出的进程身份。分册持有轮换锁期间，在交付前和退出时
+核对该状态。受管进程终止未确认时停止交付，禁止复用或重新拉起，优先上报
+[`PROCESS_TERMINATION_UNCONFIRMED`](pipeline.md)，包括精修回退、并行精修和并发取消路径。
+已确认释放后，模型暂时不可用仍可按既有策略保留原文，后续分册可再次尝试。
 切换只控制本机既有单元，模型安装、校验及更新仍由部署人管理。
 完成精修后模型保持驻留，下一册、预热或重启后端会先卸载它。空闲时可执行
 `systemctl --user stop muse-wiki-llama.service` 释放显存。以

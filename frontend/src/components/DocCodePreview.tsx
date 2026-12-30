@@ -120,8 +120,9 @@ export function DocCodePreview({
   /* Epic E：光标块 ↔ 原图 bbox 高亮（仅文档编辑模式）。
      layout = 该文档 .layout.json 载荷；cursorBlock = 编辑器上报的光标所在块。 */
   const [loadedLayout, setLoadedLayout] = useState<{
+    taskId: string;
     key: string | number;
-    data: LayoutPayload;
+    data: LayoutPayload | undefined;
   }>();
   const [cursorBlock, setCursorBlock] = useState<CursorBlock | undefined>();
   /* E8：版面全览叠加层开关（默认关，仅有 layout 数据时显示 toggle）。 */
@@ -176,7 +177,9 @@ export function DocCodePreview({
     () => filterImagesForDoc(allSourceImages, selectedDocDir, editText, pageNames),
     [allSourceImages, selectedDocDir, editText, pageNames],
   );
-  const layout = loadedLayout?.key === draftKey ? loadedLayout.data : undefined;
+  const currentLayout = loadedLayout?.taskId === taskId && loadedLayout.key === draftKey
+    ? loadedLayout : undefined;
+  const layout = currentLayout?.data;
 
   /* Epic E：文档视图（预览或编辑）且选中文档正常时取版面、做高亮（E4 起
      去掉 editMode 约束，预览模式也启用）。 */
@@ -237,19 +240,27 @@ export function DocCodePreview({
       setLoadedLayout(undefined);
       return;
     }
-    let cancelled = false;
-    getTaskLayout(taskId, selectedDocDir)
+    const request = new AbortController();
+    // 冷启动整册校验较慢时允许先看可见原图；仍等待本册处理图，不在原图上叠框。
+    const showOriginals = (): void => {
+      setLoadedLayout({ taskId, key: draftKey, data: undefined });
+    };
+    const timer = globalThis.setTimeout(showOriginals, 1500);
+    getTaskLayout(taskId, selectedDocDir, request.signal)
       .then((res) => {
-        if (!cancelled) setLoadedLayout(res && { key: draftKey, data: res });
+        if (!request.signal.aborted) setLoadedLayout({ taskId, key: draftKey, data: res });
       })
       .catch((error_: unknown) => {
-        if (!cancelled) setLoadedLayout(undefined);
+        if (request.signal.aborted) return;
+        showOriginals();
         // fetchOptionalLayout 已把 404（无 sidecar）映射为 undefined 走 then，
         // 落入 catch 的必是真实失败（500/网络/鉴权），留痕不静默失效高亮。
         logUnexpectedError("加载文档版面 sidecar 失败", error_);
-      });
+      })
+      .finally(() => { globalThis.clearTimeout(timer); });
     return () => {
-      cancelled = true;
+      globalThis.clearTimeout(timer);
+      request.abort();
     };
   }, [taskId, canHighlight, draftKey, selectedDocDir]);
 
@@ -532,7 +543,8 @@ export function DocCodePreview({
             key={draftKey}
             ref={(el) => { setLeftScrollEl(el ?? undefined); }}
             taskId={taskId}
-            images={filteredImages}
+            images={canHighlight && !currentLayout ? [] : filteredImages}
+            pending={canHighlight && !currentLayout}
             highlight={highlight}
             processed={layout?.processed ?? false}
             docDir={selectedDocDir}

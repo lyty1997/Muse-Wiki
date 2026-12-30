@@ -51,6 +51,8 @@ from docrestore.pipeline.config import (  # noqa: E402
 from docrestore.pipeline.pipeline import ImageOverrides, Pipeline  # noqa: E402
 from docrestore.pipeline.quality_report import QualityReport  # noqa: E402
 from docrestore.pipeline.rate_controller import RateController  # noqa: E402
+from docrestore.source_formats import validate_single_page_images  # noqa: E402
+from tests.support.mpo_fixtures import FULL_HD, PRIMARY, VGA, mpo_photo  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -305,6 +307,74 @@ async def test_cropped_and_original_pages_keep_separate_ocr_and_figures(
     assert cropped is not None
     assert source_pixels is not None
     assert cropped.shape[1] < source_pixels.shape[1]
+
+
+@pytest.mark.parametrize(("primary", "others"), [
+    (PRIMARY, (0,)), (PRIMARY, (0x020002,)), (PRIMARY, (PRIMARY,)),
+    (PRIMARY, (VGA, 0)), (0, (FULL_HD,)), (PRIMARY, (FULL_HD | 0x20000000,)),
+    (PRIMARY, (0x010002,)), (PRIMARY, (FULL_HD | 0x80000000,)),
+])
+def test_mpo_uncertain_picture_is_not_discarded(
+    tmp_path: Path, primary: int, others: tuple[int, ...],
+) -> None:
+    """尺寸较小不能证明附图是缩略图，末帧和主图的身份也要核实。"""
+    good, uncertain = tmp_path / "first.jpg", tmp_path / "second.JPG"
+    assert cv2.imwrite(str(good), np.full((40, 60, 3), 170, np.uint8))
+    uncertain.write_bytes(mpo_photo(*others, primary=primary))
+    with pytest.raises(ValueError, match="第 2 张.*MPO.*缩略图") as error:
+        validate_single_page_images([good, uncertain])
+    assert uncertain.name not in str(error.value)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_mpo_thumbnail_is_not_an_extra_document_page(
+    tmp_path: Path, batch: bool,
+) -> None:
+    """两册同名照片经实际画布与审计，每个文件只送识一次且使用本册主图。"""
+    source, output = tmp_path / "in", tmp_path / "out"
+    expected: dict[str, dict[str, bytes]] = {}
+    for i, leaf in enumerate(("a", "b") if batch else ("",)):
+        folder = source / leaf
+        folder.mkdir(parents=True)
+        expected[leaf] = {
+            "01.JPG": mpo_photo(FULL_HD, level=70 + i),
+            "02.jpeg": mpo_photo(VGA, FULL_HD, level=150 + i),
+        }
+        for name, raw in expected[leaf].items():
+            (folder / name).write_bytes(raw)
+
+    pipeline = _build_pipeline()
+    engine = pipeline._ocr_engine
+    assert isinstance(engine, MagicMock)
+    try:
+        results = await pipeline.process_tree(
+            source, output,
+            ocr=OCRConfig(paddle_python=sys.executable, enable_content_crop=False),
+        )
+    finally:
+        await pipeline.shutdown()
+    assert [r.error for r in results] == [""] * len(expected)
+    assert [r.doc_dir for r in results] == list(expected)
+    assert engine.ocr.await_count == sum(map(len, expected.values()))
+    for i, result in enumerate(results):
+        leaf = result.doc_dir
+        run, = (output / leaf / ".ppvl_runs").iterdir()
+        pages = json.loads((run / "preocr/manifest.json").read_text())["pages"]
+        assert [Path(p["source"]).name for p in pages] == list(expected[leaf])
+        assert result.markdown.count("<!-- page: ") == len(pages)
+        for page, level in zip(pages, (70 + i, 150 + i), strict=True):
+            name = Path(page["source"]).name
+            raw = expected[leaf][name]
+            assert (source / leaf / name).read_bytes() == raw
+            assert page["source_sha256"] == hashlib.sha256(raw).hexdigest()
+            pixels = cv2.imread(str(run / "preocr" / page["candidate"]))
+            assert pixels is not None
+            assert pixels.shape == (64, 96, 3)
+            assert np.all(pixels == level)
+            coordinates = output / leaf / f"{Path(name).stem}_OCR/coordinates.json"
+            record = json.loads(coordinates.read_bytes())
+            assert record["input_sha256"] == page["candidate_sha256"]
+            assert f"<!-- page: {name} -->" in result.markdown
 
 
 @pytest.mark.parametrize("mode", ["document", "ppt", "code"])

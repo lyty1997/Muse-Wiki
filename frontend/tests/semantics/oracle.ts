@@ -18,6 +18,7 @@ const parser = unified().use(remarkParse).use(remarkGfm)
 
 interface Expected {
   text: string;
+  links: string[];
   images: { visible: boolean; path: string; alt: string }[];
   cells: string[];
   html: string;
@@ -25,7 +26,7 @@ interface Expected {
 }
 
 function inspect(source: string, fragment?: string): Expected {
-  const result: Expected = { text: "", images: [], cells: [], html: "", ranges: [] };
+  const result: Expected = { text: "", links: [], images: [], cells: [], html: "", ranges: [] };
   // 只用树核对可见内容。rehype-raw 合并文本后的位置不能作原文偏移。
   function visit(node: Nodes, hidden: boolean): void {
     if (node.type === "text" && !hidden) result.text += node.value;
@@ -35,6 +36,10 @@ function inspect(source: string, fragment?: string): Expected {
     if (node.type === "element") {
       const { hidden: excluded, src, alt } = node.properties;
       hidden ||= excluded === true;
+      // 原生容器没有 href。为网址样本单独记录 GFM 生成的链接文字，含隐藏子树。
+      if (node.tagName === "a" && typeof node.properties.href === "string") {
+        result.links.push(node.children.map((child) => child.type === "text" ? child.value : "").join(""));
+      }
       if (node.tagName === "img") {
         result.images.push({
           visible: !hidden,

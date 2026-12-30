@@ -18,6 +18,7 @@ import httpx
 from pydantic import BaseModel
 
 from docrestore.pipeline.config import LLMConfig, OCRConfig
+from docrestore.supervisor.base import ProcessTerminationError
 from docrestore.utils.async_lifecycle import finish_before_cancel
 
 if TYPE_CHECKING:
@@ -105,11 +106,22 @@ class LlamaSwap:
     async def document(self) -> AsyncIterator[None]:
         async with self._owner:
             async with self._inference:
+                try:
+                    self.manager.raise_if_termination_failed()
+                except ProcessTerminationError as exc:
+                    # 尚未把本册路径交给引擎。服务不可用，旧写者只属于上一册。
+                    raise RuntimeError(
+                        f"上次 OCR 进程终止未确认，服务不可用（{exc.code}）",
+                    ) from exc
                 await _control("stop")
                 self._loaded = False
                 self._restore = None
                 self.can_reocr = False
-            yield
+            try:
+                yield
+            finally:
+                # 并行精修会聚合异常，外层也可能已被取消。交还分册前核实物理终态。
+                self.manager.raise_if_termination_failed()
 
     async def warmup(self, config: OCRConfig | None = None) -> None:
         async with self.document():
@@ -122,7 +134,10 @@ class LlamaSwap:
                 if self.manager.engine is not None:
                     self._restore = self.manager.current_config
                     self.can_reocr = hasattr(self.manager.engine, "reocr_page")
-                await finish_before_cancel(self.manager.release_for_inference())
+                await finish_before_cancel(
+                    self.manager.release_for_inference(),
+                    propagate=(ProcessTerminationError,),
+                )
                 try:
                     await _control("start")
                     await _ready(self.model)
@@ -134,6 +149,7 @@ class LlamaSwap:
 
     async def restore_ocr(self) -> None:
         async with self._inference:
+            self.manager.raise_if_termination_failed()
             if self.manager.engine is not None:
                 return
             if self._restore is None:

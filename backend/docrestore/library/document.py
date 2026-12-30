@@ -28,7 +28,7 @@ from docrestore.output.ppt_layout import PPT_LAYOUT_FILENAME
 from docrestore.output.renderer import aligned_page_starts, published_images
 from docrestore.pipeline.render import document_stems
 from docrestore.pipeline.render.pdf import RenderManifest, preview_key
-from docrestore.source_formats import is_page_filename
+from docrestore.source_formats import is_page_filename, is_single_photo_mpo
 
 from .contracts import LibraryError, digest
 from .delivery import Delivery, Material, Notice, ReadingUnit
@@ -59,6 +59,9 @@ def _image(data: bytes, name: str, role: Role, path: Path) -> Material:
     try:
         with Image.open(io.BytesIO(data)) as image:
             media_type = Image.MIME.get(image.format or "", "")
+            if role == "original" and is_single_photo_mpo(image):
+                # 仅按主图核验 JPEG 像素，发布时仍保存完整的原件字节。
+                media_type = "image/jpeg"
             if media_type not in {"image/jpeg", "image/png", "image/webp",
                                   "image/tiff", "image/bmp", "image/gif"}:
                 raise LibraryError("ASSET_INVALID", 422)

@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypedDict
 
 import cv2
 import numpy as np
 
 from docrestore.models import LayoutRegion, TextLine
+from docrestore.processing.content_crop import _crosses_crop_boundary
 from docrestore.processing.preocr_experiment import (
     Box,
     Image,
@@ -56,6 +57,7 @@ class StructureCropDecision:
     outline_boxes: tuple[Box, ...] = ()
     toolbar_boxes: tuple[Box, ...] = ()
     header_boxes: tuple[Box, ...] = ()
+    interface_regions: tuple[tuple[str, Box], ...] = ()
 
 
 def _right_outline_lines(
@@ -136,6 +138,107 @@ def _top_toolbar_boxes(
     ]
 
 
+def _bottom_obstruction(image: Image, boundary: int) -> bool:
+    """横跨右栏沟槽且连到底边的暗色前景，不能仅按框的位置排除插图。"""
+    height, width = image.shape[:2]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (900, max(1, round(height * 900 / width))),
+                       interpolation=cv2.INTER_AREA)
+    h, w = small.shape
+    mask = (small < np.median(small) * 0.45).astype(np.uint8)
+    stats = cv2.connectedComponentsWithStats(mask)[2]
+    return any(
+        y > 0.8 * h and y + bh == h and bw > 0.35 * w
+        and x < boundary * w / width - 0.2 * w
+        and x + bw > boundary * w / width + 0.08 * w
+        for x, y, bw, bh, _ in stats[1:]
+    )
+
+
+def _tree_boxes(lines: list[TextLine], width: int, height: int) -> list[Box]:
+    """先确认三个纵向控件，再取从第一行控件开始的连续窄栏。"""
+    controls = [
+        line for line in lines if line.bbox[0] < 0.08 * width
+        and line.bbox[1] < 0.35 * height and line.bbox[2] < 0.22 * width
+        and re.fullmatch(r"[\W三a-z]{0,2}(搜索|首页|目录|search|home|contents)",
+                         line.text.strip(), re.I)
+    ]
+    controls.sort(key=lambda line: line.bbox[1])
+    if len(controls) != 3 or not all(
+        line.text.strip().casefold().endswith(labels)
+        for line, labels in zip(controls, (("搜索", "search"), ("首页", "home"),
+                                          ("目录", "contents")), strict=True)
+    ):
+        return []
+    if any(a.bbox[3] > b.bbox[1] for a, b in zip(controls, controls[1:], strict=False)):
+        return []
+    start = controls[0].bbox[1] - 0.015 * height
+    left = [
+        line.bbox for line in lines if line.bbox[2] < 0.245 * width
+        and start <= line.bbox[1] < 0.9 * height
+    ]
+    if len(left) < 8 or max(b[3] for b in left) < 0.55 * height:
+        return []
+    return left
+
+
+def _pane_crop(
+    image: Image, screen: ScreenProposal, lines: list[TextLine],
+    layout: list[LayoutRegion], right: list[TextLine],
+) -> StructureCropDecision | None:
+    """独立确认双侧界面和中栏，避免把整屏表格误框当作正文边界。"""
+    height, width = image.shape[:2]
+    left = _tree_boxes(lines, width, height)
+    if not left or len(right) < 8:
+        return None
+    x0 = max(b[2] for b in left) + round(width * 0.005)
+    x1 = min(line.bbox[0] for line in right) - round(width * 0.035)
+    if x1 - x0 < 0.36 * width or _crosses_crop_boundary(image, (x0, x1)):
+        return None
+    toolbar = _top_toolbar_boxes(lines, [], width, height)
+    top = max((b[3] for b in toolbar), default=0)
+    center = [
+        line.bbox for line in lines if top < line.bbox[1] < 0.85 * height
+        and x0 < line.bbox[0] < 0.6 * width and line.bbox[2] < x1
+    ]
+    if len(center) < 3 or min(b[0] for b in center) < x0 + 0.015 * width:
+        return None
+    # 误并表格须同时包住中栏和大纲；底边误框还须有独立的跨栏前景证据。
+    interface: list[tuple[str, Box]] = []
+    body: list[Box] = []
+    obstruction = _bottom_obstruction(image, x1)
+    for region in layout:
+        if region.label not in _BODY_LABELS:
+            continue
+        a, b, c, d = region.bbox
+        if (region.label == "table" and a < 0.45 * width and c > 0.91 * width
+                and b < min(line.bbox[1] for line in right)
+                and sum(a <= line.bbox[0] and line.bbox[2] <= c and line.bbox[3] <= d
+                        for line in right) >= max(8, len(right) * 0.65)
+                and sum(a <= r[0] and r[2] <= c and b <= r[1] and r[3] <= d
+                        for r in center) >= 3) or (
+            region.label == "image" and obstruction and b > 0.65 * height
+            and d >= 0.99 * height and x0 < a < x1 and c > 0.9 * width
+        ):
+            interface.append((region.label, region.bbox))
+        elif c > x0 and a < x1:
+            body.append(region.bbox)
+    # 保留非界面块和所有跨界文字。主栏缺少独立版面块时仍由行框证明。
+    protected = body + [
+        line.bbox for line in lines
+        if line.bbox[2] > x0 and line.bbox[0] < x1 and line.bbox[3] > top
+    ]
+    for a, b, c, _ in protected:
+        x0, x1, top = min(x0, a), max(x1, c), min(top, b)
+    if x0 <= max(b[2] for b in left) or x1 >= min(line.bbox[0] for line in right):
+        return None
+    return StructureCropDecision(
+        (x0, top, x1, height), "candidate", screen, len(left), len(right), len(body),
+        tuple(left), tuple(line.bbox for line in right), tuple(toolbar),
+        interface_regions=tuple(interface),
+    )
+
+
 def propose_structure_crop(
     image: Image, layout: list[LayoutRegion], text_lines: list[TextLine],
     *, canvas_stage: bool = False,
@@ -156,8 +259,6 @@ def propose_structure_crop(
     )
     if screen is None:
         return StructureCropDecision(None, "no_screen", None)
-    screen_top = max(0, int(min(point[1] for point in screen.quad)))
-    screen_bottom = min(height, int(max(point[1] for point in screen.quad)))
     polygon = np.asarray(screen.quad, dtype=np.float32)
     lines = [
         line for line in text_lines
@@ -175,14 +276,33 @@ def propose_structure_crop(
         if 0 <= region.bbox[0] < region.bbox[2] <= width
         and 0 <= region.bbox[1] < region.bbox[3] <= height
     ]
+    right = _right_outline_lines(lines, width, height, canvas_stage=canvas_stage)
+    if canvas_stage:
+        panes = _pane_crop(image, screen, lines, valid_layout, right)
+        if panes is not None:
+            return panes
+    return _layout_crop(screen, lines, valid_layout, right, width, height, canvas_stage)
+
+
+class _LayoutSignals(TypedDict):
+    navigation_boxes: tuple[Box, ...]
+    outline_boxes: tuple[Box, ...]
+    toolbar_boxes: tuple[Box, ...]
+    header_boxes: tuple[Box, ...]
+
+
+def _layout_crop(
+    screen: ScreenProposal, lines: list[TextLine], valid_layout: list[LayoutRegion],
+    right: list[TextLine], width: int, height: int, canvas_stage: bool,
+) -> StructureCropDecision:
+    """通用单栏、单侧栏和缺少强界面证据时的版面候选。"""
+    screen_top = max(0, int(min(point[1] for point in screen.quad)))
+    screen_bottom = min(height, int(max(point[1] for point in screen.quad)))
     navigation = detect_navigation_boxes((width, height), lines, valid_layout)
     left = [
         box for box in navigation if box[2] < 0.5 * width and box[1] > 0.20 * height
     ]
     left_limit = max((box[2] for box in left), default=0)
-    right = _right_outline_lines(
-        lines, width, height, canvas_stage=canvas_stage,
-    )
     right_limit = min((line.bbox[0] for line in right), default=width)
     body = [
         region for region in valid_layout
@@ -227,7 +347,7 @@ def propose_structure_crop(
         if canvas_stage and region.label in {"header", "header_image"}
         and region.bbox[1] < 0.15 * height
     ]
-    evidence = {
+    evidence: _LayoutSignals = {
         "navigation_boxes": tuple(left),
         "outline_boxes": tuple(line.bbox for line in right),
         "toolbar_boxes": tuple(toolbar),

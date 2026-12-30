@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: Apache-2.0
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 """LLMCircuitBreaker 状态转移单元测试。
 
 用注入时钟让测试确定性：无 sleep，直接 bump clock。
@@ -61,6 +68,12 @@ def breaker(clock: _FakeClock) -> LLMCircuitBreaker:
     return LLMCircuitBreaker("test-model", config, clock=clock.now)
 
 
+async def _record(breaker: LLMCircuitBreaker, *, success: bool) -> None:
+    """每份合成结果都来自一次获准的请求。"""
+    generation = await breaker.before_call()
+    await breaker.after_call(generation, success=success)
+
+
 class TestClosedState:
     """CLOSED 状态行为。"""
 
@@ -73,15 +86,15 @@ class TestClosedState:
     async def test_single_failure_stays_closed(
         self, breaker: LLMCircuitBreaker
     ) -> None:
-        await breaker.on_failure()
+        await _record(breaker, success=False)
         assert breaker.state is CircuitState.CLOSED
 
     async def test_below_min_failures_stays_closed(
         self, breaker: LLMCircuitBreaker
     ) -> None:
         """min_failures=3，只有 2 次失败不触发 open。"""
-        await breaker.on_failure()
-        await breaker.on_failure()
+        await _record(breaker, success=False)
+        await _record(breaker, success=False)
         assert breaker.state is CircuitState.CLOSED
 
     async def test_mixed_success_failure_below_rate(
@@ -96,9 +109,9 @@ class TestClosedState:
         # 1 失败 + 2 成功 + 1 失败 + 2 成功 + 1 失败 + 2 成功
         # 累计 3 失败 / 9 总数 = 33% < 60%
         for _ in range(3):
-            await breaker.on_failure()
-            await breaker.on_success()
-            await breaker.on_success()
+            await _record(breaker, success=False)
+            await _record(breaker, success=True)
+            await _record(breaker, success=True)
         assert breaker.state is CircuitState.CLOSED
 
 
@@ -110,17 +123,17 @@ class TestTripToOpen:
     ) -> None:
         """连续 3 失败（min_failures=3, rate=100%）→ OPEN。"""
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         assert breaker.state is CircuitState.OPEN
 
     async def test_failure_rate_threshold_trips(
         self, breaker: LLMCircuitBreaker
     ) -> None:
         """3 失败 + 1 成功，rate=3/4=0.75 ≥ 0.6 → OPEN。"""
-        await breaker.on_success()
-        await breaker.on_failure()
-        await breaker.on_failure()
-        await breaker.on_failure()
+        await _record(breaker, success=True)
+        await _record(breaker, success=False)
+        await _record(breaker, success=False)
+        await _record(breaker, success=False)
         assert breaker.state is CircuitState.OPEN
 
     async def test_fail_fast_when_open(
@@ -128,7 +141,7 @@ class TestTripToOpen:
         breaker: LLMCircuitBreaker,
     ) -> None:
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         assert breaker.state is CircuitState.OPEN
         with pytest.raises(LLMCircuitOpenError) as exc_info:
             await breaker.before_call()
@@ -141,15 +154,32 @@ class TestTripToOpen:
     ) -> None:
         """超过 window_seconds 的旧失败不参与统计。"""
         for _ in range(2):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         clock.tick(35.0)  # 超过 window=30
         # 此前的 2 次失败应被踢出；新的 1 次失败不会触发 open
-        await breaker.on_failure()
+        await _record(breaker, success=False)
         assert breaker.state is CircuitState.CLOSED
 
 
 class TestHalfOpen:
     """OPEN → HALF_OPEN → CLOSED / OPEN 转移。"""
+
+    async def test_late_failures_after_recovery_do_not_reopen(
+        self, breaker: LLMCircuitBreaker, clock: _FakeClock,
+    ) -> None:
+        pending = [await breaker.before_call() for _ in range(3)]
+        for _ in range(3):
+            await _record(breaker, success=False)
+        clock.tick(11)
+        await _record(breaker, success=True)
+        for old in pending:
+            await breaker.after_call(old, success=False)
+        assert breaker.state is CircuitState.CLOSED
+        # 原队列可在已恢复的端点重新取得资格，新窗口仍能正常熔断。
+        for old in pending:
+            current = await breaker.before_call(old)
+            await breaker.after_call(current, success=False)
+        assert breaker.open_until == clock.now() + 10
 
     async def test_cool_down_not_expired_stays_open(
         self,
@@ -157,7 +187,7 @@ class TestHalfOpen:
         clock: _FakeClock,
     ) -> None:
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         clock.tick(5.0)  # cool_down=10，未到期
         with pytest.raises(LLMCircuitOpenError):
             await breaker.before_call()
@@ -169,7 +199,7 @@ class TestHalfOpen:
         clock: _FakeClock,
     ) -> None:
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         clock.tick(11.0)  # 冷却到期
         await breaker.before_call()  # 放行探测
         assert breaker.state is CircuitState.HALF_OPEN
@@ -181,7 +211,7 @@ class TestHalfOpen:
     ) -> None:
         """半开时只放行一个探测，并发调用应 fail-fast。"""
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         clock.tick(11.0)
         await breaker.before_call()  # 第一个探测放行
         assert breaker.state is CircuitState.HALF_OPEN
@@ -194,10 +224,10 @@ class TestHalfOpen:
         clock: _FakeClock,
     ) -> None:
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         clock.tick(11.0)
-        await breaker.before_call()
-        await breaker.on_success()
+        generation = await breaker.before_call()
+        await breaker.after_call(generation, success=True)
         assert breaker.state is CircuitState.CLOSED
 
     async def test_probe_failure_reopens_circuit(
@@ -206,10 +236,10 @@ class TestHalfOpen:
         clock: _FakeClock,
     ) -> None:
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         clock.tick(11.0)
-        await breaker.before_call()
-        await breaker.on_failure()
+        generation = await breaker.before_call()
+        await breaker.after_call(generation, success=False)
         assert breaker.state is CircuitState.OPEN
 
     async def test_cool_down_exponential_backoff(
@@ -220,11 +250,11 @@ class TestHalfOpen:
         """连续重开冷却时长应翻倍，封顶到 cool_down_max。"""
         # 第 1 次 open，cool_down=10
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         first_until = breaker.open_until
         clock.tick(11.0)
-        await breaker.before_call()  # half_open
-        await breaker.on_failure()   # 再次 open，cool_down 应翻倍到 20
+        generation = await breaker.before_call()  # half_open
+        await breaker.after_call(generation, success=False)
         second_until = breaker.open_until
         # 第二次 open 的冷却时长应 ≈ 2× 第一次
         first_dt = first_until - 1000.0
@@ -243,7 +273,7 @@ class TestListeners:
         events: list[tuple[str, float]] = []
         breaker.subscribe_open(lambda m, t: events.append((m, t)))
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         assert len(events) == 1
         assert events[0][0] == "test-model"
 
@@ -256,7 +286,7 @@ class TestListeners:
 
         breaker.subscribe_open(raising_listener)
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         assert breaker.state is CircuitState.OPEN  # 监听器异常不影响状态
 
     async def test_unsubscribe_stops_notifications(
@@ -269,14 +299,14 @@ class TestListeners:
             lambda m, _: events.append(m),
         )
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         assert len(events) == 1
 
         unsub()
         # 触发第二次 open
         clock.tick(11.0)
-        await breaker.before_call()
-        await breaker.on_failure()
+        generation = await breaker.before_call()
+        await breaker.after_call(generation, success=False)
         assert len(events) == 1  # 第二次不再通知
 
 
@@ -339,36 +369,37 @@ class TestRegistry:
         assert "|" not in breaker.model
         # OPEN 时抛出的错误也只带纯 model 名
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         with pytest.raises(LLMCircuitOpenError) as exc_info:
             await breaker.before_call()
         assert exc_info.value.model == "deepseek-chat"
 
 
 class TestProbeCancellation:
-    """#9：HALF_OPEN 探测被取消（CancelledError）→ on_probe_aborted 防卡死。"""
+    """#9：HALF_OPEN 探测被取消（CancelledError）→ 下一次可重探。"""
 
     @staticmethod
     async def _to_half_open(
         breaker: LLMCircuitBreaker, clock: _FakeClock,
-    ) -> None:
+    ) -> int:
         """触发 OPEN → 冷却到期 → before_call 进入 HALF_OPEN 并占用探测位。"""
         for _ in range(3):
-            await breaker.on_failure()
+            await _record(breaker, success=False)
         # 绑到局部再断言，避免 mypy 把 property 收窄成 OPEN 字面量、
         # 误判后续 HALF_OPEN 断言"恒不相等"。
         opened = breaker.state
         assert opened is CircuitState.OPEN
         clock.tick(11.0)  # cool_down=10s，>10 即到期
-        await breaker.before_call()
+        generation = await breaker.before_call()
         assert breaker.state is CircuitState.HALF_OPEN
+        return generation
 
     async def test_probe_abort_clears_inflight_allows_retry(
         self, breaker: LLMCircuitBreaker, clock: _FakeClock,
     ) -> None:
         """探测被取消 → 清除占位，下次 before_call 不再 fail-fast，可重新探测。"""
-        await self._to_half_open(breaker, clock)
-        await breaker.on_probe_aborted()
+        generation = await self._to_half_open(breaker, clock)
+        await breaker.after_call(generation, success=None)
         # 关键：探测位已清除（旧 bug 下 _probe_in_flight 泄漏，此处会抛）
         await breaker.before_call()
         assert breaker.state is CircuitState.HALF_OPEN
@@ -385,8 +416,8 @@ class TestProbeCancellation:
         self, breaker: LLMCircuitBreaker, clock: _FakeClock,
     ) -> None:
         """取消不计入失败：重新探测成功 → 熔断器关闭恢复。"""
-        await self._to_half_open(breaker, clock)
-        await breaker.on_probe_aborted()
-        await breaker.before_call()  # 重新探测
-        await breaker.on_success()
+        generation = await self._to_half_open(breaker, clock)
+        await breaker.after_call(generation, success=None)
+        generation = await breaker.before_call()  # 重新探测
+        await breaker.after_call(generation, success=True)
         assert breaker.state is CircuitState.CLOSED

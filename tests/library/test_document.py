@@ -43,11 +43,70 @@ from docrestore.pipeline.task_manager import (
     OutputDirectoryBusyError, Task, TaskManager, TaskStatus,
 )
 from tests.pipeline.test_pdf_ingest import _build_pipeline
+from tests.support.mpo_fixtures import FULL_HD, VGA, mpo_photo
 from tests.support.pdf_fixtures import make_pdf
 from tests.support.pptx_fixtures import make_rich_pptx
 
 from .code_support import code_task
 from .task_support import fixture_task
+
+
+@pytest.mark.usefixtures("stub_canvas_stages")
+@pytest.mark.parametrize("bad_leaf", ["a", "b"])
+async def test_mpo_batch_retry_keeps_each_books_original(
+    tmp_path: Path, store: Store, owner: Principal, bad_leaf: str,
+) -> None:
+    """首册或后册失败，纠正输入后重跑同一输出，按册取回同名但不同内容的原件。"""
+    fx = fixture_task(tmp_path)
+    source, output = tmp_path / "batch", fx.sample.result.parent / "books"
+    photos = {leaf: source / leaf / "photo.JPG" for leaf in ("a", "b")}
+    for leaf, photo in photos.items():
+        photo.parent.mkdir(parents=True)
+        photo.write_bytes(mpo_photo(0 if leaf == bad_leaf else FULL_HD))
+    pipe = _build_pipeline()
+    fx.manager = TaskManager(pipe, storage=fx.manager.storage)
+    try:
+        task = fx.manager.create_task(str(source), str(output))
+        await fx.manager.run_task(task.task_id)
+        assert task.status == TaskStatus.FAILED
+        assert "1/2" in (task.error or "")
+        assert [r.doc_dir for r in task.results if r.error] == [bad_leaf]
+        assert not (output / bad_leaf / "document.md").exists()
+        photos[bad_leaf].write_bytes(mpo_photo(VGA, level=95))
+        fx.task = fx.manager.create_task(str(source), str(output))
+        await fx.manager.run_task(fx.task.task_id)
+        assert fx.task.status == TaskStatus.COMPLETED, fx.task.error
+        assert [r.doc_dir for r in fx.task.results] == list(photos)
+        for index, result in enumerate(fx.task.results):
+            item = await fx.prepare(store, owner, index)
+            asset, = item.units[0].assets
+            assert asset.ref.role == "original"
+            raw = store.objects.read(item.attempt.holder, asset.ref)
+            assert raw == photos[result.doc_dir].read_bytes()
+    finally:
+        await pipe.shutdown()
+
+
+@pytest.mark.parametrize("additional", [(VGA,), (FULL_HD,), (FULL_HD, 0)])
+async def test_mpo_original_preserves_entire_file_only_for_known_thumbnails(
+    tmp_path: Path, store: Store, owner: Principal, additional: tuple[int, ...],
+) -> None:
+    fx = fixture_task(tmp_path)
+    raw = mpo_photo(*additional)
+    fx.photo.write_bytes(raw)
+    item = await fx.prepare(store, owner)
+    unit, = item.units
+    body = store.objects.read(item.attempt.holder, unit.body)
+    assert body == fx.sample.result.read_bytes()
+    if 0 in additional:
+        assert not unit.assets
+        assert "ORIGINAL_INVALID" in unit.missing
+        return
+    asset, = unit.assets
+    assert asset.ref.role == "original"
+    assert asset.name == fx.photo.name
+    assert asset.media_type == "image/jpeg"
+    assert store.objects.read(item.attempt.holder, asset.ref) == raw
 
 
 @pytest.mark.parametrize("large", [False, True])

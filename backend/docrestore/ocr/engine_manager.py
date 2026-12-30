@@ -348,8 +348,8 @@ class EngineManager:
         if self._termination_failure_process_id is None:
             self._termination_failure_process_id = exc.process_id
 
-    def _raise_if_termination_failed(self) -> None:
-        """旧受管树状态未知时，在任何复用或 spawn 前 fail-loud。"""
+    def raise_if_termination_failed(self) -> None:
+        """复用、重建和交付共用同一份终止确认结果，不能从残留句柄推断可用。"""
         process_id = self._termination_failure_process_id
         if process_id is None:
             return
@@ -510,7 +510,7 @@ class EngineManager:
             if on_progress is not None:
                 on_progress(msg)
 
-        self._raise_if_termination_failed()
+        self.raise_if_termination_failed()
 
         # 快速路径：引擎已匹配且当前无切换进行中。加 is_switching 守卫堵 TOCTOU
         # （#40）：切换中 _current_* 仍指旧值，异配并发请求若走快速路径会拿到正被
@@ -523,7 +523,7 @@ class EngineManager:
 
         async with self._switch_lock:
             self._raise_if_runtime_rejected()
-            self._raise_if_termination_failed()
+            self.raise_if_termination_failed()
             # ready 后的 worker/server 意外退出是 host 终态，不是一次普通
             # 配置切换。先于锁内匹配双检同步撤销 readiness，禁止 monitor
             # 轮询前到达的请求把死亡进程原地重建并恢复 200。
@@ -543,7 +543,7 @@ class EngineManager:
             # 获取 gpu_lock，等待当前 OCR 操作完成后再切换
             async with self._gpu_lock:
                 self._raise_if_runtime_rejected()
-                self._raise_if_termination_failed()
+                self.raise_if_termination_failed()
                 # 等待在途 OCR 时 worker/server 仍可能退出；真正拆旧进程前
                 # 再检查一次。受控 Paddle restart 在持锁期间由
                 # _worker_restart_active 排除，完成握手后这里会看到 ready。
@@ -581,9 +581,13 @@ class EngineManager:
     async def release_for_inference(self) -> None:
         """沿用切换锁顺序，确认旧 worker 和 server 退出后才允许占用同卡。"""
         async with self._switch_lock, self._gpu_lock:
-            self._raise_if_termination_failed()
+            self.raise_if_termination_failed()
             self._raise_if_runtime_rejected()
-            await self._shutdown_current(strict=True)
+            try:
+                await self._shutdown_current(strict=True)
+            except asyncio.CancelledError:
+                self.raise_if_termination_failed()
+                raise
 
     async def shutdown(self) -> None:
         """应用关闭时调用：释放引擎 + ppocr-server。"""
@@ -851,7 +855,7 @@ class EngineManager:
     ) -> SupervisedProcess:
         """启动 server；production 把底层 spawn 异常收口为稳定摘要。"""
         self._raise_if_runtime_rejected()
-        self._raise_if_termination_failed()
+        self.raise_if_termination_failed()
         try:
             return await self._supervisor.spawn(
                 argv,
@@ -1064,7 +1068,6 @@ class EngineManager:
         try:
             await self._supervisor.terminate_tree(proc, grace_seconds=0.0)
         except BaseException:
-            self._record_termination_failure(ProcessTerminationError(proc.pid))
             logger.error(
                 "ppocr-server 取消收口未确认: code=%s",
                 ProcessTerminationError.code,
@@ -1087,7 +1090,7 @@ class EngineManager:
         proc = self._ppocr_server_proc
         logger.info("关闭 ppocr-server 进程组 (pid=%s)...", proc.pid)
 
-        termination_unconfirmed = False
+        confirmed = False
         try:
             # 进程杀掉 → stdout/stderr EOF → drain 自然退出。这里先 cancel
             # 再 gather 是兜底，避免 drain 卡在 readline 间隙无法退出。
@@ -1103,22 +1106,24 @@ class EngineManager:
                     self._default_config.paddle_server_shutdown_timeout
                 ),
             )
+            confirmed = True
         except asyncio.CancelledError:
-            termination_unconfirmed = not (
-                await self._confirm_server_termination_after_cancel(proc)
-            )
+            confirmed = await self._confirm_server_termination_after_cancel(proc)
             raise
-        except ProcessTerminationError as exc:
-            termination_unconfirmed = True
-            self._record_termination_failure(exc)
+        except ProcessTerminationError:
             raise
+        except Exception as exc:
+            # 收回管道或等待进程的意外异常同样不能证明整棵进程树已经退出。
+            raise ProcessTerminationError(proc.pid) from exc
         finally:
             # drain task 无论何种路径都清空；无法确认进程树消失时必须保留
             # proc/config 句柄与 manager latch，不能伪装清理成功后重建。
             self._ppocr_drain_tasks = []
-            if not termination_unconfirmed:
+            if confirmed:
                 self._ppocr_server_proc = None
                 self._ppocr_server_config = None
+            else:
+                self._record_termination_failure(ProcessTerminationError(proc.pid))
 
         logger.info("ppocr-server 进程组已关闭")
 

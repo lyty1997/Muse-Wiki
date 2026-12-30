@@ -25,6 +25,7 @@ import { SourceImageList } from "./SourceImageList";
 interface SourceImagePanelProps {
   readonly taskId: string;
   readonly images: readonly string[];
+  readonly pending?: boolean;
   /** 光标块 bbox 高亮（Epic E）；仅文档编辑模式传入，缺省不高亮。 */
   readonly highlight?: SourceImageHighlight | undefined;
   /** 处理图高亮：true 时源图栏改显处理图（PPT 矫正 / content_crop 裁剪，§13/§15）；
@@ -42,7 +43,7 @@ export const SourceImagePanel = forwardRef<
   SourceImagePanelProps
 >(function SourceImagePanel(
   { taskId, images, highlight, processed = false, docDir, layoutPages,
-    showOverlay = false },
+    showOverlay = false, pending = false },
   scrollRef,
 ): React.JSX.Element {
   const { t } = useTranslation();
@@ -55,6 +56,8 @@ export const SourceImagePanel = forwardRef<
         ref={scrollRef}
         taskId={taskId}
         images={items}
+        deferOffscreen
+        empty={pending ? <p role="status">{t("common.loading")}</p> : undefined}
         listClassName="source-images-list"
         imageClassName="source-image-item"
         highlight={highlight}

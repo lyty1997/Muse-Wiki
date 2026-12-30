@@ -285,8 +285,8 @@ N2 是漏了一条 lexicon 支路。治本 = 把强制点收敛成**唯一一个
 六条出云路径——doc 段级 `refine`、gap `fill_gap`、整篇 `final_refine`、code `refine`/`repair`/`audit`——
 **全部汇入 `_call_llm`**（code 三个 refiner 内部都调 `self._base._call_llm`）。
 
-`CloudLLMRefiner` 与 `LocalLLMRefiner` 都是 `BaseLLMRefiner` 的**空壳子类**（无方法覆盖），
-共用同一个 `_call_llm`。因此闸口只需加固这一个方法，且**必须按 provider 区分**（本地不出云不脱）。
+`CloudLLMRefiner` 与 `LocalLLMRefiner` 共用 `BaseLLMRefiner._call_llm`。
+本机轮换只在参数构建和限流阶段准备服务，仍经过同一请求闸口，按 provider 区分出云策略。
 
 **复用既有 chokepoint，不新建发云函数**：现状 `_call_llm` 已是「熔断 + 限流 + 发包」的收口点，
 只是对 `kwargs` 零检查零脱敏（收口点 ≠ 闸口）。把它从收口点**升级成闸口**最省改动、最难绕过——
@@ -297,7 +297,7 @@ N2 是漏了一条 lexicon 支路。治本 = 把强制点收敛成**唯一一个
 `_call_llm` 入口（`provider == "cloud"` 且策略存在时）强制：
 
 1. **block_cloud 拒发（堵 N1）**：`if policy.block_cloud: raise CloudEgressBlockedError(...)`，
-   在 `breaker.before_call()` **之前**抛——不占 semaphore、不计费、不触发熔断 `on_failure`。
+   在 `breaker.before_call()` **之前**抛，不占 semaphore、不计费、不计入熔断窗口。
    六条路径的调用方现状**均有** `try/except → 回退原文/reassembled`（`_refine_segment_with_cache`、
    `fill_gap`、`_final_refine` 的 `gather(return_exceptions=True)`、code 三 refiner 各自的 except），
    异常天然被接住 = 「这一步退原文」，与现有 fail-closed 行为一致。

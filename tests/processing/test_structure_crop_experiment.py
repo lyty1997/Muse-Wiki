@@ -18,6 +18,7 @@ import pytest
 from numpy.typing import NDArray
 
 from docrestore.models import LayoutRegion, TextLine
+from docrestore.processing.preocr_experiment import detect_bright_quad
 from docrestore.processing.structure_crop_experiment import (
     StructureCropDecision,
     propose_structure_crop,
@@ -35,6 +36,45 @@ def display_photo() -> NDArray[np.uint8]:
         (220, 220, 220),
     )
     return image
+
+
+def test_obstructed_bottom_edge_but_not_top_notch() -> None:
+    """同样面积的单凹角，只有下沿局部遮挡可以保留四角。"""
+    photo = np.full((750, 1000, 3), 20, dtype=np.uint8)
+    polygon = np.array([[20, 140], [980, 140], [980, 610], [670, 530], [20, 610]])
+    cv2.fillPoly(photo, [polygon], (215, 215, 215))
+    proposal = detect_bright_quad(photo)
+    assert proposal is not None
+    assert min(p[1] for p in proposal.quad[2:]) >= 600
+    assert detect_bright_quad(np.flipud(photo).copy()) is None
+
+
+def test_three_panes_preserve_independent_crossing_figure() -> None:
+    """整屏表格与控件同在时识别主栏；横贯分界的独立插图不能按工具栏移除。"""
+    image = np.full((600, 1000, 3), 210, dtype=np.uint8)
+    labels = ["Q搜索", "首页", "三目录", *(f"类别 {k}" for k in range(8))]
+    lines = [
+        TextLine((30, 70 + 40 * k, 200, 90 + 40 * k), s, 0.97)
+        for k, s in enumerate(labels)
+    ] + [
+        TextLine((850, 70 + 40 * k, 930, 90 + 40 * k), s, 0.96)
+        for k, s in enumerate(["Outline", *(f"Item {k}" for k in range(9))])
+    ] + [
+        TextLine((320, 100 + 40 * k, 660, 120 + 40 * k), f"段落 {k}", 0.98)
+        for k in range(5)
+    ]
+    frame = LayoutRegion((10, 20, 985, 599), "table", "")
+    inner = LayoutRegion((290, 80, 720, 520), "table", "")
+    result = propose_structure_crop(image, [frame, inner], lines, canvas_stage=True)
+    assert result.box is not None
+    assert 200 < result.box[0] <= inner.bbox[0]
+    assert inner.bbox[2] <= result.box[2] < 850
+    assert result.interface_regions == ((frame.label, frame.bbox),)
+    figure = LayoutRegion((400, 400, 940, 600), "image", "")
+    before = propose_structure_crop(image, [frame, figure], lines, canvas_stage=True)
+    assert before.box is None or before.box[2] >= figure.bbox[2]
+    ambiguous = propose_structure_crop(image, [frame], lines[1:], canvas_stage=True)
+    assert not ambiguous.interface_regions
 
 
 def _evidence() -> tuple[list[LayoutRegion], list[TextLine]]:

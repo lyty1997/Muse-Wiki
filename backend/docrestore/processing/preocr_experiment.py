@@ -15,6 +15,7 @@ from typing import cast
 
 import cv2
 import numpy as np
+from cv2.typing import MatLike
 from numpy.typing import NDArray
 
 from docrestore.models import LayoutRegion, PageOCR, TextLine
@@ -31,6 +32,26 @@ class ScreenProposal:
 
     quad: tuple[Point, Point, Point, Point]
     area_ratio: float
+
+
+def _screen_corners(contour: MatLike, height: int) -> MatLike:
+    """仅恢复下沿单处内凹的四个原有外角，不把一般多边形拟合成矩形。"""
+    points = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
+    if len(points) != 5:
+        return points
+    hull = cv2.convexHull(contour)
+    corners = cv2.approxPolyDP(hull, 0.02 * cv2.arcLength(hull, True), True)
+    if len(corners) != 4 or cv2.contourArea(contour) < 0.85 * cv2.contourArea(hull):
+        return points
+    tolerance = 0.03 * height
+    extra = [
+        pt for pt in points[:, 0]
+        if np.min(np.linalg.norm(corners[:, 0] - pt, axis=1)) > tolerance
+    ]
+    if len(extra) != 1 or extra[0][1] <= 0.6 * height:
+        return points
+    point = float(extra[0][0]), float(extra[0][1])
+    return corners if cv2.pointPolygonTest(corners, point, True) > tolerance else points
 
 
 def detect_bright_quad(image: Image) -> ScreenProposal | None:
@@ -54,7 +75,7 @@ def detect_bright_quad(image: Image) -> ScreenProposal | None:
     area = cv2.contourArea(contour) / (scaled_height * 1000)
     if not 0.45 <= area <= 0.82:
         return None
-    points = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
+    points = _screen_corners(contour, scaled_height)
     if points.shape[0] != 4:
         return None
     points = points.reshape(-1, 2).astype(np.float32)

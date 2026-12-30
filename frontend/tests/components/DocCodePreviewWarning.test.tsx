@@ -51,12 +51,31 @@ it("切换同名页分册期间不能沿用上册的处理图和版面", async (
   await user.click(await screen.findByRole("button", { name: "版面全览" }));
   expect(container.querySelector("img")?.src).toContain("/processed-image");
   await user.click(screen.getByRole("button", { name: /two/u }));
-  expect(decodeURIComponent(container.querySelector("img")?.src ?? ""))
-    .toContain("/source-images/two/p.png");
+  expect(vi.mocked(getTaskLayout).mock.calls.at(-2)?.[2]?.aborted).toBe(true);
+  expect(container.querySelector("img")).toBeNull();
   expect(screen.queryByRole("button", { name: "版面全览" })).toBeNull();
   loaded({ pages: [], processed: true });
   await screen.findByRole("button", { name: "版面全览" });
   expect(container.querySelector("img")?.src).toContain("/processed-image?name=p.png&doc_dir=two");
+});
+
+it("无版面时仍显示本册原图，保留离屏锚点但不急载整册", async () => {
+  const names = Array.from({ length: 22 }, (_, i) => `p${String(i)}.png`);
+  vi.mocked(listSourceImages).mockResolvedValueOnce({
+    task_id: "sample", images: names, files: [],
+  });
+  const { container } = render(
+    <LanguageProvider>
+      <DocCodePreview taskId="sample" onResultsChange={vi.fn()} results={[{
+        task_id: "sample", output_path: "", markdown: "合成正文", error: "", warnings: [],
+      }]} />
+    </LanguageProvider>,
+  );
+  const images = await screen.findAllByRole("img");
+  expect(images).toHaveLength(names.length);
+  expect(images[0]?.getAttribute("src")).toContain("/source-images/");
+  expect(images.at(-1)?.getAttribute("loading")).toBe("lazy");
+  expect(container.querySelectorAll("[data-page]")).toHaveLength(names.length);
 });
 
 it("在同一任务对照文档后返回代码视图，未保存的草稿仍在", async () => {

@@ -285,8 +285,8 @@ class BaseLLMRefiner:
         - llm.sem_wait：等待 llm_semaphore（定位并发瓶颈）
         - llm.api_call：真实 litellm 网络/重试耗时（定位上游慢）
 
-        熔断器处于 open 时直接抛 LLMCircuitOpenError（不占用 semaphore，
-        不记 timing log），由上层 fallback 捕获退到原文/reassembled。
+        熔断期间在排队前快速拒绝，等待过程中跨窗口则在发送前重新核验。
+        LLMCircuitOpenError 由上层捕获，按当前模式回退已检查的原文。
 
         出云闸口（#67）：在熔断/限流之前强制 fail-closed 拒发 + 实体兜底脱敏
         （本地和云端调用共用策略）；拒发抛 CloudEgressBlockedError，
@@ -310,7 +310,7 @@ class BaseLLMRefiner:
         # 熔断按 (model, api_base) 维度隔离：同 model 不同中转站独立计费
         breaker = await get_breaker(model, api_base)
         try:
-            await breaker.before_call()
+            generation = await breaker.before_call()
         except LLMCircuitOpenError:
             _timing_logger.info(
                 "llm_call model=%s status=circuit_open wait_s=0.000 "
@@ -319,39 +319,39 @@ class BaseLLMRefiner:
             )
             raise
 
-        wait_start = time.monotonic()
-        # before_call 在 HALF_OPEN 会置 _probe_in_flight=True。从这里到
-        # on_success/on_failure 之间任何 CancelledError（rate_limit 获取 /
-        # api_call 期间被取消）都必须清除探测占位，否则熔断器永久卡在 HALF_OPEN。
+        # 准入后所有退出路径只结算一次。只有实际传输能给出提供方成功或失败。
+        success: bool | None = None
         try:
+            wait_start = time.monotonic()
             async with self._rate_limit():
+                # 排队或本机加载跨过熔断窗口时，旧名额不能绕开本轮的唯一探测。
+                generation = await breaker.before_call(generation)
                 wait_s = time.monotonic() - wait_start
                 prof.record_external("llm.sem_wait", wait_s, model=model)
                 call_start = time.monotonic()
-                status = "ok"
                 try:
                     with prof.stage(
                         "llm.api_call", model=model, input_chars=msg_chars,
                     ):
-                        response = await litellm.acompletion(**kwargs)
-                except Exception:
-                    status = "error"
-                    await breaker.on_failure()
-                    raise
-                else:
-                    await breaker.on_success()
-                    return response
+                        try:
+                            response = await litellm.acompletion(**kwargs)
+                        except Exception:
+                            success = False
+                            raise
+                        success = True
+                        return response
                 finally:
+                    status = "aborted" if success is None else (
+                        "ok" if success else "error"
+                    )
                     call_s = time.monotonic() - call_start
                     _timing_logger.info(
                         "llm_call model=%s status=%s wait_s=%.3f call_s=%.3f "
                         "input_chars=%d",
                         model, status, wait_s, call_s, msg_chars,
                     )
-        except asyncio.CancelledError:
-            # 取消不是 provider 失败：清除半开探测占位，原样上抛。
-            await breaker.on_probe_aborted()
-            raise
+        finally:
+            await breaker.after_call(generation, success=success)
 
     async def refine(
         self, raw_markdown: str, context: RefineContext,

@@ -3226,7 +3226,10 @@ async def get_task_layout(
             )
             if not valid_doc_pages:
                 return None
-            processed = _has_processed_files(
+            processed = any(
+                doc_lookups[page.filename].image_path is not None
+                for page in valid_doc_pages
+            ) if doc_lookups is not None else _has_processed_files(
                 target_dir,
                 task,
                 [page.filename for page in valid_doc_pages],
@@ -3278,7 +3281,10 @@ async def get_task_layout(
             )
             if not valid_ppt_pages:
                 return None
-            processed = _has_processed_files(
+            processed = any(
+                ppt_lookups[page.filename].image_path is not None
+                for page in valid_ppt_pages
+            ) if ppt_lookups is not None else _has_processed_files(
                 target_dir,
                 task,
                 [page.filename for page in valid_ppt_pages],

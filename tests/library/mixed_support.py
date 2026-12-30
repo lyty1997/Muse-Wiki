@@ -47,11 +47,19 @@ _START = "<a hidden>秘密甲 /a"
 _MAIL = "b@example.org"
 _RETRY = _START + "+"
 _REMOVE = (_RETRY, _START)
+_WEB_START = "<a hidden>秘密甲 "
+_BARE = "https://lab.org_&"
+_NAMED = _BARE + "amp;"
 PASSAGES = {
     "mixed": Passage(),
     "mail": Passage(_RETRY, _MAIL + " 丙", "</a>", _REMOVE),
     "encoded": Passage(_RETRY, _MAIL.replace("@", "&#64;") + " 丙", "</a>", _REMOVE),
     "guarded": Passage(_START + _MAIL + " 密</a>", " 丙", "", (_START, _RETRY)),
+    # 两种写法解码后相同。原始尾串决定后文与图片是否仍在隐藏链接内。
+    "web-visible": Passage(_WEB_START, _NAMED + " 丙", "</a>", (_NAMED, _BARE)),
+    "web-hidden": Passage(
+        _WEB_START + _BARE + " 密</a>", " 丙", "", (_BARE, _NAMED),
+    ),
 }
 
 
@@ -177,6 +185,8 @@ async def check_mixed_reading(
     assert not any(value in text for value in (_NOTE, _LEAK, _ALT, "[y]:"))
     if _MAIL in passage.hidden:
         assert _MAIL not in text
+    if _BARE in passage.hidden:
+        assert _BARE not in text
     attachment = await desk.get(
         f"{url(saved)}/assets/{image.attachment}", params={"role": "attachment"},
     )

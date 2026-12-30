@@ -32,6 +32,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
+import cv2
 from httpx import AsyncClient
 from PIL import Image
 
@@ -310,6 +311,47 @@ async def test_processed_image_served_content_crop(
         params={"name": "IMG_0001.jpg"},
     )
     assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_geometry_rechecks_bytes_but_decodes_once(
+    api_client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """发布后反复读版面及处理图仍校验文件，同尺寸同时间替换不能复用旧图。"""
+    import os
+    from unittest.mock import Mock
+
+    out = tmp_path / "verified"
+    out.mkdir()
+    write_doc_layout(out, _small_layout())
+    source = tmp_path / "IMG_0001.jpg"
+    _save_image(source)
+    derived = out / "derived.png"
+    Image.new("RGB", (32, 24), (13, 81, 107)).save(derived)
+    data = derived.read_bytes()
+    decoder = Mock(wraps=cv2.imdecode)
+    monkeypatch.setattr(cv2, "imdecode", decoder)
+    publish_geometry_reference(
+        output_dir=out, page_filename=source.name, original_image_path=source,
+        geometry_image_path=derived, coordinate_space="derived",
+        geometry_sha256=hashlib.sha256(data).hexdigest(), image_size=(32, 24),
+    )
+    _inject_task("t-recheck", out, image_dir=tmp_path)
+    url = "/api/v1/tasks/t-recheck"
+    for _ in range(2):
+        assert (await api_client.get(f"{url}/layout")).json()["processed"]
+        response = await api_client.get(
+            f"{url}/processed-image", params={"name": source.name},
+        )
+        assert response.content == data
+    assert decoder.call_count <= 1
+    before = derived.stat()
+    derived.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    os.utime(derived, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert (await api_client.get(f"{url}/layout")).status_code == 404
+    assert (await api_client.get(
+        f"{url}/processed-image", params={"name": source.name},
+    )).status_code == 404
 
 
 @pytest.mark.asyncio
