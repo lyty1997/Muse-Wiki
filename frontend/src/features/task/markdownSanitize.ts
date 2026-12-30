@@ -35,6 +35,7 @@ import type remarkParse from "remark-parse";
 
 import { inlineMath } from "./inlineMath";
 import { decodeTableMath } from "./protectedRegions";
+import { visibleCaptions, visibleTaskContent } from "./taskVisibility";
 
 export const PREVIEW_SANITIZE_SCHEMA = {
   ...defaultSchema,
@@ -99,9 +100,21 @@ const decodeTableFormulas: ReturnType<typeof rehypeKatex> = (tree, file) => {
  * `rehypeKatex`（渲染数学）。KaTeX 放最后，使其输出的 MathML / 带样式 span 不被
  * sanitize 剥掉；用户不可信 HTML 已先过 sanitize，KaTeX 输出本身安全（见上）。
  */
-export const PREVIEW_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
-  rehypeRaw,
+const sanitizeAndRender: NonNullable<Options["rehypePlugins"]> = [
   [rehypeSanitize, PREVIEW_SANITIZE_SCHEMA],
   () => decodeTableFormulas,
   [rehypeKatex, KATEX_OPTIONS],
 ];
+
+// 资料库阅读器已在原文位置上投影，不能在块内重新推断文档的隐藏范围。
+export const PREVIEW_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
+  rehypeRaw, ...sanitizeAndRender,
+];
+
+export const TASK_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
+  ...PREVIEW_REMARK_PLUGINS, visibleCaptions,
+];
+
+export function taskRehypePlugins(anchors: ReadonlySet<string>): NonNullable<Options["rehypePlugins"]> {
+  return [rehypeRaw, () => visibleTaskContent(anchors), ...sanitizeAndRender];
+}

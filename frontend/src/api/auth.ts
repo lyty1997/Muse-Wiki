@@ -1,3 +1,12 @@
+/*
+ * SPDX-FileCopyrightText: 2026 lyty1997
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * This file contains material from the public DocRestore baseline at
+ * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+ * DocRestore Pro modified this file after 2026-07-03.
+ */
+
 /**
  * API Token 管理（localStorage 持久化）
  *
@@ -6,6 +15,20 @@
  */
 
 const TOKEN_KEY = "docrestore_api_token";
+const listeners = new Set<() => void>();
+
+/** storage 只通知其他标签页。同页写入后也要让资源使用方重读当前值。 */
+export function subscribeApiToken(notify: () => void): () => void {
+  const onStorage = (event: StorageEvent): void => {
+    if (event.key === TOKEN_KEY || event.key === null) notify();
+  };
+  listeners.add(notify);
+  globalThis.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(notify);
+    globalThis.removeEventListener("storage", onStorage);
+  };
+}
 
 /** 从 localStorage 加载 token */
 export function loadApiToken(): string {
@@ -20,11 +43,12 @@ export function saveApiToken(token: string): void {
   } else {
     localStorage.removeItem(TOKEN_KEY);
   }
+  for (const notify of listeners) notify();
 }
 
 /** 清除已保存的 token */
 export function clearApiToken(): void {
-  localStorage.removeItem(TOKEN_KEY);
+  saveApiToken("");
 }
 
 /** 构建 Authorization header（token 为空时返回空对象） */

@@ -16,8 +16,9 @@
  * - 点击原图打开通用 lightbox
  */
 
-import { forwardRef, useMemo, useState } from "react";
+import { forwardRef, useMemo, useState, useSyncExternalStore } from "react";
 
+import { loadApiToken, subscribeApiToken } from "../api/auth";
 import { getProcessedImageUrl, getSourceImageUrl } from "../api/client";
 import type { LayoutPagePayload } from "../api/schemas";
 import type { SourceImageHighlight } from "../features/task/blockHighlight";
@@ -60,7 +61,8 @@ export const SourceImageList = forwardRef<
   },
   scrollRef,
 ): React.JSX.Element {
-  const [lightboxSrc, setLightboxSrc] = useState<string | undefined>();
+  useSyncExternalStore(subscribeApiToken, loadApiToken);
+  const [lightboxImage, setLightboxImage] = useState<string | undefined>();
 
   // 版面全览：按原图基名（filename === pageKey）索引各页块，逐图 O(1) 取该页全览。
   const pageByKey = useMemo(() => {
@@ -111,7 +113,7 @@ export const SourceImageList = forwardRef<
                 className={imageClassName}
                 // lightbox 恒开原图：全屏无 bbox 叠框，原图更清晰，且避开处理图
                 // 404 时闭包仍抓着失效 displaySrc 导致点开裂图。
-                onClick={() => { setLightboxSrc(src); }}
+                onClick={() => { setLightboxImage(image.name); }}
                 onError={
                   displaySrc === src
                     ? undefined
@@ -142,8 +144,8 @@ export const SourceImageList = forwardRef<
         })}
       </div>
       <ImageLightbox
-        src={lightboxSrc}
-        onClose={() => { setLightboxSrc(undefined); }}
+        src={lightboxImage === undefined ? undefined : getSourceImageUrl(taskId, lightboxImage)}
+        onClose={() => { setLightboxImage(undefined); }}
       />
     </>
   );

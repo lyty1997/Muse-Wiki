@@ -16,8 +16,10 @@ export function markdownEvents(
   text: string, options: { math?: boolean | "inline" } = {},
 ): ReturnType<typeof postprocess> {
   const chunks = preprocess()(text, undefined, true);
-  const extensions = [gfm()];
-  if (options.math) {
+  // GFM 表、删除线、脚注、任务框和三类裸链接至少各有一个以下标记。
+  // 不可能触发时不注册扩展，避免为普通文字逐字试探邮箱等候选。原文和位置都不裁剪。
+  const extensions = /[|:~@^]|\[[\sx]\]|www\./iu.test(text) ? [gfm()] : [];
+  if (options.math && text.includes("$")) {
     const display = math({ singleDollarTextMath: false });
     extensions.push(options.math === "inline" ? { text: display.text } : display, inlineMath);
   }
@@ -329,7 +331,9 @@ function placeRegisteredPages(
     page.start = clean.length;
   }
   clean += text.slice(cursor);
-  const events = markdownEvents(clean, { math: true });
+  // 先去掉页标。除代码、数学、HTML 的必要字符外，GFM 分隔行至少含一个
+  // 竖线或冒号（单列也可以仅有对齐标记）。有疑义时仍以完整语法事件为准。
+  const events = /[<`~$\t|:]| {4}/u.test(clean) ? markdownEvents(clean, { math: true }) : [];
   const { blocks, comments } = htmlPageRegions(clean, events);
   let lastFence: string | undefined;
   let atEnd = false;

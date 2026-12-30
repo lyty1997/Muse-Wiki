@@ -13,7 +13,9 @@
 
 import { getAssetUrl } from "../../api/client";
 import { mapImageTargets } from "./imageTargets";
-import { prepareMarkdownBlocks, replacePageAnchors, transformOutsideCode } from "./protectedRegions";
+import {
+  HTML_TAG, prepareMarkdownBlocks, replacePageAnchors, transformOutsideCode,
+} from "./protectedRegions";
 import { imageNameToPageKey } from "./sourceImagePreview";
 
 export { normalizeDisplayMath } from "./protectedRegions";
@@ -24,7 +26,15 @@ export { normalizeDisplayMath } from "./protectedRegions";
  * 防止 rehype-raw 将 OCR 文本（如 <Select> <Exit>）解析为 HTML 元素导致渲染截断。
  */
 const ALLOWED_TAG_RE =
-  /^\/?\s*(?:div|img|table|colgroup|col|thead|tbody|tfoot|tr|td|th|br|hr|span|p|b|i|u|strong|em|sub|sup|ul|ol|li|a|code|pre|h[1-6]|blockquote)\b/i;
+  /^\/?\s*(?:div|img|table|colgroup|col|thead|tbody|tfoot|tr|td|th|br|hr|span|p|b|i|u|strong|em|sub|sup|ul|ol|li|a|code|pre|h[1-6]|blockquote|script|style|template|head|noscript|title)\b/i;
+
+/** 只有可能转义时才需解析保护范围。每个左尖括号都核对，包括嵌套和残缺标签。 */
+function needsEscaping(text: string): boolean {
+  for (let i = text.indexOf("<"); i !== -1; i = text.indexOf("<", i + 1)) {
+    if (!ALLOWED_TAG_RE.test(text.slice(i + 1))) return true;
+  }
+  return false;
+}
 
 /**
  * 把后端 `PageDeduplicator.merge_all_pages` 插入的 `<!-- page: xxx.jpg -->`
@@ -34,9 +44,13 @@ const ALLOWED_TAG_RE =
  * - 转成 `<span class="page-anchor" data-page="...">` 后既能被 querySelectorAll
  *   找到，也不会破坏视觉（CSS 里设零高度 / display:block）
  */
-export function injectPageAnchors(text: string, pageNames?: readonly string[]): string {
+export function injectPageAnchors(
+  text: string, pageNames?: readonly string[], anchors?: Set<string>,
+): string {
   return replacePageAnchors(text, (name) => {
-    const safe = imageNameToPageKey(name).replaceAll("&", "&amp;")
+    const key = imageNameToPageKey(name);
+    anchors?.add(key);
+    const safe = key.replaceAll("&", "&amp;")
       .replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
     return `<span class="page-anchor" data-page="${safe}"></span>`;
   }, pageNames);
@@ -56,9 +70,30 @@ export function injectPageAnchors(text: string, pageNames?: readonly string[]): 
  * 真正的 XSS 由后续 rehype-sanitize 兜底，本函数只负责渲染保真。
  */
 export function escapeNonHtmlTags(text: string): string {
+  if (!needsEscaping(text)) return text;
+  // 白名单以外的显隐容器也要先交给 HTML 构树。这里仅保留定界符，
+  // 真正的属性值、生效范围和隐式闭合在清理属性之前由渲染树决定。
+  const containers = new Map<string, number>();
+  const tags = new RegExp(HTML_TAG.source + "|<[^<>]*>", "giu");
   return transformOutsideCode(text, (plain) => plain.replaceAll(
-    /<([^>]*)>/gu,
-    (match, inner: string) => ALLOWED_TAG_RE.test(inner) ? match : `&lt;${inner}&gt;`,
+    tags, (match) => {
+      const inner = match.slice(1, -1);
+      if (match.startsWith("<!--") || ALLOWED_TAG_RE.test(inner)) return match;
+      const name = /^\/?([\w:-]+)/u.exec(inner)?.[1]?.toLowerCase();
+      if (name) {
+        const depth = containers.get(name) ?? 0;
+        // 只给这一对未知定界符放行。代码样例和闭合之后的 OCR 字面量不继承例外。
+        if (inner.startsWith("/") && depth > 0) {
+          containers.set(name, depth - 1);
+          return match;
+        }
+        if (!inner.startsWith("/") && (depth > 0 || /\s(?:hidden|aria-hidden|style)(?=[\s=/]|$)/iu.test(inner))) {
+          containers.set(name, depth + 1);
+          return match;
+        }
+      }
+      return `&lt;${inner}&gt;`;
+    },
   ), { math: true });
 }
 
@@ -71,8 +106,9 @@ export function preprocessMarkdown(
   taskId: string,
   docDir?: string,
   pageNames?: readonly string[],
+  anchors?: Set<string>,
 ): string {
-  const withAnchors = injectPageAnchors(prepareMarkdownBlocks(markdown, pageNames), pageNames);
+  const withAnchors = injectPageAnchors(prepareMarkdownBlocks(markdown, pageNames), pageNames, anchors);
   const rewritten = rewriteImageUrls(withAnchors, taskId, docDir);
   return escapeNonHtmlTags(rewritten);
 }

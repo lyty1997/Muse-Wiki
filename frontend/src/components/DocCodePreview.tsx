@@ -21,9 +21,10 @@
 
 import "katex/dist/katex.min.css";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Markdown from "react-markdown";
 
+import { loadApiToken, subscribeApiToken } from "../api/auth";
 import {
   getFilesIndex,
   getTaskLayout,
@@ -43,8 +44,8 @@ import {
 import { preprocessMarkdown } from "../features/task/markdown";
 import { previewBlockAtPointer } from "../features/task/previewBlockAtPointer";
 import {
-  PREVIEW_REHYPE_PLUGINS,
-  PREVIEW_REMARK_PLUGINS,
+  TASK_REMARK_PLUGINS,
+  taskRehypePlugins,
 } from "../features/task/markdownSanitize";
 import { filterImagesForDoc } from "../features/task/sourceImages";
 import { usePreviewScrollSync } from "../hooks/usePreviewScrollSync";
@@ -60,6 +61,30 @@ import {
   type MarkdownWysiwygEditorHandle,
 } from "./MarkdownWysiwygEditor";
 import { SourceImagePanel } from "./SourceImagePanel";
+
+interface MarkdownPreviewProps {
+  readonly text: string;
+  readonly taskId: string;
+  readonly docDir: string | undefined;
+  readonly pageNames: readonly string[] | undefined;
+}
+
+// 只隔离正文树，版面、滚动和高亮仍由外层更新。资源地址另受当前授权约束。
+const MarkdownPreview = memo(function MarkdownPreview({
+  text, taskId, docDir, pageNames,
+}: MarkdownPreviewProps): React.JSX.Element {
+  useSyncExternalStore(subscribeApiToken, loadApiToken);
+  const anchors = new Set<string>();
+  const source = preprocessMarkdown(text, taskId, docDir, pageNames, anchors);
+  return (
+    <Markdown remarkPlugins={TASK_REMARK_PLUGINS} rehypePlugins={taskRehypePlugins(anchors)}>
+      {source}
+    </Markdown>
+  );
+}, (a, b) => a.taskId === b.taskId && a.docDir === b.docDir && a.text === b.text
+  && (a.pageNames === b.pageNames || (a.pageNames !== undefined
+    && a.pageNames.length === b.pageNames?.length
+    && a.pageNames.every((name, i) => name === b.pageNames?.[i]))));
 
 interface DocCodePreviewProps {
   readonly taskId: string;
@@ -583,19 +608,13 @@ export function DocCodePreview({
               onMouseMove={canHighlight ? handlePreviewMouseMove : undefined}
               onMouseLeave={canHighlight ? handlePreviewMouseLeave : undefined}
             >
-              <Markdown
-                remarkPlugins={PREVIEW_REMARK_PLUGINS}
-                // 顺序：rehypeRaw 解析 HTML → rehypeSanitize 白名单过滤 →
-                // rehypeKatex 渲染数学公式（详见 markdownSanitize.ts）
-                rehypePlugins={PREVIEW_REHYPE_PLUGINS}
-              >
-                {preprocessMarkdown(
-                  editText,
-                  taskId,
-                  selectedDoc.doc_dir,
-                  pageNames,
-                )}
-              </Markdown>
+              <MarkdownPreview
+                key={selectedDoc.output_path}
+                text={editText}
+                taskId={taskId}
+                docDir={selectedDocDir}
+                pageNames={pageNames}
+              />
             </div>
           )}
         </div>
