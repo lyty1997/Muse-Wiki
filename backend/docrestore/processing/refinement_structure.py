@@ -30,6 +30,15 @@ class SourceBlock:
     def kind(self) -> str:
         return self.tokens[0].type
 
+    @property
+    def plain_line(self) -> bool:
+        """原始独立单行，排除不能按原位安全移动边界的结构和解码文本。"""
+        return (
+            self.independent and self.kind == "paragraph_open"
+            and "\n" not in self.raw and "\r" not in self.raw
+            and _plain(self.tokens[1]) == self.raw
+        )
+
 
 def source_blocks(doc: MarkdownDocument) -> list[SourceBlock] | None:
     """使用解析器的行号回切原字符串，无法完整覆盖时不猜位置。"""

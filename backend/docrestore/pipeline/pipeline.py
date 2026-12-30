@@ -96,6 +96,7 @@ from docrestore.processing.record_preservation import (
     preserves_tables_and_images,
     preserves_ui_examples,
 )
+from docrestore.processing.refinement_cleanup import Cleanup, clean_document
 from docrestore.processing.refinement_structure import comparison_text
 from docrestore.processing.table_dedup import dedup_html_tables, table_signature_counts
 from docrestore.llm.prompts import (
@@ -286,18 +287,52 @@ def _ppt_extended_text_count(page: PageOCR, ratio: float) -> int:
     )
 
 
-async def _report_unmerged_exact_overlap(
+async def _report_overlap(
     page: PageOCR, quality: QualityReport | None,
 ) -> None:
-    """在实际归并完成后报告仍被保留的精确来源候选。"""
+    """只在归并完成后报告实际采纳的行数或被保留的候选。"""
     candidate, page.source_exact_overlap_review = page.source_exact_overlap_review, None
-    if quality is not None and candidate is not None and not page.source_overlap_before:
+    if quality is None:
+        return
+    if page.source_overlap_before:
+        await quality.add(QualityIssue(
+            stage="merger", code="merger.overlap_applied", severity="info",
+            page=page.image_path.name,
+            message="已按相邻来源核对重拍内容",
+            metadata={"matched_lines": page.source_overlap_before},
+        ))
+    elif candidate is not None:
         await quality.add(QualityIssue(
             stage="merger", code="merger.overlap_review", severity="warn",
             page=page.image_path.name,
             message="相邻来源存在未确认重叠，已保留并待核对",
             metadata=candidate,
         ))
+
+
+async def _report_cleanup(
+    cleanup: Cleanup, pages: list[PageOCR], quality: QualityReport | None,
+) -> None:
+    if quality is None:
+        return
+    for items, applied in ((cleanup.removed, True), (cleanup.review, False)):
+        by_page: dict[int, list[dict[str, str | int]]] = {}
+        for item in items:
+            by_page.setdefault(item.page, []).append({
+                "region": item.region + 1, "count": item.count, "reason": item.reason,
+            })
+        for index, details in sorted(by_page.items()):
+            await quality.add(QualityIssue(
+                stage="llm_segment", page=pages[index].image_path.name,
+                code="llm.source_cleanup" if applied else "llm.source_cleanup_review",
+                severity="info" if applied else "warn",
+                message=("已按来源位置清理重复" if applied
+                         else "重复依据不足，已保留待核对"),
+                metadata={
+                    "page_number": index + 1, "details": details,
+                    "count": sum(int(entry["count"]) for entry in details),
+                },
+            ))
 
 
 async def _write_incomplete_code_notice(path: Path) -> str:
@@ -6264,7 +6299,7 @@ class Pipeline:
                     merger.add_page(
                         page, ocr_dirname=directory, source_join=page.source_join,
                     )
-                    await _report_unmerged_exact_overlap(page, quality)
+                    await _report_overlap(page, quality)
                 local_incomplete = local_incomplete or (
                     pii_cfg.enable
                     and any(page.pii_check_incomplete for page in pages_ref)
@@ -6349,7 +6384,7 @@ class Pipeline:
                 start = len(merger.get_markdown())
                 merger.add_page(page, page_name=name, ocr_dirname=directory,
                                 source_join=page.source_join)
-                await _report_unmerged_exact_overlap(page, quality)
+                await _report_overlap(page, quality)
                 if references.private:
                     added = references.request_ranges(merger.get_markdown(), start)
                     extractor.register_ranges(added)
@@ -6723,13 +6758,21 @@ class Pipeline:
             set(references.source_names) if references and not local_document
             else {page.image_path.name for page in pages_ref}
         )
-        if not local_document and not _preserves_document(
-            source_markdown, doc.markdown, registered, protected=pii_cfg.enable,
-        ):
+        # 只改变普通文档的成稿基准。缓存命中、模型回复和重试不能自行扩大删除范围。
+        proposed: str | None = doc.markdown
+        if not (local_document or pii_cfg.enable or repeat_fallback):
+            plan = clean_document(source_markdown, doc.markdown, pages_ref)
+            source_markdown, proposed = plan.source, plan.proposed
+            await _report_cleanup(plan, pages_ref, quality)
+        if proposed is None or (not local_document and not _preserves_document(
+            source_markdown, proposed, registered, protected=pii_cfg.enable,
+        )):
             _mark_record_preservation_failure()
             cache.discard_used_segments()
             doc = replace(doc, markdown=source_markdown, gaps=[])
             all_gaps = []
+        elif proposed != doc.markdown:
+            doc = replace(doc, markdown=proposed)
         if not local_document:
             await self._save_debug(output_dir, "reassembled.md", doc.markdown)
 
@@ -7740,7 +7783,7 @@ class Pipeline:
                 "上一轮输出把某一整页替换成“本页内容与上一页完全重复，"
                 "已去除”这类解释性注释，这是错误的。拍照页可能高度重叠，"
                 "但必须保留每个 page marker 后的有效正文和所有图片引用；"
-                "只允许删除逐字重复的句子，不允许整页删除或添加解释性注释。"
+                "逐字重复的句子也要按原位置保留，不允许整页删除或添加解释性注释。"
             ),
             is_slide=ctx.is_slide,
         )
@@ -8276,10 +8319,8 @@ class Pipeline:
         titles = "：" + ", ".join(first_dups) if include_titles else ""
         hint = (
             f"输出仍有 {len(first_dups)} 个重复的 `##` 二级标题{titles}。"
-            "请按 system 规则 2 清理——"
-            "若两次出现的内容几乎一样（跨页拍照重叠导致），保留靠前的；"
-            "若前一份明显被 OCR 截断（乱码/半句），改保留靠后的完整版。"
-            "重复的标题必须合并为一次，正文也按完整版保留。"
+            "逐处核对原文中的标题层级，保留每次出现的标题和对应正文。"
+            "不要因同名、相似或疑似截断而删除、合并章节。"
         )
         logger.info(
             "final_refine 重复 H2 重试 (%d 个)",
