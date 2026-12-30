@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """#189 逐字节核对领取后的原件、阅读文本、限制与残留。"""
 

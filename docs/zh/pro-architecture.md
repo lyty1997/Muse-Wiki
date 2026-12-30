@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 -->
 
 # DocRestore Pro 基础设施与多端架构
@@ -13,9 +13,8 @@ SPDX-License-Identifier: Apache-2.0
 >
 > 前置阅读：[pro-blockers-review.md](pro-blockers-review.md)（现状阻碍点评审，本文编号 W-*/M-*/S-*/O-* 均引用该报告）。
 >
-> 商业许可边界已于 2026-07-30 重新确认：本仓库采用“历史开源版冻结 + 全闭源商业后继”，不再按
-> feature 向公版同步。仓库级许可证和文件头已完成工程迁移，但正式 EULA、依赖/模型审计、SBOM 与
-> 真实安装包复核仍阻塞外部发行 `C0`，详见 [commercial-boundary.md](commercial-boundary.md)。
+> 2026-07-30 的闭源商业后继与 `C0` 计划仅作历史记录。现行首方源码与文档采用 AGPL-3.0-or-later，
+> 下游交付、依赖与模型审计见[许可与历史边界](commercial-boundary.md)。
 >
 > Windows 首版产品路线已于 2026-07-30 收敛为“Windows 外壳 + 托管 WSL2 Linux 运行时”，其详细
 > 契约以 [windows-wsl2-product-architecture.md](windows-wsl2-product-architecture.md) 为准；本文

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -15,7 +15,7 @@ const NETWORK_CONFIG_NAME = 'docrestore_debug_network_security_config';
 const NETWORK_CONFIG = `<?xml version="1.0" encoding="utf-8"?>
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />

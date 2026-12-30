@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""校验 Apache-2.0 授权、公开基线来源与特殊素材记录。"""
+"""校验首方 AGPL 授权、公开基线的 Apache 声明与特殊素材记录。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,14 +24,17 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "e81d31b268582df1963adf051efdb6b45316a62a"
 LICENSE_MIGRATION_SHA = "20edfc7af9e205a06fa5c2db92f831aa0562fec1"
 
-APACHE_MARKER = re.compile(
-    r"(?m)^\s*(?:#|//|\*|<!--)?\s*SPDX-License-Identifier:\s*Apache-2\.0\s*$",
+PROJECT_LICENSE = "AGPL-3.0-or-later"
+SPDX_MARKER = re.compile(
+    r"(?m)^[ \t]*(?:#|//|\*|<!--)?[ \t]*SPDX-License-Identifier:[ \t]*(.*)$",
 )
+AGPL_LICENSE_SHA256 = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
 APACHE_LICENSE_SHA256 = "75fb541130ab8660b0cf4adbd05a0c0290f00f2b0bdf8dc8204f59e5350d9eb3"
+ORIGINAL_NOTICE = "Original portions remain under Apache-2.0."
 MODIFICATION_NOTICE = "DocRestore Pro modified this file after 2026-07-03."
 
 LicenseClass = Literal[
-    "apache",
+    "agpl",
     "brand-binary",
     "deleted",
     "apache-derived",
@@ -156,7 +160,7 @@ def license_class(change: Change) -> LicenseClass:
     if change.status == "A":
         if change.path in DERIVED_ADDITIONS:
             return "apache-derived"
-        return "apache"
+        return "agpl"
     if change.status.startswith(("M", "R", "C")):
         return "apache-derived"
     raise ValueError(
@@ -240,14 +244,10 @@ def check_repository_contract() -> list[str]:
 
     root_license = (ROOT / "LICENSE").read_bytes()
     preserved_license = (ROOT / "LICENSES/Apache-2.0.txt").read_bytes()
-    if root_license != preserved_license:
-        errors.append(
-            "LICENSE and LICENSES/Apache-2.0.txt differ",
-        )
-    if hashlib.sha256(root_license).hexdigest() != APACHE_LICENSE_SHA256:
-        errors.append(
-            "LICENSE does not match the original DocRestore license",
-        )
+    if hashlib.sha256(root_license).hexdigest() != AGPL_LICENSE_SHA256:
+        errors.append("LICENSE must contain the GNU AGPL v3 text")
+    if hashlib.sha256(preserved_license).hexdigest() != APACHE_LICENSE_SHA256:
+        errors.append("LICENSES/Apache-2.0.txt must preserve the original license")
 
     old_license = ROOT / "LICENSES/LicenseRef-DocRestore-Commercial.txt"
     if old_license.exists() and not old_license.read_text(
@@ -281,8 +281,14 @@ def check_repository_contract() -> list[str]:
             f"{migration_anchor}",
         )
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    if 'license = "Apache-2.0"' not in pyproject:
-        errors.append("pyproject.toml must declare the Apache-2.0 license")
+    project = tomllib.loads(pyproject).get("project", {})
+    if not isinstance(project, dict):
+        return [*errors, "pyproject.toml project must be a table"]
+    if project.get("license") != PROJECT_LICENSE:
+        errors.append(f"pyproject.toml must declare {PROJECT_LICENSE}")
+    license_files = project.get("license-files", [])
+    if not isinstance(license_files, list):
+        return [*errors, "pyproject.toml license-files must be an array"]
     for legal_file in (
         "LICENSE",
         "LICENSES/Apache-2.0.txt",
@@ -291,26 +297,26 @@ def check_repository_contract() -> list[str]:
         "THIRD_PARTY_NOTICES.md",
         "TRADEMARKS.md",
     ):
-        if f'"{legal_file}"' not in pyproject:
+        if legal_file not in license_files:
             errors.append(
                 f"pyproject.toml license-files is missing {legal_file}",
             )
     if "EULA.template.txt" in pyproject:
         errors.append("pyproject.toml must not package the draft EULA template")
-    if '"LICENSES/LicenseRef-DocRestore-Commercial.txt"' in pyproject:
+    if "LICENSES/LicenseRef-DocRestore-Commercial.txt" in pyproject:
         errors.append("pyproject.toml must not package the historical license")
 
     for package_root in ("frontend", "mobile"):
         package_json = _load_json_object(ROOT / package_root / "package.json")
-        if package_json.get("license") != "Apache-2.0":
+        if package_json.get("license") != PROJECT_LICENSE:
             errors.append(
-                f"{package_root}/package.json license must be Apache-2.0",
+                f"{package_root}/package.json license must be {PROJECT_LICENSE}",
             )
 
         lock_path = f"{package_root}/package-lock.json"
         package_lock = _load_json_object(ROOT / lock_path)
-        if package_lock.get("license") != "Apache-2.0":
-            errors.append(f"{lock_path} root license must be Apache-2.0")
+        if package_lock.get("license") != PROJECT_LICENSE:
+            errors.append(f"{lock_path} root license must be {PROJECT_LICENSE}")
         packages = package_lock.get("packages")
         if not isinstance(packages, dict):
             errors.append(f"{lock_path} packages must be an object")
@@ -320,30 +326,30 @@ def check_repository_contract() -> list[str]:
                 errors.append(f"{lock_path} is missing packages['']")
             elif (
                 cast(dict[object, object], root_package).get("license")
-                != "Apache-2.0"
+                != PROJECT_LICENSE
             ):
                 errors.append(
-                    f"{lock_path} packages[''].license must be Apache-2.0",
+                    f"{lock_path} packages[''].license must be {PROJECT_LICENSE}",
                 )
 
     sidebar = (
         ROOT / "frontend/src/components/Sidebar.tsx"
     ).read_text(encoding="utf-8")
-    for key in ("sidebar.copyright", "sidebar.licenseSummary"):
+    for key in ("sidebar.copyright", "sidebar.licenseSummary", "sidebar.projectSource"):
         if key not in sidebar:
             errors.append(f"Sidebar is missing the {key} product notice")
     for language in ("zh-CN", "zh-TW", "en"):
         translations = (ROOT / f"frontend/src/i18n/{language}.ts").read_text(
             encoding="utf-8",
         )
-        if '"sidebar.licenseSummary": "Apache License 2.0"' not in translations:
-            errors.append(f"{language}: Sidebar must display Apache License 2.0")
+        if f'"sidebar.licenseSummary": "{PROJECT_LICENSE}"' not in translations:
+            errors.append(f"{language}: Sidebar must display {PROJECT_LICENSE}")
 
     return errors
 
 
 def check_changed_paths(changes: list[Change]) -> list[str]:
-    """逐路径校验 Apache 声明、上游修改说明和素材来源。"""
+    """逐路径校验 AGPL 声明、上游原始授权、修改说明和素材来源。"""
 
     errors: list[str] = []
     provenance = (
@@ -383,10 +389,13 @@ def check_changed_paths(changes: list[Change]) -> list[str]:
             )
             continue
 
-        if not APACHE_MARKER.search(head):
+        identifiers = {s.strip() for s in SPDX_MARKER.findall(head)}
+        if identifiers != {PROJECT_LICENSE}:
             errors.append(
-                f"{change.path}: first-party change must use Apache-2.0",
+                f"{change.path}: first-party change must use {PROJECT_LICENSE}",
             )
+        if expected == "apache-derived" and ORIGINAL_NOTICE not in head:
+            errors.append(f"{change.path}: missing original Apache-2.0 notice")
         if expected == "apache-derived" and MODIFICATION_NOTICE not in head:
             errors.append(
                 f"{change.path}: missing public-baseline modification notice",

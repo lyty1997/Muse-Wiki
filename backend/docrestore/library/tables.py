@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """从原始 Markdown 和 HTML 恢复物理表格，再与现有导出网格交叉核对。"""
 

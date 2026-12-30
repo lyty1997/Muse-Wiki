@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """在测试独立进程实启 Uvicorn。使用合成发布树和不加载模型的 OCR 引擎。"""
 

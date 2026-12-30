@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """删除所有版本。停读、逻辑清理、文件复核各自耐久，允许按同一操作续办。"""
 

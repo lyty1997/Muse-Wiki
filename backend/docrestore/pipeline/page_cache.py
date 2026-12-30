@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """分配逐页 OCR 的写入目录，旧引擎仍可按实际输入的 stem 写缓存。"""
 

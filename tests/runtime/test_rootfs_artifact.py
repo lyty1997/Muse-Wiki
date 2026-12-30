@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """可复现 WSL rootfs artifact 的 Linux-only、安全与审计验收。"""
 
@@ -1227,6 +1227,9 @@ def test_double_clean_build_is_byte_identical_and_auditable(tmp_path: Path) -> N
     sbom = json.loads((first / SBOM_FILENAME).read_text(encoding="utf-8"))
     assert sbom["bomFormat"] == "CycloneDX"
     assert sbom["specVersion"] == "1.6"
+    assert sbom["metadata"]["component"]["licenses"] == [
+        {"expression": "AGPL-3.0-or-later"},
+    ]
     assert sbom["metadata"]["tools"]["components"][0]["hashes"] == [
         {
             "alg": "SHA-256",

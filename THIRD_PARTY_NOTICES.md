@@ -7,6 +7,10 @@
 
 ## Historical DocRestore baseline
 
+The current [AGPL-3.0-or-later license](LICENSE) for Muse-Wiki does not
+change the license terms of third-party components, model weights, fonts,
+brand assets, user materials or previously licensed DocRestore portions.
+
 This repository contains material from the historical public DocRestore
 project under Apache License 2.0. The exact baseline, modification rules,
 and preserved license text are recorded in

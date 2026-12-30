@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
@@ -8,6 +8,12 @@ DocRestore Pro modified this file after 2026-07-03.
 -->
 
 # 开发进度
+
+## 2026-12-30 · 首方许可改为 AGPL-3.0-or-later
+
+根许可证采用 GNU AGPL 第 3 版原文，首方代码和文档允许选用后续版本。文件头、包元数据、
+界面和运行时清单同步标记。上游 Apache 正文与原有授权、版权和修改声明继续保留。
+第三方和素材边界、网络服务提供对应源码的要求见[许可说明](commercial-boundary.md)。
 
 ## 2026-12-30 · 测试资料与公开源码分离
 

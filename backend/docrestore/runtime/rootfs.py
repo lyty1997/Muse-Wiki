@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """从干净 base tar 与已验证 runtime prefix 构建内部-only ``.wsl``。"""
 
@@ -78,7 +78,7 @@ _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _BUILDER_SOURCE = "docrestore-rootfs-builder"
-_BUILDER_LICENSE = "Apache-2.0"
+_BUILDER_LICENSE = "AGPL-3.0-or-later"
 # 默认签名也会扫描安装后的 builder 源码，因此 marker 继续分段构造；
 # 只有带合法 Base64 body 和对应 END 的完整 block 才属于私钥泄漏。
 _PRIVATE_KEY_BLOCKS = tuple(

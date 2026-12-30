@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * This file contains material from the public DocRestore baseline at
  * 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
@@ -225,7 +225,8 @@ export const zhTW: Record<TranslationKey, string> = {
   "sidebar.apiToken": "API Token",
   "sidebar.resizeSidebar": "調整側邊欄寬度",
   "sidebar.copyright": "© 2026 DocRestore Pro",
-  "sidebar.licenseSummary": "Apache License 2.0",
+  "sidebar.licenseSummary": "AGPL-3.0-or-later",
+  "sidebar.projectSource": "專案原始碼",
 
   // ── 任務列表 ──
   "taskList.title": "任務列表",

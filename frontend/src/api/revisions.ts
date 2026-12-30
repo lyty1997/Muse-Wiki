@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 lyty1997
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
 /** 对比和确认发送同一清单。读回仅按固定版本及关联单元、材料标识寻址。 */

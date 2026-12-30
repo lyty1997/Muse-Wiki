@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """只在临时目录建立合成资料库。SQL 跟踪、无跟踪计时及内存采样互相隔离。"""
 

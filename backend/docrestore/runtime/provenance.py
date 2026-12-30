@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """合并受控 base 与 Paddle-only runtime prefix 的逐文件 provenance。"""
 
@@ -91,7 +91,7 @@ _MODEL_LICENSES: Mapping[str, str] = {
     "apache-2.0": "Apache-2.0",
     "mit": "MIT",
 }
-_PROJECT_LICENSE = "Apache-2.0"
+_PROJECT_LICENSE = "AGPL-3.0-or-later"
 # 角色映射记录项目自身授权。前端构建产物可含第三方组件，完整许可仍须逐制品核对。
 _ROLE_LICENSES: Mapping[str, str] = {
     "config": _PROJECT_LICENSE,

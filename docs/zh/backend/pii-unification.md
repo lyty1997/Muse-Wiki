@@ -5,7 +5,7 @@ Licensed under the Apache License, Version 2.0 (the "License").
 
 <!--
 SPDX-FileCopyrightText: 2026 lyty1997
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 
 This file contains material from the public DocRestore baseline at
 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
@@ -124,8 +124,8 @@ producer 在 `cleaner.clean(page)` 后、入队前，对 `page.cleaned_text` 调
 ### 5.1 为什么不是造轮子
 
 人名/机构名识别是成熟的 NER 任务，**先选开源**（第一性原理）。候选对比（约束：CPU 优先——GPU 留给
-OCR；依赖许可证须允许商业使用与再分发；公开基线适用 Apache-2.0，DocRestore Pro 自研修改适用商业
-许可；中文 PER/ORG 为主，代码注释含英文名需兼顾）：
+OCR，依赖须核对商业使用与再分发条件。公开基线适用 Apache-2.0，现行首方源码适用
+AGPL-3.0-or-later。中文 PER/ORG 为主，代码注释含英文名需兼顾）。
 
 | 方案 | 许可证 | 中文 PER/ORG | 体量 / 速度 | 与本项目契合 |
 |---|---|---|---|---|

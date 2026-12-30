@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """紧急兜底：atexit 登记幂等、SIGHUP 清扫、同步强杀时序（#11）。
 

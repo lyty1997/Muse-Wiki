@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 lyty1997
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Expo SDK 57 临时补丁。上游 expo/expo#53410 在 SDK 58 改读 runtime.version。
 import { readFileSync, writeFileSync } from 'node:fs';

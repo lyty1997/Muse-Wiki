@@ -5,7 +5,7 @@
 - Current holder: the individual publicly known as `lyty1997`.
 - Git identities used by that individual include `lyty1997` and `Vincent-lu`.
 - Repository copyright notice:
-  `Copyright © 2026 lyty1997. Licensed under Apache-2.0.`
+  `Copyright © 2026 lyty1997. Licensed under AGPL-3.0-or-later.`
 - As confirmed by the holder on 2026-07-30, `DocRestore-pro` had not been
   opened, shared, delivered, or made accessible to another person before
   this repository-level license migration.
@@ -22,8 +22,11 @@ The historical public DocRestore baseline and rights already granted under
 Apache License 2.0 remain unaffected. See
 [`OPEN_SOURCE_PROVENANCE.md`](OPEN_SOURCE_PROVENANCE.md).
 
-On 2026-12-02 the holder chose Apache-2.0 for the current repository's
-first-party code and documentation. The license text is in [`LICENSE`](LICENSE).
+On 2026-12-02 the holder chose Apache-2.0 for first-party code and
+documentation. On 2026-12-30 the holder chose the
+[GNU Affero General Public License](LICENSE), version 3 or any later
+version, for the new revision and subsequent first-party work.
+Previously granted rights remain in effect.
 
 No statement in this file claims ownership of third-party libraries, model
 weights, fonts, tools, test data, customer data, or other materials owned by

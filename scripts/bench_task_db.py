@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """在临时任务库对照分页、锁等待、历史载入、上传引用、成稿读取与清理。只使用合成任务。"""
 

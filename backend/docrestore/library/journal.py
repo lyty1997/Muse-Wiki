@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 lyty1997
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """独立限制记录。每条先同步不可覆盖文件，再固定配置根终点，最后推进主库。"""
 
