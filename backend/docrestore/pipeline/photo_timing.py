@@ -348,6 +348,24 @@ def _elapsed(name: str) -> Iterator[None]:
 
 
 @contextmanager
+def waiting_for_resource(*, device: bool, main: bool) -> Iterator[None]:
+    """等待阶段许可时沿用进度消息。单独保留租约计时，不重复计入裸锁等待。"""
+    item = current()
+    if item is None:
+        yield
+        return
+    previous = item.display
+    action = "waitGpu" if device else "waitCanvas"
+    item.status(action, main=main)
+    try:
+        with _elapsed("gpu_wait" if device else "canvas_wait"):
+            yield
+    finally:
+        if item.display == (action, main):
+            item.display = previous
+
+
+@contextmanager
 def span(name: str, **fields: Metric) -> Iterator[None]:
     if current() is None:
         yield

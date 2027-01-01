@@ -45,6 +45,9 @@ def setup_swap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[Pipeline, LlamaSwap, AsyncMock]:
     control = AsyncMock()
+    from tests.support.llm_slot import bind_unit
+
+    bind_unit(monkeypatch)
     monkeypatch.setattr(llama_swap, "_control", control)
     monkeypatch.setattr(llama_swap, "_ready", AsyncMock())
     pipeline = Pipeline(PipelineConfig())

@@ -16,6 +16,8 @@ from dataclasses import dataclass
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from docrestore.supervisor.base import ProcessTerminationError
+
 logger = logging.getLogger(__name__)
 # 不分配给提示或生成，用于结束标记和上下文边界。
 GUARD = 32
@@ -64,6 +66,7 @@ class Count:
     prompt: int
     slot: int
     output: int | None = None
+    slots: int = 1
 
 
 # 只有可信服务执行器可提供。未开放按请求注入端点、预算或计数回读的接口。
@@ -78,12 +81,13 @@ async def authorize(counter: Meter | None, request: dict[str, object]) -> int:
                if k not in {"api_key", "base_url", "timeout", "num_retries"}}
     try:
         count = await counter(deepcopy(payload))
-    except BudgetError:
+    except (BudgetError, ProcessTerminationError):
         raise
     except Exception:
         raise BudgetError() from None
     if (not isinstance(count, Count)
             or type(count.prompt) is not int or type(count.slot) is not int
+            or type(count.slots) is not int or count.slots < 1
             or (count.output is not None
                 and (type(count.output) is not int or count.output <= 0))
             or min(count.prompt, count.slot) <= 0):
@@ -174,4 +178,5 @@ async def fixed_slot(
     limit = settings.params.get("n_predict", -1)
     if type(limit) is not int or limit == 0 or limit < -2:
         raise BudgetError()
-    return Count(len(token_ids.tokens), settings.n_ctx, limit if limit > 0 else None)
+    return Count(len(token_ids.tokens), settings.n_ctx, limit if limit > 0 else None,
+                 props.total_slots)

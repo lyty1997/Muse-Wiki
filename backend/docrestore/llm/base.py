@@ -54,6 +54,9 @@ from docrestore.models import Gap, RefineContext, RefinedResult
 from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import LLMConfig
 from docrestore.pipeline.profiler import current_profiler
+from docrestore.pipeline.leases import RequestLimit, Use
+from docrestore.pipeline.resources import Stage
+from docrestore.utils.async_lifecycle import finish_before_cancel
 
 logger = logging.getLogger(__name__)
 _timing_logger = logging.getLogger("docrestore.llm.timing")
@@ -286,7 +289,12 @@ class BaseLLMRefiner:
             yield
             return
         async with self._semaphore:
-            yield
+            sem = self._semaphore
+            if isinstance(sem, RequestLimit) and not self._config.llama_swap:
+                async with sem.leases.hold(Use(Stage.REFINE, (), calls=1)):
+                    yield
+            else:
+                yield
 
     async def _call_llm(self, kwargs: dict[str, object]) -> Any:
         """统一出口：熔断器 + 限流 + litellm.acompletion。
@@ -363,7 +371,11 @@ class BaseLLMRefiner:
                                 local=int(self._config.provider == "local"),
                                 prediction=int("prediction" in kwargs),
                             ):
-                                response = await litellm.acompletion(**kwargs)
+                                call = litellm.acompletion(**kwargs)
+                                response = (
+                                    await finish_before_cancel(call)
+                                    if self._config.llama_swap else await call
+                                )
                         except Exception:
                             success = False
                             raise

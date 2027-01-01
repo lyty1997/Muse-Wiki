@@ -47,6 +47,8 @@ from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
 from docrestore.ocr.router import _parse_model, create_engine
 from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import OCRConfig
+from docrestore.pipeline.leases import Capacity, DeviceLock, LeasePool, Use
+from docrestore.pipeline.resources import Stage
 from docrestore.privacy.sanitization import (
     opaque_text_metadata,
     stable_failure_summary,
@@ -147,13 +149,21 @@ def _lookup_gpu_name(
 @asynccontextmanager
 async def gpu_operation(
     manager: EngineManager | None, lock: asyncio.Lock | None,
+    *, stage: Stage = Stage.PRIMARY,
 ) -> AsyncIterator[None]:
     """在共用锁内复查排队期间的终态，退出前锁存本次受管树清理失败。"""
     if manager is not None:
         if lock is not None and lock is not manager.gpu_lock:
             raise ValueError("OCR 必须共享 GPU 锁")
         lock = manager.gpu_lock
-    async with photo_timing.lock(lock, "gpu") if lock is not None else nullcontext():
+    use = Use.canvas(stage, accelerated=True) if stage == Stage.LAYOUT else Use(stage)
+    pool = manager.leases if manager is not None else (
+        lock.leases if isinstance(lock, DeviceLock) else None
+    )
+    async with (
+        pool.hold(use) if pool is not None else nullcontext(),
+        photo_timing.lock(lock, "gpu") if lock is not None else nullcontext(),
+    ):
         if manager is not None:
             manager.check_inference_allowed()
             manager._raise_if_unexpected_runtime_exit()
@@ -178,6 +188,8 @@ class EngineManager:
     ) -> None:
         self._default_config = default_config
         self._gpu_lock = gpu_lock
+        self.leases = (gpu_lock.leases if isinstance(gpu_lock, DeviceLock)
+                       else LeasePool(Capacity.local(1)))
         # 进程管理经 supervisor（#11）：默认取进程级单例，测试可注入隔离实例。
         self._supervisor = (
             default_supervisor() if supervisor is None else supervisor
@@ -257,6 +269,7 @@ class EngineManager:
         """当前 worker 与 VL 所需受管 server 是否都仍存活。"""
         if (
             self._termination_failure_process_id is not None
+            or self.leases.failed
             or self._runtime_rejection_code is not None
         ):
             return False
@@ -369,11 +382,13 @@ class EngineManager:
         """锁存无法确认的受管树；当前 manager 生命周期内不可恢复。"""
         if self._termination_failure_process_id is None:
             self._termination_failure_process_id = exc.process_id
+        self.leases.fail(exc)
 
     def raise_if_termination_failed(self) -> None:
         """复用、重建和交付共用同一份终止确认结果，不能从残留句柄推断可用。"""
         process_id = self._termination_failure_process_id
         if process_id is None:
+            self.leases.check()
             return
         logger.error(
             "OCR 受管进程树终止未确认，禁止重建: code=%s",
@@ -414,6 +429,11 @@ class EngineManager:
     def on_switch_ready(self, runtime_versions: Mapping[str, str]) -> None:
         """Paddle worker 完成真实握手后同步恢复 readiness。"""
         try:
+            previous = self.leases.resident(Stage.PRIMARY)
+            if previous is not None and self._worker_restart_active:
+                self.leases.departed(previous)
+                if self._engine is not None:
+                    self.leases.observe(Stage.PRIMARY, self._engine)
             if self._switch_observer is not None:
                 self._switch_observer.on_switch_ready(runtime_versions)
         finally:
@@ -486,11 +506,14 @@ class EngineManager:
             self._current_pipeline = target_pipeline
             self._current_use_doc_unwarping = target_use_doc_unwarping
             self._current_config = config
+            self.leases.observe(Stage.PRIMARY, engine)
             self._complete_observed_switch(switch_observer)
             return engine
         except BaseException:
             logger.info("引擎切换失败，清理资源...")
             try:
+                # 若拆旧阶段已经失去终止证明，不能重复拆除同一句柄掩盖首个失败。
+                self.raise_if_termination_failed()
                 await self._shutdown_current(
                     preserve_ppocr_server=reuse_ppocr_server,
                 )
@@ -551,7 +574,10 @@ class EngineManager:
         ):
             return self._engine  # type: ignore[return-value]
 
-        async with photo_timing.lock(self._switch_lock, "switch"):
+        async with (
+            self.leases.hold(Use(Stage.PREHEAT)),
+            photo_timing.lock(self._switch_lock, "switch"),
+        ):
             self._raise_if_runtime_rejected()
             self.raise_if_termination_failed()
             # ready 后的 worker/server 意外退出是 host 终态，不是一次普通
@@ -617,14 +643,17 @@ class EngineManager:
             self.raise_if_termination_failed()
             self._raise_if_runtime_rejected()
             try:
-                await self._shutdown_current(strict=True)
+                await self._shutdown_current()
             except asyncio.CancelledError:
                 self.raise_if_termination_failed()
                 raise
 
     async def shutdown(self) -> None:
         """应用关闭时调用：释放引擎 + ppocr-server。"""
-        async with self._switch_lock:
+        async with (
+            self.leases.hold(Use(Stage.PREHEAT)),
+            self._switch_lock, self._gpu_lock,
+        ):
             await self._shutdown_current()
         logger.info("EngineManager 已关闭")
 
@@ -762,7 +791,6 @@ class EngineManager:
         self,
         *,
         preserve_ppocr_server: bool = False,
-        strict: bool = False,
     ) -> None:
         """关闭当前引擎；按切换类型决定是否同时关闭 ppocr-server。
 
@@ -773,25 +801,23 @@ class EngineManager:
         engine_termination_error: ProcessTerminationError | None = None
         try:
             try:
-                engine_termination_error = await self._shutdown_current_engine(
-                    strict=strict,
-                )
+                engine_termination_error = await self._shutdown_current_engine()
             finally:
                 if not preserve_ppocr_server:
                     await self._shutdown_current_server(
                         engine_termination_error,
                     )
         finally:
+            previous = self.leases.resident(Stage.PRIMARY)
+            if previous is not None and self._engine is None:
+                self.leases.departed(previous)
             self._clear_current_identity(
                 preserve_ppocr_server=preserve_ppocr_server,
             )
         if engine_termination_error is not None:
             raise engine_termination_error
 
-    async def _shutdown_current_engine(
-        self,
-        *, strict: bool = False,
-    ) -> ProcessTerminationError | None:
+    async def _shutdown_current_engine(self) -> ProcessTerminationError | None:
         """关闭 worker；终止未确认时锁存并保留句柄。"""
         engine = self._engine
         if engine is None:
@@ -820,10 +846,6 @@ class EngineManager:
             self._record_termination_failure(exc)
             return exc
         except Exception as exc:
-            if strict:
-                failure = ProcessTerminationError(0)
-                self._record_termination_failure(failure)
-                raise failure from exc
             if self._production_runtime:
                 logger.warning(
                     "引擎 shutdown 异常: %s",
@@ -831,6 +853,9 @@ class EngineManager:
                 )
             else:
                 logger.warning("引擎 shutdown 异常", exc_info=True)
+            failure = ProcessTerminationError(0)
+            self._record_termination_failure(failure)
+            return failure
         self._engine = None
         return None
 

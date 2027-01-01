@@ -30,6 +30,8 @@ from docrestore.ocr.engine_manager import EngineManager, gpu_operation
 from docrestore.ocr.hardware_profile import canvas_cpu_reason, canvas_device
 from docrestore.pipeline import canvas_timing, photo_timing
 from docrestore.pipeline.config import CanvasOCRConfig, OCRConfig
+from docrestore.pipeline.leases import Use
+from docrestore.pipeline.resources import Stage
 from docrestore.source_formats import is_page_filename, scan_images
 from docrestore.supervisor.base import StdioSpec, SupervisedProcess
 from docrestore.supervisor.posix import default_supervisor
@@ -648,6 +650,19 @@ async def _command(  # noqa: C901 — 在同一处协调进程身份、超时和
 
 
 @contextlib.asynccontextmanager
+async def canvas_host(
+    manager: EngineManager | None, stage: Stage,
+) -> AsyncIterator[None]:
+    """保留 CPU 任务的队列与内存额度，文件读写不应抢占设备执行权。"""
+    if manager is None:
+        yield
+        return
+    async with manager.leases.hold(Use.canvas(stage)):
+        manager.check_inference_allowed()
+        yield
+
+
+@contextlib.asynccontextmanager
 async def _canvas_device(
     requested: str, ocr: OCRConfig, gpu_lock: asyncio.Lock | None,
     manager: EngineManager | None,
@@ -657,14 +672,15 @@ async def _canvas_device(
         manager.check_inference_allowed()
     cpu_reason = canvas_cpu_reason(requested, ocr)
     if cpu_reason is not None:
-        yield "cpu", cpu_reason
+        async with canvas_host(manager, Stage.LAYOUT):
+            yield "cpu", cpu_reason
         return
     if manager is None:
         if requested != "auto":
             raise ValueError("GPU 画布 OCR 必须共享 GPU 锁和 EngineManager")
         yield "cpu", "unmanaged_cpu"
         return
-    async with gpu_operation(manager, gpu_lock):
+    async with gpu_operation(manager, gpu_lock, stage=Stage.LAYOUT):
         device, reason = await finish_before_cancel(
             asyncio.to_thread(canvas_device, requested, ocr),
         )
@@ -673,7 +689,8 @@ async def _canvas_device(
         if device != "cpu":
             yield device, reason
             return
-    yield device, reason
+    async with canvas_host(manager, Stage.LAYOUT):
+        yield device, reason
 
 
 async def prepare_canvas(
@@ -696,11 +713,12 @@ async def prepare_canvas(
     cancelled = threading.Event()
     book = photo_timing.current()
     photo_timing.status("snapshot")
-    with photo_timing.span("snapshot"):
-        hashes = await finish_before_cancel(
-            asyncio.to_thread(_snapshot, images, source, cancelled),
-            on_cancel=cancelled.set,
-        )
+    async with canvas_host(manager, Stage.PREPARE):
+        with photo_timing.span("snapshot"):
+            hashes = await finish_before_cancel(
+                asyncio.to_thread(_snapshot, images, source, cancelled),
+                on_cancel=cancelled.set,
+            )
     from docrestore.pipeline.page_cache import page_cache_roots
 
     siblings = await asyncio.to_thread(scan_images, images[0].parent)

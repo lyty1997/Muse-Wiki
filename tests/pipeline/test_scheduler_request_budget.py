@@ -373,12 +373,14 @@ async def test_dedicated_budget_belongs_to_the_actual_request(
 ) -> None:
     from docrestore.llm import request_budget
     from docrestore.pipeline import llama_swap
+    from tests.support.llm_slot import bind_unit
 
     swap = llama_swap.LlamaSwap(MagicMock(), "bound")
     ref = LocalLLMRefiner(swap.config())
     ref.swap = swap
     send = _capture(monkeypatch)
     swap._loaded = True
+    swap._unit = bind_unit(monkeypatch)
     captured = []
 
     async def read(

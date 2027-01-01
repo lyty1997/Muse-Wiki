@@ -110,9 +110,10 @@ async def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     monkeypatch.setattr(engines, "_prepare_ppocr_server", AsyncMock())
     monkeypatch.setattr(llama_swap, "_control", control)
     monkeypatch.setattr(llama_swap, "_ready", AsyncMock())
-    from tests.support.llm_slot import bind_slot
+    from tests.support.llm_slot import bind_slot, bind_unit
 
     bind_slot(monkeypatch)
+    bind_unit(monkeypatch)
     monkeypatch.setattr("litellm.acompletion", send)
     monkeypatch.setattr(circuit_breaker, "_breakers", {})
     db = TaskDatabase(str(tmp_path / "tasks.db"))
@@ -443,3 +444,32 @@ async def test_cancelled_release_allows_next_document(
     finally:
         leave.set()
         await asyncio.gather(*runners, return_exceptions=True)
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_owner_lost_during_request_blocks_final_file_and_reuse(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, *, private: bool,
+) -> None:
+    """传输中丢失原进程时，正常答复和来源回退都不能盖过终止未确认。"""
+    async def respond(**_: object) -> SimpleNamespace:
+        monkeypatch.setattr(llama_swap, "_runtime", AsyncMock(side_effect=OSError()))
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="synthetic"), finish_reason="stop",
+        )])
+
+    run.send.side_effect = respond
+    first = run.create("owner", private=private)
+    await run.start(first)
+    row = await run.db.get_task(first.task_id)
+    assert row is not None
+    assert row.error == first.error == ProcessTerminationError.code
+    assert first.status == TaskStatus.FAILED
+    assert first.termination_unconfirmed
+    assert not (Path(first.output_dir) / "document.md").exists()
+    second = run.create("next")
+    await run.start(second)
+    assert second.status == TaskStatus.FAILED
+    assert not second.termination_unconfirmed
+    run.send.assert_awaited_once()
+    run.engine.ocr.assert_awaited_once()
+    assert [c.args[0] for c in run.control.await_args_list] == ["stop", "start"]

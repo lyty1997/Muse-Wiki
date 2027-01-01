@@ -855,7 +855,8 @@ class TestShutdown:
         stop_ppocr_mock = AsyncMock(return_value=None)
         with (
             patch.object(manager, "_stop_ppocr_server", stop_ppocr_mock),
-            pytest.raises(asyncio.CancelledError),
+            # 未确认的物理所有者必须优先于发起关闭的取消。
+            pytest.raises(ProcessTerminationError),
         ):
             await manager.shutdown()
 

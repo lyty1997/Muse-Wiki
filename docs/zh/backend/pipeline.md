@@ -356,7 +356,7 @@ Pipeline 是“全知”层，直接依赖所有处理模块：
 |---|---|
 | `models.py` | `PipelineResult/TaskProgress/MergedDocument/Gap/...` 等数据对象 |
 | `pipeline/config.py` | `PipelineConfig` |
-| `pipeline/scheduler.py` | `PipelineScheduler`（提供共享 `gpu_lock`） |
+| `pipeline/scheduler.py` | `PipelineScheduler` 共享设备锁、请求槽和[阶段许可](scheduling-resources.md#执行许可与交接) |
 | `ocr/engine_manager.py` | `EngineManager`（按需切换引擎，管理 ppocr-server） |
 | `ocr/base.py` | `OCREngine` Protocol |
 | `processing/cleaner.py` | `OCRCleaner` |

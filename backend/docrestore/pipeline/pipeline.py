@@ -165,6 +165,7 @@ from docrestore.pipeline.profiler import (
     set_current_profiler,
 )
 from docrestore.pipeline.rate_controller import RateController
+from docrestore.pipeline.resources import Stage
 from docrestore.pipeline.page_cache import (
     ocr_batches,
     page_asset_keys,
@@ -3287,8 +3288,11 @@ class Pipeline:
         self._engine_manager = manager
 
     def _check_handover(self) -> None:
-        """各模式都能回退原文，但只有本册独占的 OCR 交接已确认才允许交付。"""
-        if self.llama_swap is not None:
+        """各模式都能回退原文，但只有受管树交接已确认才允许交付。"""
+        if self._engine_manager is not None:
+            self._engine_manager.raise_if_termination_failed()
+        if (self.llama_swap is not None
+                and self.llama_swap.manager is not self._engine_manager):
             self.llama_swap.manager.raise_if_termination_failed()
 
     def set_refiner(self, refiner: LLMRefiner) -> None:
@@ -4336,16 +4340,18 @@ class Pipeline:
         if canvas_run is not None:
             from docrestore.pipeline.canvas_ocr import (
                 audit_canvas,
+                canvas_host,
                 verify_canvas_inputs,
             )
 
             if canvas_audit_supported:
                 _report("render", 0, 1, "核验 PP、VL 与成稿...")
                 photo_timing.audit_status()
-                with photo_timing.span("audit"):
-                    review = await audit_canvas(
-                        canvas_run, output_dir, self._config.canvas_ocr,
-                    )
+                async with canvas_host(self._engine_manager, Stage.AUDIT):
+                    with photo_timing.span("audit"):
+                        review = await audit_canvas(
+                            canvas_run, output_dir, self._config.canvas_ocr,
+                        )
             else:
                 await asyncio.to_thread(verify_canvas_inputs, canvas_run)
                 review = None
@@ -5664,11 +5670,12 @@ class Pipeline:
     @contextlib.asynccontextmanager
     async def _locked_ocr_engine(
         self, binding: _OCRBinding, gpu_lock: asyncio.Lock | None,
+        *, stage: Stage = Stage.PRIMARY,
     ) -> AsyncIterator[OCREngine]:
         """等待时可能换过引擎，按原选择重新获取，避免持 GPU 锁再申请切换锁。"""
         manager = self._engine_manager
         while True:
-            async with gpu_operation(manager, gpu_lock):
+            async with gpu_operation(manager, gpu_lock, stage=stage):
                 if manager is None or manager.engine is binding.engine:
                     yield binding.engine
                     return
@@ -8321,7 +8328,9 @@ class Pipeline:
             if self._ocr_engine is None or self._engine_manager is not None:
                 raise RuntimeError("缺少本册的 OCR 引擎")
             ocr_binding = self._bind_ocr_engine(self._ocr_engine)
-        async with self._locked_ocr_engine(ocr_binding, gpu_lock) as engine:
+        async with self._locked_ocr_engine(
+            ocr_binding, gpu_lock, stage=Stage.REOCR,
+        ) as engine:
             reocr = getattr(engine, "reocr_page", None)
             if reocr is None:
                 raise RuntimeError("当前 OCR 引擎不支持重识别")

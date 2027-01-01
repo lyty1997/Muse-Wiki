@@ -66,10 +66,11 @@ class TwoBooks:
         self.book = ContextVar[str]("scheduler_leaf", default="A")
         self.log = Events()
         self.control = AsyncMock()
-        from tests.support.llm_slot import bind_slot
+        from tests.support.llm_slot import bind_slot, bind_unit
 
         bind_slot(patch)
         if armed:
+            bind_unit(patch)
             patch.setattr(llama_swap, "_control", self.control)
             patch.setattr(llama_swap, "_ready", AsyncMock())
             self.pipe.llama_swap = llama_swap.LlamaSwap(MagicMock(), "same-card")

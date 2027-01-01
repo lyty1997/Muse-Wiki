@@ -94,66 +94,92 @@ NC='\033[0m'
 log() { echo -e "${CYAN}[DocRestore]${NC} $*"; }
 err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
-_CLEANING_UP=0
-# 第二次 Ctrl+C 直接升级到 SIGKILL（用户意图是马上退，别再等）
-_force_kill() {
-    log "收到第二次中断，强杀所有子进程"
-    # 子进程都用 setsid 启动（各自 session/pgid leader）。必须对进程组发信号
-    # （负号 PGID），否则 kill -9 $pid 只杀会话首进程，vite 的 `sh -c → node`
-    # 孙进程会变孤儿继续占端口——与 cleanup() 的 kill -TERM "-$pid" 组杀保持一致。
-    local pid
-    for pid in $(jobs -p); do
-        kill -KILL "-${pid}" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+_OWNED_GROUPS=()
+
+# 组长退出后 jobs 可能已不再列出它，但 npm/vite 等后代仍可持有端口。
+_signal_owned_groups() {
+    local sig="$1" pid
+    for pid in "${_OWNED_GROUPS[@]}"; do
+        if ! kill "-$sig" -- "-$pid" 2>/dev/null; then
+            # 直接子进程可能还没完成 setsid，只向仍属本脚本的作业补发。
+            if jobs -pr | grep -Fxq -- "$pid"; then
+                kill "-$sig" -- "$pid" 2>/dev/null || true
+            fi
+        fi
     done
+}
+
+_owned_group_live() {
+    local pid states
+    for pid in "${_OWNED_GROUPS[@]}"; do
+        if kill -0 -- "-$pid" 2>/dev/null; then
+            # 组长退出后，容器的 PID 1 可能尚未回收僵尸。只剩僵尸时已无执行者。
+            if states=$(ps -s "$pid" -o stat= 2>/dev/null) &&
+                    [[ -n "$states" ]] && ! grep -q '^[^Z]' <<< "$states"; then
+                continue
+            fi
+            return 0
+        fi
+    done
+    return 1
+}
+
+_check_leaders() {
+    local pid
+    for pid in "${_OWNED_GROUPS[@]}"; do
+        if ! kill -0 -- "$pid" 2>/dev/null; then
+            wait "$pid" || exit "$?"
+            exit 0
+        fi
+    done
+}
+
+_force_kill() {
+    trap '' INT
+    log "收到第二次中断，强杀所有子进程"
+    _signal_owned_groups KILL
+    wait 2>/dev/null || true
     exit 130
 }
 
 cleanup() {
-    # 重入保护：防止 INT/TERM/EXIT 多次触发
-    if [ "$_CLEANING_UP" -eq 1 ]; then
-        return
-    fi
-    _CLEANING_UP=1
-
-    # 收到信号后把 INT 改接到强杀分支，EXIT/TERM 摘掉避免重入
-    trap - EXIT TERM
+    trap - EXIT
+    trap '' TERM HUP
     trap _force_kill INT
 
+    # 包括在启动命令与记录 $! 之间收到中断的作业。
+    local pid
+    for pid in $(jobs -pr); do
+        if [[ " ${_OWNED_GROUPS[*]} " != *" $pid "* ]]; then
+            _OWNED_GROUPS+=("$pid")
+        fi
+    done
     log "正在关闭服务... (再按一次 Ctrl+C 强制退出)"
-    local pids
-    pids="$(jobs -p)"
-    if [ -n "$pids" ]; then
-        # 子进程都用 setsid 启动（各自 session/pgid leader），用 kill -PGID
-        # 把整个组一起 TERM。否则 `kill $pid` 只到 npm exec 那层，它派生的
-        # `sh -c vite → node vite` 孙子会变孤儿继续占端口。
-        local pid
-        for pid in $pids; do
-            kill -TERM "-${pid}" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    _signal_owned_groups TERM
+    local waited=0
+    while _owned_group_live && (( waited < 40 )); do
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    if _owned_group_live; then
+        log "子进程未在 20s 内退出，升级到 SIGKILL"
+        _signal_owned_groups KILL
+        for ((waited=0; waited<20; waited++)); do
+            _owned_group_live || break
+            sleep 0.1
         done
-        # 最多等 20s（uvicorn lifespan 里 ppocr-server + vLLM 清理较慢，
-        # OCR engine_manager.shutdown + pipeline.shutdown 串行要 10~15s）
-        local waited=0
-        while [ "$waited" -lt 40 ]; do
-            # shellcheck disable=SC2086
-            if ! kill -0 $pids 2>/dev/null; then
-                break
-            fi
-            sleep 0.5
-            waited=$((waited + 1))
-        done
-        # SIGKILL 兜底：防止 lifespan 卡在某个 await 不退，对整组发 -9
-        # shellcheck disable=SC2086
-        if kill -0 $pids 2>/dev/null; then
-            log "子进程未在 20s 内退出，升级到 SIGKILL"
-            for pid in $pids; do
-                kill -KILL "-${pid}" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-            done
+        if _owned_group_live; then
+            err "进程组终止未确认，禁止直接重新启动"
+            exit 1
         fi
     fi
     wait 2>/dev/null || true
     log "已关闭"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 start_backend() {
     log "启动后端 → http://${BACKEND_HOST}:${BACKEND_PORT}"
@@ -219,6 +245,7 @@ start_backend() {
         --host "$BACKEND_HOST" \
         --port "$BACKEND_PORT" \
         --log-level info </dev/null &
+    _OWNED_GROUPS+=("$!")
 }
 
 wait_for_backend() {
@@ -233,8 +260,10 @@ wait_for_backend() {
     local waited=0
     log "等待后端就绪 (最多 ${timeout_s}s)..."
     while [ "$waited" -lt $((timeout_s * 2)) ]; do
+        _check_leaders
         if curl -sf --max-time 1 --noproxy 127.0.0.1 "$url" \
             >/dev/null 2>&1; then
+            _check_leaders
             log "后端已就绪"
             return 0
         fi
@@ -284,6 +313,7 @@ start_frontend() {
 
     # 同理用 setsid 隔离 session，防 SSH 断开时 vite 被 SIGHUP 硬杀
     setsid npx vite --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" </dev/null &
+    _OWNED_GROUPS+=("$!")
 }
 
 start_ppocr_server() {
@@ -341,6 +371,7 @@ start_ppocr_server() {
             "${_bc_args[@]}" \
             --port "$PPOCR_PORT" </dev/null &
     fi
+    _OWNED_GROUPS+=("$!")
 }
 
 # 解析参数（-h/--help 已在 trap 安装前处理）
@@ -380,5 +411,8 @@ case "$MODE" in
         ;;
 esac
 
-# 等待子进程（Ctrl+C 触发 cleanup）
-wait
+# 任一侧终止都由当前启动器执行整组收尾，包括先于 wait 结束的作业。
+if (( ${#_OWNED_GROUPS[@]} )); then
+    _check_leaders
+    wait -n
+fi

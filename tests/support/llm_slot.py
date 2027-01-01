@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
 from docrestore.llm.base import BaseLLMRefiner
 from docrestore.llm.local import LocalLLMRefiner
 from docrestore.llm.request_budget import Count
+from docrestore.pipeline import fixed_unit, llama_swap
 
 
 async def count_payload(payload: dict[str, object]) -> Count:
@@ -24,3 +26,9 @@ async def count_payload(payload: dict[str, object]) -> Count:
 def bind_slot(patch: pytest.MonkeyPatch) -> None:
     for refiner in (BaseLLMRefiner, LocalLLMRefiner):
         patch.setattr(refiner, "_counter", lambda _: count_payload)
+
+
+def bind_unit(patch: pytest.MonkeyPatch) -> fixed_unit.Instance:
+    identity = fixed_unit.Instance(731, "1" * 32, ("00000000:01:00.0",))
+    patch.setattr(llama_swap, "_runtime", AsyncMock(return_value=identity))
+    return identity
