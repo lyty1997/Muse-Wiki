@@ -374,12 +374,17 @@ async def test_wrong_execution_device_cannot_publish_a_cache_hit(
     assert book.marker.read_bytes() == before
 
 
+@pytest.mark.parametrize("warm", [True, False])
+@pytest.mark.parametrize("pages", [None, 1])
 async def test_after_worker_transfer_checks_final_evidence_bytes(
-    book: _Calls, monkeypatch: pytest.MonkeyPatch,
+    book: _Calls, monkeypatch: pytest.MonkeyPatch, pages: int | None, *, warm: bool,
 ) -> None:
     """改变可解析的文字、不改画布指纹，不能把它重新签入下一轮。"""
-    await book.run([71, 86], [71, 86])
-    before = book.marker.read_bytes()
+    if warm:
+        await book.run([71, 86], [71, 86])
+    book.config.canvas_ocr.handoff_pages = pages
+    before = book.marker.read_bytes() if warm else None
+    book.vl.clear()
     worker = preprocess._run_worker
 
     def changed(cmd: list[str], env: dict[str, str], *, managed_group: bool) -> None:
@@ -388,14 +393,20 @@ async def test_after_worker_transfer_checks_final_evidence_bytes(
         delivered = output / "one.json"
         if not delivered.exists():
             delivered = output / "reuse/one.json"
+        if not delivered.exists():
+            return
         raw = delivered.read_bytes()
         assert b"71 mL" in raw
         delivered.write_bytes(raw.replace(b"71 mL", b"17 mL"))
 
     monkeypatch.setattr(preprocess, "_run_worker", changed)
-    with pytest.raises(ValueError, match="复用证据"):
+    with pytest.raises(ValueError, match="复用证据" if warm else "推理证据"):
         await book.pipeline.process_many(book.source, book.output)
-    assert book.marker.read_bytes() == before
+    assert not book.vl
+    if warm:
+        assert book.marker.read_bytes() == before
+    else:
+        assert not book.marker.exists()
 
 
 @pytest.mark.parametrize("switch", ["evidence", "plan", "weights"])

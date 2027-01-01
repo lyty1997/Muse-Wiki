@@ -486,23 +486,20 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 raise ValueError("画布 OCR 运行设备与准入选择不一致")
             hits = plan.accepted(Path(temp), runtime) if plan else {}
             received = None
-            if args.step:
-                record = temp / ".received"
-                identity = layout_cache.digest([runtime, hits])
-                if args.step != "crop":
-                    answers = {
-                        n: _sha256(temp / f"{Path(n).stem}.json")
-                        for n in (p["candidate"] for p in manifest) if n not in hits
-                    }
-                    receipt = _Received(runtime=identity, pages=answers)
-                    record.write_text(receipt.model_dump_json(), encoding="utf-8")
-                    return
-                proof = record.read_bytes()
-                if hashlib.sha256(proof).hexdigest() != args.reply:
+            if args.mode == "canvas-structure" and args.managed_worker_group:
+                proof = (temp / ".received").read_bytes()
+                if (args.step == "crop"
+                        and hashlib.sha256(proof).hexdigest() != args.reply):
                     raise ValueError("版面证据回执在批间发生变化")
                 received = _Received.model_validate_json(proof)
-                if received.runtime != identity:
+                if (received.runtime != layout_cache.digest([runtime, sorted(hits)])
+                        or set(received.pages) != {
+                            p["candidate"] for p in manifest
+                            if p["candidate"] not in hits
+                        }):
                     raise ValueError("版面运行时或命中回执发生变化")
+                if args.step in ("infer", "verify"):
+                    return
             for page_number, entry in enumerate(manifest, 1):
                 dest = target / str(entry["candidate"])
                 json_path = Path(temp) / f"{dest.stem}.json"
@@ -526,7 +523,8 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                     expected = received.pages[dest.name]
                 if (expected is not None
                         and hashlib.sha256(payload).hexdigest() != expected):
-                    raise ValueError("画布版面证据在移交期间发生变化")
+                    origin = "复用" if dest.name in hits else "推理"
+                    raise ValueError(f"画布{origin}证据在移交期间发生变化")
                 data = _PageEvidence.model_validate_json(payload)
                 if (hashlib.sha256(encoded).hexdigest() != data.input_sha256
                         or entry.get("preprocess_image_sha256", data.input_sha256)

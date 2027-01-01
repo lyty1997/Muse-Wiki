@@ -366,6 +366,7 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
     with activity.span(Phase.WEIGHTS):
         before = _runtime_info(args.device, active_models)
     hits: set[str] = set()
+    produced: dict[str, str] = {}
     if args.layout_plan:
         identities = before["model_sha256"]
         if (not args.guard_layout_v3 or not isinstance(identities, dict)
@@ -458,18 +459,12 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
             if guard_model is not None:
                 with activity.span(Phase.GUARD, index):
                     guard_layout = _guard_evidence(guard_model, image)
-            (args.output_dir / f"{path.stem}.json").write_text(
-                json.dumps(
-                    {
-                        "input_sha256": input_sha256,
-                        "layout": layout,
-                        "guard_layout": guard_layout,
-                        "lines": lines,
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+            reply = json.dumps({
+                "input_sha256": input_sha256, "layout": layout,
+                "guard_layout": guard_layout, "lines": lines,
+            }, ensure_ascii=False).encode()
+            (args.output_dir / f"{path.stem}.json").write_bytes(reply)
+            produced[path.name] = hashlib.sha256(reply).hexdigest()
             _progress(args.progress_file, index, len(images), reused=False)
     metadata_dir = args.output_dir / "runtime"
     metadata_dir.mkdir(mode=0o700)
@@ -485,6 +480,13 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
         json.dumps(before, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    if args.canvases:
+        # 按实际产出绑定，不能由之后的裁剪进程重新读取文件来推断原始结果。
+        runtime = {k: v for k, v in before.items() if v is not None}
+        identity = json.dumps([runtime, sorted(hits)], sort_keys=True).encode()
+        (args.output_dir / ".received").write_bytes(json.dumps({
+            "runtime": hashlib.sha256(identity).hexdigest(), "pages": produced,
+        }).encode())
 
 
 if __name__ == "__main__":

@@ -1110,9 +1110,15 @@ async def test_canvas_progress_from_subprocess_reaches_caller(
         "    pending.replace(progress)\n"
         "    time.sleep(0.8)\n"
         "(output / 'runtime').mkdir()\n"
-        "(output / 'runtime/metadata.json').write_text(json.dumps({\n"
+        "runtime = {\n"
         "    'python': 'synthetic', 'opencv': 'synthetic', 'device': 'cpu',\n"
-        "    'distributions': {}, 'model_sha256': {}}))\n",
+        "    'distributions': {}, 'model_sha256': {}}\n"
+        "(output / 'runtime/metadata.json').write_text(json.dumps(runtime))\n"
+        "identity = json.dumps([runtime, []], sort_keys=True).encode()\n"
+        "pages = {p.stem+'.png': hashlib.sha256(p.read_bytes()).hexdigest()\n"
+        "         for p in output.glob('*.json')}\n"
+        "(output / '.received').write_text(json.dumps({\n"
+        "    'runtime': hashlib.sha256(identity).hexdigest(), 'pages': pages}))\n",
     )
     worker.chmod(0o700)
     updates: list[tuple[int, int]] = []

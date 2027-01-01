@@ -115,9 +115,18 @@ def _synthetic_layout_worker(monkeypatch: pytest.MonkeyPatch) -> None:
                 "layout": [], "lines": [],
             }))
         (target / "runtime").mkdir()
-        (target / "runtime/metadata.json").write_text(json.dumps({
+        runtime = {
             "python": "synthetic", "opencv": cv2.__version__, "device": "cpu",
             "distributions": {}, "model_sha256": {},
+        }
+        (target / "runtime/metadata.json").write_text(json.dumps(runtime))
+        identity = json.dumps([runtime, []], sort_keys=True).encode()
+        (target / ".received").write_text(json.dumps({
+            "runtime": hashlib.sha256(identity).hexdigest(),
+            "pages": {
+                path.stem + ".png": hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in target.glob("*.json")
+            },
         }))
 
     async def command(
