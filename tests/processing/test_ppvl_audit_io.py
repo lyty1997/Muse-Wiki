@@ -10,13 +10,16 @@ import json
 import os
 import shutil
 import sys
+from collections import OrderedDict
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 import pytest
 
 from docrestore.models import LayoutRegion, PageOCR
+from docrestore.output import geometry_reference as geometry_io
 from docrestore.output.geometry_reference import publish_geometry_reference
 from docrestore.output.renderer import strip_page_markers
 from docrestore.pipeline.config import OCRConfig
@@ -76,6 +79,69 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     (vl / ".document.anchored.md").write_text(anchored)
     (vl / "document.md").write_text(strip_page_markers(anchored))
     return source, pp, vl
+
+
+def test_equal_encodings_decode_once_without_trusting_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, pp, _ = _fixture(tmp_path)
+    raw_manifest = (pp / "manifest.json").read_bytes()
+    manifest = audit._CanvasManifest.model_validate_json(raw_manifest)
+    page = manifest.pages[0]
+    other = pp / page.candidate
+    canvas = pp / page.preprocess_image
+    shutil.copyfile(canvas, other)
+    page.candidate_sha256 = page.preprocess_image_sha256
+    monkeypatch.setattr(geometry_io, "_DECODED_SIZES", OrderedDict())
+    original = cv2.imdecode
+    hits = []
+
+    def count(raw: Any, flags: int) -> object:
+        hits.append(flags)
+        return original(raw, flags)
+
+    monkeypatch.setattr(cv2, "imdecode", count)
+    with pytest.raises(ValueError, match="裁框"):
+        audit._verify_canvas(page, pp, source / "sample.png")
+    hits.clear()
+    page.content_box = None
+    audit._verify_canvas(page, pp, source / "sample.png")
+    assert geometry_io._verify_image(
+        other, expected_sha256=page.candidate_sha256, expected_size=page.canvas_size,
+    )
+    assert not geometry_io._verify_image(
+        other, expected_sha256=page.candidate_sha256, expected_size=(1, 1),
+    )
+    assert hits == [cv2.IMREAD_COLOR]
+    pixels = cv2.imread(str(canvas))
+    assert pixels is not None
+    assert cv2.imwrite(str(other), pixels, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    assert other.read_bytes() != canvas.read_bytes()
+    with pytest.raises(ValueError, match="哈希"):
+        audit._verify_canvas(page, pp, source / "sample.png")
+    page.candidate_sha256 = audit._sha(other)
+    audit._verify_canvas(page, pp, source / "sample.png")
+    assert len(hits) == 4
+    other.write_bytes(b"changed")
+    assert not geometry_io._verify_image(
+        other, expected_sha256=page.candidate_sha256, expected_size=page.canvas_size,
+    )
+
+
+def test_review_decodes_only_on_demand_and_rechecks_pixels(tmp_path: Path) -> None:
+    source, pp, vl = _fixture(tmp_path)
+    raw_manifest = (pp / "manifest.json").read_bytes()
+    data = audit._CanvasManifest.model_validate_json(raw_manifest)
+    page = audit._audit_one(data.pages[0], source, pp, vl, "", [], tmp_path / "check")
+    assert page.issues
+    shutil.copyfile(pp / "sample.png", page.canvas)
+    with pytest.raises(ValueError, match="哈希"):
+        audit._figure_candidates(page, tmp_path)
+    with pytest.raises(ValueError, match="哈希"):
+        audit._review_regions(page, tmp_path)
+    page.issues.clear()
+    assert audit._figure_candidates(page, tmp_path) == []
+    assert audit._review_regions(page, tmp_path) == []
 
 
 def test_real_entry_retains_figure_and_verifies_cache(tmp_path: Path) -> None:

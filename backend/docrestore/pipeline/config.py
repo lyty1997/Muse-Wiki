@@ -565,6 +565,8 @@ class CanvasOCRConfig(BaseModel):
     )
     #: 前置逐页进展的空闲超时；成稿核验使用独立的总时限。
     timeout_seconds: int = Field(default=7200, ge=1)
+    #: 固定内部交接上限。默认整册，调度层另行比较可行策略。
+    handoff_pages: int | None = Field(default=None, strict=True, ge=1, le=4)
 
 
 class ContentCropConfig(BaseModel):

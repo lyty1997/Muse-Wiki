@@ -335,6 +335,8 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
     )
     parser.add_argument("--guard-layout-v3", action="store_true")
     parser.add_argument("--layout-plan", help=argparse.SUPPRESS)
+    parser.add_argument("--verify-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--canvases", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.guard_layout_v3 and args.pipeline != "structure":
         raise ValueError("保护模型仅适用于 PP-Structure 实验")
@@ -342,6 +344,15 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
     images = sorted(args.input_dir.glob("*.png"))
     if not images:
         raise ValueError("候选目录为空")
+    expected = None
+    if args.canvases:
+        payload = (args.output_dir / ".canvases").read_bytes()
+        if hashlib.sha256(payload).hexdigest() != args.canvases:
+            raise ValueError("画布回执不匹配")
+        expected = json.loads(payload)
+        if (not isinstance(expected, dict)
+                or sorted(expected) != [p.name for p in images]):
+            raise ValueError("画布批次与实际候选不一致")
     models = _bindings(args.model_root, args.model)
     active = (
         models["structure_layout" if args.pipeline == "structure" else "vl_layout"],
@@ -363,6 +374,10 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
         with activity.span(Phase.CACHE):
             hits = _reusable(args.output_dir, images, before, args.layout_plan)
     infer = len(hits) < len(images)
+    if args.verify_only and infer:
+        # 这里仅有 CPU 许可，不能因为少命中一页就自动进入 CUDA 或模型加载。
+        (args.output_dir / ".miss").touch(exist_ok=False)
+        return
     if infer and args.device.startswith("gpu:"):
         # 只在需要推理时初始化 CUDA，禁止把不具备该设备的执行记为 GPU 结果。
         import paddle
@@ -394,6 +409,8 @@ def main() -> None:  # noqa: C901 — 同一进程加载、使用、释放一批
             with activity.span(Phase.PNG_READ, index):
                 raw = path.read_bytes()
                 input_sha256 = hashlib.sha256(raw).hexdigest()
+                if expected is not None and expected[path.name] != input_sha256:
+                    raise ValueError("识别前画布底图发生变化")
                 image = cv2.imdecode(
                     np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR,
                 )

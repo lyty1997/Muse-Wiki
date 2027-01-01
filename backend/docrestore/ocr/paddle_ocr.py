@@ -34,7 +34,7 @@ import logging
 import os
 import re
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -57,6 +57,7 @@ from docrestore.ocr.base import (
     OCR_RESULT_FILENAME,
     ProgressFn,
     WorkerBackedOCREngine,
+    private_ocr_writes_active,
 )
 from docrestore.ocr.column_filter import ColumnFilter
 from docrestore.ocr.crops import valid_crops, worker_crops
@@ -64,6 +65,7 @@ from docrestore.ocr.region_color import (
     estimate_white_balance,
     sample_region_color,
 )
+from docrestore.output.geometry_reference import decode_geometry_pixels
 from docrestore.output.markdown_refs import rendered_images
 from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import OCRConfig
@@ -162,6 +164,12 @@ class _LoadedGeometry:
     input_sha256: str
     text: str
     crop_sha256: dict[str, str]
+    # 仅本页内部持有已验证的输入像素。PageOCR 和磁盘引用不保存数组。
+    pixels: NDArray[np.uint8] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def color_source(self) -> Path | NDArray[np.uint8]:
+        return self.pixels if self.pixels is not None else self.geometry_path
 
     def verify_response(self, text: str, source: object) -> None:
         """初次识别与侧栏二次识别均要求 worker 响应和几何证据对应同一页。"""
@@ -261,14 +269,14 @@ def _build_layout_regions(
 
 
 def _attach_region_colors(
-    image_path: Path,
+    image_path: Path | NDArray[np.uint8],
     image_size: tuple[int, int],
     regions: list[LayoutRegion],
     production_runtime: bool = False,
 ) -> list[LayoutRegion]:
     """给文字类版面区域采样前景 / 背景色（§11）；fail-safe：失败原样返回。
 
-    整页解码一次源图（image_path 即本次 OCR 跑的图，coordinates 同其像素空间）；
+    直接使用已核实的输入像素，派生图按其路径解码，coordinates 同其像素空间；
     逐区域采样，image/chart 区域跳过（走裁图、不需颜色）。解码失败 / 尺寸与
     image_size 不符（如内容裁剪改了坐标空间）/ 任何异常 → 原样返回（颜色留 None、
     渲染退默认黑字无填充），绝不炸 OCR 主流程。同步函数，async 调用方用 to_thread 包裹。
@@ -278,10 +286,13 @@ def _attach_region_colors(
     try:
         import cv2  # noqa: PLC0415 — 与 worker/Paddle img_reader 保持解码口径
 
-        encoded = np.frombuffer(image_path.read_bytes(), dtype=np.uint8)
-        bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-        if bgr is None:
-            return regions
+        if isinstance(image_path, Path):
+            encoded = np.frombuffer(image_path.read_bytes(), dtype=np.uint8)
+            bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+            if bgr is None:
+                return regions
+        else:
+            bgr = image_path
         arr: NDArray[np.uint8] = np.asarray(
             cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB),
             dtype=np.uint8,
@@ -560,7 +571,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
     async def _sample_layout_colors(
         self,
-        image_path: Path,
+        image_path: Path | NDArray[np.uint8],
         image_size: tuple[int, int],
         regions: list[LayoutRegion],
     ) -> list[LayoutRegion]:
@@ -750,7 +761,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         input_path: Path,
         expected_sha256: str,
         expected_size: tuple[int, int] | None = None,
-    ) -> Path | None:
+    ) -> tuple[Path, NDArray[np.uint8] | None] | None:
         """把 input-space manifest 绑定到调用方提供的本次 OCR 输入。"""
         try:
             resolved = input_path.resolve(strict=True)
@@ -759,23 +770,20 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             image_bytes = resolved.read_bytes()
         except (OSError, RuntimeError):
             return None
-        if hashlib.sha256(image_bytes).hexdigest() != expected_sha256:
-            return None
         if expected_size is None:
-            return resolved
+            if hashlib.sha256(image_bytes).hexdigest() != expected_sha256:
+                return None
+            return resolved, None
         try:
             import cv2  # noqa: PLC0415 — 与 worker identity probe 保持解码口径
 
-            encoded = np.frombuffer(image_bytes, dtype=np.uint8)
-            decoded = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-            if decoded is None:
-                return None
+            decoded = decode_geometry_pixels(image_bytes, expected_sha256)
             actual_size = (int(decoded.shape[1]), int(decoded.shape[0]))
         except (OSError, ValueError, cv2.error):
             return None
         if actual_size != expected_size:
             return None
-        return resolved
+        return resolved, decoded
 
     @staticmethod
     def _verified_text(path: Path, expected_sha256: str) -> str | None:
@@ -894,14 +902,15 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         if text is None or not valid_crops(ocr_dir, text, payload.crop_sha256):
             return None
         image_size = (int(payload.image_size[0]), int(payload.image_size[1]))
-        input_geometry_path = cls._resolve_input_geometry(
+        verified = cls._resolve_input_geometry(
             expected_input_path,
             payload.input_sha256,
             image_size if payload.coordinate_space == "input" else None,
         )
-        if input_geometry_path is None:
+        if verified is None:
             return None
         if payload.coordinate_space == "input":
+            input_geometry_path, pixels = verified
             return _LoadedGeometry(
                 coordinate_space="input",
                 image_size=image_size,
@@ -910,6 +919,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 geometry_sha256=payload.input_sha256,
                 input_sha256=payload.input_sha256,
                 text=text, crop_sha256=payload.crop_sha256,
+                pixels=pixels,
             )
 
         return cls._load_derived_geometry(payload, ocr_dir, image_size, text)
@@ -964,11 +974,39 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         )
         with photo_timing.span("colors", page=photo_timing.page(image_path)):
             page.layout_regions = await self._sample_layout_colors(
-                cached_geometry.geometry_path,
+                cached_geometry.color_source,
                 cached_geometry.image_size,
                 page.layout_regions,
             )
         return page
+
+    def canvas_cache_token(self) -> tuple[object, str] | None:
+        """只读复用仅限无二次变换的已就绪 VL，保留实际进程对象防止代次混用。"""
+        if (private_ocr_writes_active() or not self.is_ready or self._pending_resync
+                or self._config.paddle_pipeline != "vl" or self._column_filter
+                or self._config.paddle_use_doc_unwarping
+                or not self._geometry_runtime_fingerprint):
+            return None
+        return self._process, self._geometry_runtime_fingerprint
+
+    async def check_canvas_cache(
+        self, paths: list[Path], output: Path,
+    ) -> dict[Path, PageOCR]:
+        """只做可在 CPU 完成的完整校验，禁止重同步、裁图重试或模型调用。"""
+        verified: dict[Path, PageOCR] = {}
+        token = self.canvas_cache_token()
+        if token is None:
+            return verified
+        for path in paths:
+            folder = output / f"{path.stem}_OCR"
+            if not (folder / OCR_RESULT_FILENAME).is_file():
+                continue
+            if self.canvas_cache_token() != token:
+                return {}
+            page = await self._load_reusable_cache(path, folder)
+            if page is not None and page.coordinate_space == "input":
+                verified[path] = page
+        return verified
 
     async def _load_reusable_cache(
         self, image_path: Path, ocr_dir: Path, *,
@@ -1323,6 +1361,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         geometry_image_path: Path | None = None
         geometry_sha256: str | None = None
         coordinates_raw: object = resp.get("coordinates", [])
+        loaded_geometry = None
         if self._uses_geometry_cache():
             with photo_timing.span("geometry", page=photo_timing.page(image_path)):
                 loaded_geometry = await asyncio.to_thread(
@@ -1399,7 +1438,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         # 文字区域捕获期采样前景 / 背景色（§11），纯 CPU numpy 走 to_thread。
         with photo_timing.span("colors", page=photo_timing.page(image_path)):
             layout_regions = await self._sample_layout_colors(
-                geometry_image_path or image_path,
+                loaded_geometry.color_source if loaded_geometry else image_path,
                 image_size,
                 layout_regions,
             )
@@ -1698,6 +1737,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         geometry_image_path: Path | None = None
         geometry_sha256: str | None = None
         coordinates_raw: object = resp.get("coordinates", [])
+        loaded_geometry = None
         if self._uses_geometry_cache():
             loaded_geometry = await asyncio.to_thread(
                 self._load_coordinate_cache_sync,
@@ -1730,7 +1770,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             coordinates_raw, raw_text, image_labels,
         )
         layout_regions = await self._sample_layout_colors(
-            geometry_image_path or cropped_path,
+            loaded_geometry.color_source if loaded_geometry else cropped_path,
             cropped_image_size,
             layout_regions,
         )

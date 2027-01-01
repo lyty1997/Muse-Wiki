@@ -11,10 +11,10 @@ import contextlib
 import hashlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from docrestore.models import LayoutRegion, TextLine
 from docrestore.source_formats import PHOTO_SUFFIXES, validate_single_page_images
-from docrestore.pipeline.page_cache import page_cache_roots
+from docrestore.pipeline.page_cache import canvas_candidate_name, page_cache_roots
 from docrestore.processing.preocr_experiment import (
     Image,
     apply_screen_proposal,
@@ -171,87 +171,43 @@ def _navigation_boxes(
     return detect_navigation_boxes((width, height), lines, regions)
 
 
-@private_ocr_command()
-def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持单阶段对照。
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input_dir", type=Path, help="只读取此目录中的图片")
-    parser.add_argument("output_dir", type=Path, help="新建私有目录存放候选和清单")
-    parser.add_argument(
-        "--mode",
-        choices=("screen", "rect", "screen-nav", "structure-body", "canvas-structure"),
-        default="screen-nav",
-    )
-    parser.add_argument(
-        "--model-root", type=Path, help="源码对照的离线 Paddle 模型根"
-    )
-    parser.add_argument(
-        "--paddle-profile", nargs=4, metavar=("PATH", "ID", "REV", "SHA256")
-    )
-    parser.add_argument(
-        "--paddle-python", type=Path, help="独立 PaddleOCR 环境的 Python"
-    )
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--device-reason", help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--managed-worker-group", action="store_true", help=argparse.SUPPRESS
-    )
-    parser.add_argument("--crop-policy", type=Path, help="原图坐标的任务裁剪设置")
-    parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--activity-file", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--layout-scope", help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--include",
-        action="append",
-        default=[],
-        metavar="NAME",
-        help="只处理这些直接位于输入目录中的文件名；可重复指定",
-    )
-    parser.add_argument(
-        "--guard-layout-v3",
-        action="store_true",
-        help="额外用 PP-DocLayoutV3 的图表框保护正文边界，仅供消融",
-    )
-    args = parser.parse_args()
-    activity = Recorder(args.activity_file)
-    source = args.input_dir.resolve(strict=True)
-    target = args.output_dir.resolve()
-    if not source.is_dir() or target.is_relative_to(source):
-        raise ValueError("来源必须为目录，输出不能位于来源目录内")
-    images = sorted(
-        p for p in source.iterdir() if p.is_file() and p.suffix.lower() in _SUFFIXES
-    )
-    if args.include:
-        selected = set(args.include)
-        if len(selected) != len(args.include) or any(
-            Path(name).name != name or name in {".", ".."} for name in selected
-        ):
-            raise ValueError("所选输入文件名无效或重复")
-        images = [p for p in images if p.name in selected]
-        if {p.name for p in images} != selected:
-            raise ValueError("所选输入图片不存在")
-    if not images:
-        raise ValueError("没有图片")
-    validate_single_page_images(images)
-    policy = (
-        CropPolicy.model_validate_json(args.crop_policy.read_bytes())
-        if args.crop_policy
-        else CropPolicy()
-    )
-    names = {p.name for p in images}
-    if not (set(policy.manual_boxes) | set(policy.isolated_pages)) <= names:
-        raise ValueError("裁剪设置引用了未选中的照片")
-    isolated = {p.name for p in page_cache_roots(images, target)} | set(
-        policy.isolated_pages
-    )
-    structure_mode = args.mode in {"structure-body", "canvas-structure"}
-    if (args.mode == "screen-nav" or structure_mode) and args.paddle_python is None:
-        raise ValueError("版面实验必须指定独立 PaddleOCR 环境的 --paddle-python")
-    if args.guard_layout_v3 and not structure_mode:
-        raise ValueError("版面保护模型仅支持 structure 实验")
+class _Prepared(BaseModel):
+    """受管批次的 CPU 回执。跨进程重读时还要匹配控制端保留的摘要。"""
+
+    model_config = ConfigDict(extra="forbid")
+    pages: list[dict[str, Any]]
+    scope: str | None
+    plan: layout_cache.Plan | None
+
+
+class _Received(BaseModel):
+    """推理进程退出时固定实际运行时、命中归属和新生成的逐页证据。"""
+
+    model_config = ConfigDict(extra="forbid")
+    runtime: str
+    pages: dict[str, str]
+
+
+@contextlib.contextmanager
+def _work(target: Path, step: str | None) -> Iterator[Path]:
+    if not step:
+        with tempfile.TemporaryDirectory(prefix=".prelayout-", dir=target) as temp:
+            yield Path(temp)
+        return
+    work = target / ".worker"
+    if step == "prepare":
+        work.mkdir(mode=0o700)
+    elif work.is_symlink() or not work.is_dir():
+        raise ValueError("画布批次工作区不可用")
+    yield work
+
+
+def _canvases(
+    args: argparse.Namespace, images: list[Path], target: Path, activity: Recorder,
+    policy: CropPolicy, isolated: set[str],
+) -> list[dict[str, Any]]:
     target.mkdir(mode=0o700, parents=True, exist_ok=False)
     manifest: list[dict[str, Any]] = []
-    runtime: dict[str, Any] = {}
-    scope = None
     for page_number, path in enumerate(images, 1):
         activity.begin(Phase.DECODE, page_number)
         raw = path.read_bytes()
@@ -284,12 +240,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
         if manual is not None:
             x0, y0, x1, y1 = manual
             candidate = image[y0:y1, x0:x1]
-        stem = (
-            "drpage_" + hashlib.sha256(path.name.encode()).hexdigest()
-            if path.name in isolated
-            else path.stem
-        )
-        dest = target / f"{stem}.png"
+        dest = target / canvas_candidate_name(path, isolated=path.name in isolated)
         activity.end()
         with activity.span(Phase.PNG_WRITE, page_number):
             if not cv2.imwrite(str(dest), candidate):
@@ -303,6 +254,8 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
             "navigation_boxes": [],
         }
         if args.mode == "canvas-structure":
+            # 在移交前固定本次变换产生的底图。不能拿推理进程读到的替代品重新签名。
+            entry["preprocess_image_sha256"] = _sha256(dest)
             entry["canvas_status"] = (
                 "candidate" if proposal else "uncertain_keep_original"
             )
@@ -328,6 +281,123 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                     matrix[:2, 2] = manual[:2]
                 entry["canvas_to_source"] = matrix.tolist()
         manifest.append(entry)
+    return manifest
+
+
+@private_ocr_command()
+def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持单阶段对照。
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input_dir", type=Path, help="只读取此目录中的图片")
+    parser.add_argument("output_dir", type=Path, help="新建私有目录存放候选和清单")
+    parser.add_argument(
+        "--mode",
+        choices=("screen", "rect", "screen-nav", "structure-body", "canvas-structure"),
+        default="screen-nav",
+    )
+    parser.add_argument(
+        "--model-root", type=Path, help="源码对照的离线 Paddle 模型根"
+    )
+    parser.add_argument(
+        "--paddle-profile", nargs=4, metavar=("PATH", "ID", "REV", "SHA256")
+    )
+    parser.add_argument(
+        "--paddle-python", type=Path, help="独立 PaddleOCR 环境的 Python"
+    )
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device-reason", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--managed-worker-group", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument("--crop-policy", type=Path, help="原图坐标的任务裁剪设置")
+    parser.add_argument("--progress-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--activity-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--layout-scope", help=argparse.SUPPRESS)
+    parser.add_argument("--step", choices=("prepare", "verify", "infer", "crop"),
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--batch", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--receipt", help=argparse.SUPPRESS)
+    parser.add_argument("--reply", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="只处理这些直接位于输入目录中的文件名；可重复指定",
+    )
+    parser.add_argument(
+        "--guard-layout-v3",
+        action="store_true",
+        help="额外用 PP-DocLayoutV3 的图表框保护正文边界，仅供消融",
+    )
+    args = parser.parse_args()
+    activity = Recorder(args.activity_file)
+    source = args.input_dir.resolve(strict=True)
+    target = args.output_dir.resolve()
+    if not source.is_dir() or target.is_relative_to(source):
+        raise ValueError("来源必须为目录，输出不能位于来源目录内")
+    frozen = None
+    if args.step:
+        if (not args.managed_worker_group or not args.guard_layout_v3
+                or args.mode != "canvas-structure" or not args.batch or args.include):
+            raise ValueError("分阶段仅适用于受管批次")
+        batch = json.loads(args.batch.read_bytes())
+        args.include = batch["names"]
+        if not isinstance(args.include, list) or not 1 <= len(args.include) <= 4:
+            raise ValueError("画布批量越界")
+        frozen = batch["version"]
+    images = sorted(
+        p for p in source.iterdir() if p.is_file() and p.suffix.lower() in _SUFFIXES
+    )
+    if args.include:
+        selected = set(args.include)
+        if len(selected) != len(args.include) or any(
+            Path(name).name != name or name in {".", ".."} for name in selected
+        ):
+            raise ValueError("所选输入文件名无效或重复")
+        images = [p for p in images if p.name in selected]
+        if {p.name for p in images} != selected:
+            raise ValueError("所选输入图片不存在")
+    if not images:
+        raise ValueError("没有图片")
+    initial = args.step in (None, "prepare")
+    if initial:
+        validate_single_page_images(images)
+    policy = (
+        CropPolicy.model_validate_json(args.crop_policy.read_bytes())
+        if args.crop_policy
+        else CropPolicy()
+    )
+    names = {p.name for p in images}
+    if args.step:
+        policy.manual_boxes = {
+            k: v for k, v in policy.manual_boxes.items() if k in names
+        }
+        policy.isolated_pages = [p for p in policy.isolated_pages if p in names]
+    if not (set(policy.manual_boxes) | set(policy.isolated_pages)) <= names:
+        raise ValueError("裁剪设置引用了未选中的照片")
+    isolated = {p.name for p in page_cache_roots(images, target)} | set(
+        policy.isolated_pages
+    )
+    structure_mode = args.mode in {"structure-body", "canvas-structure"}
+    if (args.mode == "screen-nav" or structure_mode) and args.paddle_python is None:
+        raise ValueError("版面实验必须指定独立 PaddleOCR 环境的 --paddle-python")
+    if args.guard_layout_v3 and not structure_mode:
+        raise ValueError("版面保护模型仅支持 structure 实验")
+    runtime: dict[str, Any] = {}
+    scope = None
+    plan: layout_cache.Plan | None = None
+    state = target / ".prepared"
+    if initial:
+        manifest = _canvases(args, images, target, activity, policy, isolated)
+    else:
+        raw = state.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != args.receipt:
+            raise ValueError("批次 CPU 回执发生变化")
+        prepared = _Prepared.model_validate_json(raw)
+        manifest, scope, plan = prepared.pages, prepared.scope, prepared.plan
+        if ([item["source"] for item in manifest] != [str(p) for p in images]
+                or any(Path(p["candidate"]).name != p["candidate"] for p in manifest)):
+            raise ValueError("画布交接页序或候选名称非法")
     if args.mode == "screen-nav" or structure_mode:
         worker = Path(__file__).with_name("paddle_worker.py")
         env = {
@@ -340,12 +410,12 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
         env.pop("PYTHONPATH", None)
         if args.device.startswith("gpu:"):
             env["FLAGS_allocator_strategy"] = "auto_growth"
-        with tempfile.TemporaryDirectory(prefix=".prelayout-", dir=target) as temp:
+        with _work(target, args.step) as temp:
             command = [
                 str(args.paddle_python),
                 str(worker),
                 str(target),
-                temp,
+                str(temp),
                 "--device",
                 args.device,
                 "--parent-pid",
@@ -367,11 +437,12 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 order = sorted(
                     range(len(manifest)), key=lambda i: str(manifest[i]["candidate"]),
                 )
-                activity.order([i + 1 for i in order])
+                if initial:
+                    activity.order([i + 1 for i in order])
                 command.extend(("--activity-file", str(args.activity_file)))
-            plan = None
-            activity.begin(Phase.CACHE)
-            if args.layout_scope:
+            if initial:
+                activity.begin(Phase.CACHE)
+            if initial and args.layout_scope:
                 if (not args.managed_worker_group or not args.guard_layout_v3
                         or args.mode != "canvas-structure"):
                     raise ValueError("仅正式画布前置可读取已核验的 PP 证据")
@@ -382,12 +453,28 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 ])
                 plan = layout_cache.stage(
                     target, Path(temp), scope, manifest,
-                    policy.manual_boxes, policy.auto_crop,
+                    policy.manual_boxes, policy.auto_crop, frozen=frozen,
                 )
-                if plan:
-                    command.extend(("--layout-plan", plan.digest))
-            activity.end()
-            _run_worker(command, env, managed_group=args.managed_worker_group)
+            if initial:
+                activity.end()
+            if args.step == "prepare":
+                envelope = _Prepared(pages=manifest, scope=scope, plan=plan)
+                state.write_text(envelope.model_dump_json(), encoding="utf-8")
+                return
+            if plan:
+                command.extend(("--layout-plan", plan.digest))
+            if args.step == "verify":
+                command.append("--verify-only")
+            if args.step != "crop":
+                if args.mode == "canvas-structure":
+                    payload = json.dumps({
+                        p["candidate"]: p["preprocess_image_sha256"] for p in manifest
+                    }).encode()
+                    (temp / ".canvases").write_bytes(payload)
+                    command.extend(("--canvases", hashlib.sha256(payload).hexdigest()))
+                _run_worker(command, env, managed_group=args.managed_worker_group)
+                if args.step == "verify" and (temp / ".miss").exists():
+                    return
             runtime = _RuntimeEvidence.model_validate_json(
                 (Path(temp) / "runtime/metadata.json").read_bytes(),
             ).model_dump(exclude_none=True)
@@ -398,6 +485,24 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
             ):
                 raise ValueError("画布 OCR 运行设备与准入选择不一致")
             hits = plan.accepted(Path(temp), runtime) if plan else {}
+            received = None
+            if args.step:
+                record = temp / ".received"
+                identity = layout_cache.digest([runtime, hits])
+                if args.step != "crop":
+                    answers = {
+                        n: _sha256(temp / f"{Path(n).stem}.json")
+                        for n in (p["candidate"] for p in manifest) if n not in hits
+                    }
+                    receipt = _Received(runtime=identity, pages=answers)
+                    record.write_text(receipt.model_dump_json(), encoding="utf-8")
+                    return
+                proof = record.read_bytes()
+                if hashlib.sha256(proof).hexdigest() != args.reply:
+                    raise ValueError("版面证据回执在批间发生变化")
+                received = _Received.model_validate_json(proof)
+                if received.runtime != identity:
+                    raise ValueError("版面运行时或命中回执发生变化")
             for page_number, entry in enumerate(manifest, 1):
                 dest = target / str(entry["candidate"])
                 json_path = Path(temp) / f"{dest.stem}.json"
@@ -407,18 +512,26 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 elif plan and dest.name in plan.expected and plan.worker == runtime:
                     entry["layout_cache"] = "invalid_evidence"
                 with activity.span(Phase.CANDIDATE, page_number):
-                    decoded = cv2.imread(str(dest))
+                    encoded = dest.read_bytes()
+                    decoded = cv2.imdecode(
+                        np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR,
+                    )
                 if decoded is None:
                     raise ValueError("无法重新读取候选图片")
                 activity.begin(Phase.CROP, page_number)
                 image = cast(Image, decoded)
                 payload = json_path.read_bytes()
-                if (dest.name in hits
-                        and hashlib.sha256(payload).hexdigest() != hits[dest.name]):
-                    raise ValueError("画布复用证据在移交期间发生变化")
+                expected = hits.get(dest.name)
+                if received is not None and expected is None:
+                    expected = received.pages[dest.name]
+                if (expected is not None
+                        and hashlib.sha256(payload).hexdigest() != expected):
+                    raise ValueError("画布版面证据在移交期间发生变化")
                 data = _PageEvidence.model_validate_json(payload)
-                if _sha256(dest) != data.input_sha256:
-                    raise ValueError("版面与候选输入哈希不一致")
+                if (hashlib.sha256(encoded).hexdigest() != data.input_sha256
+                        or entry.get("preprocess_image_sha256", data.input_sha256)
+                        != data.input_sha256):
+                    raise ValueError("画布底图、版面与候选输入哈希不一致")
                 evidence_path = target / ".layout_evidence" / f"{dest.stem}.json"
                 evidence_path.parent.mkdir(mode=0o700, exist_ok=True)
                 evidence_path.write_text(data.model_dump_json(), encoding="utf-8")
@@ -490,7 +603,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                     )
                     preserved = target / stage_dir / dest.name
                     preserved.parent.mkdir(mode=0o700, exist_ok=True)
-                    shutil.copyfile(dest, preserved)
+                    preserved.write_bytes(encoded)
                     entry["preprocess_image"] = str(preserved.relative_to(target))
                     if args.mode == "structure-body":
                         entry["screen_quad"] = (
@@ -570,7 +683,7 @@ def main() -> None:  # noqa: C901 — 两阶段裁图共用清单，同时支持
                 else:
                     preserved = target / ".screen_input" / dest.name
                     preserved.parent.mkdir(mode=0o700, exist_ok=True)
-                    shutil.copyfile(dest, preserved)
+                    preserved.write_bytes(encoded)
                     entry["preprocess_image"] = str(preserved.relative_to(target))
                     boxes = _navigation_boxes(image, data)
                     if boxes and not cv2.imwrite(

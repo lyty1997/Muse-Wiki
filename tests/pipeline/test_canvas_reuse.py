@@ -88,7 +88,7 @@ class _Calls:
                     preprocess.main()
                     watch = kwargs.get("progress")
                     if isinstance(watch, canvas_ocr._ProgressWatch) and watch.timing:
-                        await watch.timing.poll(final=True)
+                        await watch.timing.poll(final=watch.final)
                     self.layouts.append(Path(args[3]))
                 else:
                     audit.main()

@@ -144,15 +144,20 @@ class Reader:
             self.unavailable()
 
     def _check_totals(self) -> None:
+        done = self.book.inferred | self.book.reused
+        total = self.book.total or len(self.source)
         if (self.opened or not self.worker or self.offset != self.path.stat().st_size
                 or self.book.inferred != self.book.protected
                 or self.book.inferred & self.book.reused
-                or (self.book.inferred | self.book.reused) != set(self.source)):
+                or not set(self.source) <= done
+                or done != set(range(1, max(self.source) + 1)) or len(done) > total):
             raise ValueError("前置计时缺失")
+        if len(done) < total:
+            return
         self.book.layout_complete = True
-        if len(self.book.reused) == len(self.source):
+        if len(self.book.reused) == total:
             self.book.layout_device = "none"
-        timing.point("layout_done", pages=len(self.source), pp=len(self.book.inferred),
+        timing.point("layout_done", pages=total, pp=len(self.book.inferred),
                      guard=len(self.book.protected), hits=len(self.book.reused))
 
     def unavailable(self) -> None:
@@ -187,6 +192,7 @@ def check_cache(statuses: list[object]) -> None:
 @contextmanager
 def observe(
     command: list[str], path: Path, images: list[Path],
+    *, offset: int = 0,
 ) -> Iterator[Reader | None]:
     book = timing.current()
     if book is None:
@@ -201,7 +207,7 @@ def observe(
         yield None
         return
     order = sorted(range(len(images)), key=lambda i: images[i].name)
-    reader = Reader(path, book, [i + 1 for i in order])
+    reader = Reader(path, book, [offset + i + 1 for i in order])
     command.extend(("--activity-file", str(path)))
     try:
         yield reader

@@ -27,6 +27,7 @@ _PHASES: dict[str, Category] = {
     "candidate": "prepare", "geometry": "prepare", "colors": "prepare",
     "png_write": "io", "png_read": "io", "snapshot": "verify", "weights": "verify",
     "layout_check": "verify", "layout_hit": "verify", "primary_verify": "verify",
+    "primary_check": "verify",
     "pp_load": "load", "guard_load": "load", "engine_load": "load",
     "service_setup": "load", "llm_load": "load", "preheat": "warmup",
     "ocr_unload": "switch", "llm_stop": "switch", "engine_shutdown": "switch",

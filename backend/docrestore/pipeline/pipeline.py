@@ -50,6 +50,7 @@ from urllib.parse import unquote
 
 if TYPE_CHECKING:
     from docrestore.pipeline.canvas_ocr import CanvasRun
+    from docrestore.pipeline.photo_handoff import Handoff
     from docrestore.pipeline.render import PdfRenderResult, PptxIngestResult
     from docrestore.processing.code_context import CodeContextProvider
     from docrestore.processing.code_diagnostics import CodeDiagnostic
@@ -248,6 +249,18 @@ def _private_llm_cache_path(output_dir: Path, pii_cfg: PIIConfig) -> Path:
         values, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
     return output_dir / ".llm_cache_private_v2" / fingerprint
+
+class _PageQueue(asyncio.Queue[PageOCR | None]):
+    """分批时只有生产者真正成功，消费者才能把队尾当作可收稿的整册。"""
+
+    producer: asyncio.Task[None] | None = None
+
+    async def get(self) -> PageOCR | None:
+        page = await super().get()
+        if page is None and self.producer is not None:
+            await asyncio.shield(self.producer)
+        return page
+
 
 # 进度回调类型
 class ReportFn(Protocol):
@@ -4033,7 +4046,7 @@ class Pipeline:
                             self.llama_swap.document() if self.llama_swap
                             else contextlib.nullcontext()
                         ):
-                            result, canvas = await self._stream_pipeline(
+                            result, canvas, quality = await self._stream_pipeline(
                                 image_dir, work, on_progress,
                                 llm, gpu_lock, pii, ocr_effective, code, ppt,
                                 controller, overrides, local_document=local_document,
@@ -4042,8 +4055,17 @@ class Pipeline:
                                 llm_cache_root=output_dir,
                             )
                         # 单卡交接也必须成功，未确认终止的分册不能更新复用指针。
-                        if canvas is not None and not (private_content or result.error):
-                            canvas.commit_layout()
+                        if canvas is not None and not result.error:
+                            await _finish_before_cancel(asyncio.to_thread(
+                                canvas.check_delivery, work,
+                            ))
+                            self._check_handover()
+                            await _finish_before_cancel(quality.dump_to_file(
+                                work / ".quality_report.json",
+                            ))
+                            self._check_handover()
+                            if not private_content:
+                                canvas.commit_layout()
                         if private_content:
                             review = active_layout_review()
                             if (review is not None and review.mode == "interactive"
@@ -4134,7 +4156,7 @@ class Pipeline:
         document_refiner: LLMRefiner | None,
         screen_document: bool,
         llm_cache_root: Path,
-    ) -> tuple[PipelineResult, CanvasRun | None]:
+    ) -> tuple[PipelineResult, CanvasRun | None, QualityReport]:
         """返回成稿和已核验的画布，交接成功后再由分册入口发布。"""
         await _finish_before_cancel(asyncio.to_thread(
             output_dir.mkdir, parents=True, exist_ok=True,
@@ -4176,7 +4198,7 @@ class Pipeline:
                 llm if llm and llm.llama_swap else self._config.llm,
             )
 
-        page_queue: asyncio.Queue[PageOCR | None] = asyncio.Queue()
+        page_queue = _PageQueue()
         pages_ref: list[PageOCR] = []
         # #96：本任务 ensure() 时刻捕获的引擎降级原因（生产者同步写入）。绝不读共享
         # live 标志——并发混模式任务会互改全局 degraded_reason，造成误报/漏报。
@@ -4253,6 +4275,7 @@ class Pipeline:
             _report,
         )
 
+        handoff = canvas_run.handoff if canvas_run else None
         ocr_task = asyncio.create_task(
             self._ocr_producer(
                 images, output_dir, gpu_lock, page_queue,
@@ -4268,6 +4291,7 @@ class Pipeline:
                 overrides=overrides,
                 input_geometry_references=code_cfg.enable,
                 prepared_inputs=canvas_run.inputs if canvas_run else None,
+                handoff=handoff,
                 canvas_run=(
                     canvas_run if self._config.canvas_ocr.auto_correct
                     and canvas_audit_supported else None
@@ -4280,6 +4304,8 @@ class Pipeline:
             ),
             name="ocr-producer" if pii_cfg.enable else f"ocr-producer-{image_dir.name}",
         )
+        if canvas_run is not None:
+            page_queue.producer = ocr_task
         try:
             # 单卡模式下禁止边识别边卸载。队列无容量上限，页面对象与 pages_ref 共享。
             if self.llama_swap and self.llama_swap.matches(llm_cfg_for_breaker):
@@ -4366,6 +4392,7 @@ class Pipeline:
                 ))
                 result.warnings.append(PipelineWarning("ppvl_audit_unavailable"))
             else:
+                canvas_run = replace(canvas_run, receipt=review.receipt)
                 details = {} if pii_cfg.enable else {
                     "report_path": str(review.report.relative_to(output_dir.resolve())),
                 }
@@ -4426,18 +4453,17 @@ class Pipeline:
                 message=request_budget.REASONS[reason] + "，相关请求未发送",
             ))
 
-        # 写质量报告（只读操作，放在 finally 外，shutdown 异常时不写）
+        # 照片保留待核验标记至交接与末次来源复查完成。
         try:
-            await _finish_before_cancel(quality.dump_to_file(
-                output_dir / ".quality_report.json",
-                incomplete_code=(
-                    pii_cfg.enable and code_cfg.enable
-                    and result.entity_check_incomplete
-                ),
-            ))
+            if canvas_run is None:
+                await _finish_before_cancel(quality.dump_to_file(
+                    output_dir / ".quality_report.json",
+                    incomplete_code=(
+                        pii_cfg.enable and code_cfg.enable
+                        and result.entity_check_incomplete
+                    ),
+                ))
         except OSError:
-            if canvas_run is not None:
-                raise
             if pii_cfg.enable:
                 logger.warning("质量报告写入失败")
             else:
@@ -4479,7 +4505,7 @@ class Pipeline:
             await _finish_before_cancel(asyncio.to_thread(
                 _bind_pdf_result, render, image_dir, pages_ref, output_dir,
             ))
-        return result, canvas_run
+        return result, canvas_run, quality
 
     @staticmethod
     async def _cancel_producer_log_real(
@@ -5757,6 +5783,26 @@ class Pipeline:
         """判断引擎类是否显式实现 ocr_batch，避开 MagicMock 动态属性误判。"""
         return getattr(type(engine), "ocr_batch", None) is not None
 
+    async def _probe_canvas_pages(
+        self, engine: OCREngine, paths: list[Path], output: Path,
+    ) -> tuple[tuple[object, str] | None, dict[Path, PageOCR]]:
+        """在执行锁外只对无额外变换的原生 VL 核验历史证据。"""
+        from docrestore.ocr.paddle_ocr import PaddleOCREngine
+        from docrestore.pipeline.canvas_ocr import canvas_host
+
+        if type(engine) is not PaddleOCREngine:
+            return None, {}
+        token = engine.canvas_cache_token()
+        if token is None:
+            return None, {}
+        async with canvas_host(self._engine_manager, Stage.PRIMARY):
+            if engine.canvas_cache_token() != token:
+                return None, {}
+            verified = await _finish_before_cancel(
+                engine.check_canvas_cache(paths, output),
+            )
+        return token, verified
+
     async def _run_ocr_pages(
         self,
         binding: _OCRBinding,
@@ -5765,25 +5811,41 @@ class Pipeline:
         gpu_lock: asyncio.Lock | None,
         *,
         use_batch: bool = False,
+        canvas_pages: bool = False,
     ) -> list[PageOCR]:
         """按 profile 选择单张或 batch OCR，并统一套 gpu_lock。"""
-        profiler = current_profiler()
-        if use_batch:
-            with profiler.stage("ocr.batch", batch_size=len(image_paths)):
-                async with self._locked_ocr_engine(binding, gpu_lock) as engine:
-                    pages = await engine.ocr_batch(image_paths, output_dir)
-            if len(pages) != len(image_paths):
-                msg = (
-                    f"OCR batch 返回 {len(pages)}/{len(image_paths)} 页，"
-                    "与请求页数不一致"
-                )
-                raise RuntimeError(msg)
-            return pages
+        from docrestore.ocr.paddle_ocr import PaddleOCREngine
 
-        img = image_paths[0]
-        with profiler.stage("ocr.single", stem=img.stem):
+        profiler = current_profiler()
+        span = (profiler.stage("ocr.batch", batch_size=len(image_paths)) if use_batch
+                else profiler.stage("ocr.single", stem=image_paths[0].stem))
+        with span:
+            previous = binding.engine
+            hits: dict[Path, PageOCR] = {}
+            if canvas_pages:
+                token, hits = await self._probe_canvas_pages(
+                    previous, image_paths, output_dir,
+                )
             async with self._locked_ocr_engine(binding, gpu_lock) as engine:
-                return [await engine.ocr(img, output_dir)]
+                if hits and (engine is not previous
+                             or not isinstance(engine, PaddleOCREngine)
+                             or engine.canvas_cache_token() != token):
+                    hits.clear()
+                missing = [p for p in image_paths if p not in hits]
+                for path in hits:
+                    photo_timing.primary_hit(path)
+                if missing:
+                    pages = (await engine.ocr_batch(missing, output_dir) if use_batch
+                             else [await engine.ocr(missing[0], output_dir)])
+                    if len(pages) != len(missing):
+                        raise RuntimeError(
+                            f"OCR batch 返回 {len(pages)}/{len(missing)} 页，"
+                            "与请求页数不一致",
+                        )
+                    if not hits:
+                        return pages
+                    hits.update(zip(missing, pages, strict=True))
+                return [hits[path] for path in image_paths]
 
     async def _publish_ocr_page(  # noqa: C901 — OCR 与 geometry 原子发布分支
         self,
@@ -6189,6 +6251,7 @@ class Pipeline:
         local_document: bool = False,
         references: PageReferences | None = None,
         prepared_inputs: Mapping[Path, Path] | None = None,
+        handoff: Handoff | None = None,
         canvas_run: CanvasRun | None = None,
         review_source_hashes: Mapping[Path, str] | None = None,
         clean_screen_navigation: bool = True,
@@ -6243,13 +6306,18 @@ class Pipeline:
                 if images and prepared_inputs is None else {}
             )
             asset_keys = page_asset_keys(scoped_roots, prepared_inputs)
-            batches = ocr_batches(images, scoped_roots, output_dir, batch_size)
+            batches = (
+                handoff.groups(output_dir, batch_size) if handoff is not None
+                else ocr_batches(images, scoped_roots, output_dir, batch_size)
+            )
             render = (
                 overrides.renders.get(images[0].parent)
                 if overrides and images else None
             )
             expected_inputs = dict(render.pages) if render else {}
             for batch_number, (page_root, group) in enumerate(batches, 1):
+                if handoff is not None:
+                    await handoff.ready(group[0][0], self._canvas_lock)
                 batch: list[tuple[int, Path, Path, float]] = []
                 for i, img in group:
                     t0 = time.perf_counter()
@@ -6278,6 +6346,7 @@ class Pipeline:
                         page_root,
                         gpu_lock,
                         use_batch=batch_size > 1,
+                        canvas_pages=prepared_inputs is not None,
                     )
                 for (idx, original, input_path, started_at), page in zip(
                     batch, pages, strict=True,
@@ -6328,6 +6397,8 @@ class Pipeline:
                             ppt_top_extend_ratio=ppt_top_ratio,
                             review_slide_regions=bool(ppt and ppt.enable),
                         ))
+            if handoff is not None:
+                await _finish_before_cancel(asyncio.to_thread(handoff.seal))
             if page_buffer is not None:
                 for last in await asyncio.to_thread(page_buffer.finish):
                     await self._enqueue_clean_page(
@@ -6339,7 +6410,11 @@ class Pipeline:
                     PageDeduplicator(self._config.dedup),
                 )
         finally:
-            await queue.put(None)
+            try:
+                if handoff is not None:
+                    await handoff.close()
+            finally:
+                await queue.put(None)
 
     async def _stream_process(  # noqa: C901
         self,

@@ -16,7 +16,7 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Literal, TypedDict, cast
+from typing import Literal, TypedDict
 from urllib.parse import quote
 
 import cv2
@@ -28,7 +28,10 @@ from docrestore.models import LayoutRegion
 from docrestore.source_formats import PHOTO_SUFFIXES, is_page_filename
 from docrestore.ocr.base import OCREngine
 from docrestore.ocr.engine_manager import EngineManager
-from docrestore.output.geometry_reference import load_geometry_reference
+from docrestore.output.geometry_reference import (
+    decode_geometry_pixels,
+    load_geometry_reference,
+)
 from docrestore.output.markdown_refs import (
     exact_table_span,
     iter_page_markers,
@@ -253,13 +256,8 @@ def _inside(root: Path, relative: str) -> Path:
     return path
 
 
-def _image(path: Path) -> NDArray[np.uint8]:
-    image = cv2.imdecode(
-        np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR
-    )
-    if image is None:
-        raise ValueError("证据图片无法解码")
-    return cast(NDArray[np.uint8], image)
+def _image(path: Path, expected: str) -> NDArray[np.uint8]:
+    return decode_geometry_pixels(path.read_bytes(), expected)
 
 
 def _image_hashes(root: Path, markdown: str) -> list[str]:
@@ -331,16 +329,15 @@ def _verify_canvas(
     canvas = _inside(pp_dir, page.preprocess_image)
     candidate = _inside(pp_dir, page.candidate)
     evidence_path = _inside(pp_dir, page.layout_evidence)
-    if (
-        _sha(canvas) != page.preprocess_image_sha256
-        or _sha(candidate) != page.candidate_sha256
-        or _sha(evidence_path) != page.layout_evidence_sha256
-    ):
+    raw = canvas.read_bytes()
+    other = candidate.read_bytes()
+    payload = evidence_path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != page.layout_evidence_sha256:
         raise ValueError("画布、候选图或版面证据哈希不一致")
-    evidence = PageEvidence.model_validate_json(evidence_path.read_bytes())
+    evidence = PageEvidence.model_validate_json(payload)
     if evidence.input_sha256 != page.preprocess_image_sha256:
         raise ValueError("PP 版面与画布底图不一致")
-    image = _image(canvas)
+    image = decode_geometry_pixels(raw, page.preprocess_image_sha256)
     if (image.shape[1], image.shape[0]) != page.canvas_size:
         raise ValueError("画布尺寸与清单不一致")
     crop = page.content_box or (0, 0, *page.canvas_size)
@@ -349,7 +346,14 @@ def _verify_canvas(
         0 <= x0 < x1 <= page.canvas_size[0] and 0 <= y0 < y1 <= page.canvas_size[1]
     ):
         raise ValueError("正文框不属于画布")
-    if not np.array_equal(_image(candidate), image[y0:y1, x0:x1]):
+    if other == raw:
+        # 两个文件均须读到本轮字节，相等时只可能对应全幅原像素。
+        matches = (page.candidate_sha256 == page.preprocess_image_sha256
+                   and crop == (0, 0, *page.canvas_size))
+    else:
+        pixels = decode_geometry_pixels(other, page.candidate_sha256)
+        matches = np.array_equal(pixels, image[y0:y1, x0:x1])
+    if not matches:
         raise ValueError("候选图像素与画布裁框不一致")
     return canvas, evidence
 
@@ -382,7 +386,10 @@ def _audit_one(
         if (
             page.content_box is not None
             or reference.geometry_sha256 != page.source_sha256
-            or not np.array_equal(_image(image_path), _image(canvas))
+            or not np.array_equal(
+                _image(image_path, page.source_sha256),
+                _image(canvas, page.preprocess_image_sha256),
+            )
         ):
             raise ValueError("VL 底图与 PP 候选不一致")
     cache_name = f"{Path(page.candidate).stem}_OCR"
@@ -522,7 +529,7 @@ def _verify_corrections(
 def _review_regions(page: _AuditedPage, output: Path) -> list[dict[str, object]]:
     """将每个待复核区域保存为局部图；页级线索仍链接画布。"""
     groups = group_review_issues(page.review_page(), set(page.resolved))
-    image = _image(page.canvas)
+    image = None
     result: list[dict[str, object]] = []
     for index, group in enumerate(groups, 1):
         record: dict[str, object] = {
@@ -531,6 +538,8 @@ def _review_regions(page: _AuditedPage, output: Path) -> list[dict[str, object]]
             "bbox": group.bbox,
         }
         if group.bbox is not None:
+            if image is None:
+                image = _image(page.canvas, page.canvas_sha256)
             x0, y0, x1, y1 = group.bbox
             pad_x, pad_y = 48, 32
             bounds = (
@@ -559,7 +568,7 @@ def _review_regions(page: _AuditedPage, output: Path) -> list[dict[str, object]]
 def _figure_candidates(page: _AuditedPage, output: Path) -> list[dict[str, object]]:
     """只保存分歧涉及的 PP 图像像素；不替换正文。"""
     result: list[dict[str, object]] = []
-    image = _image(page.canvas)
+    image = None
     for issue in page.issues:
         visual_crop = False
         if issue.code in {"crop_clips_layout", "crop_excludes_layout"}:
@@ -581,6 +590,8 @@ def _figure_candidates(page: _AuditedPage, output: Path) -> list[dict[str, objec
             continue
         if issue.bbox is None:
             raise ValueError("待复核图缺少画布坐标")
+        if image is None:
+            image = _image(page.canvas, page.canvas_sha256)
         x0, y0, x1, y1 = issue.bbox
         target = output / "待复核图" / (f"{page.name}-{issue.source}-{issue.index}.png")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -729,7 +740,7 @@ def _make_retry_region(page: _AuditedPage, bbox: Box, output: Path) -> tuple[Pat
     )
     if _sha(page.canvas) != page.canvas_sha256:
         raise ValueError("重试前画布哈希变化")
-    image = _image(page.canvas)
+    image = _image(page.canvas, page.canvas_sha256)
     target = output / "重试输入" / f"{page.name}_region.png"
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not cv2.imwrite(str(target), image[box[1] : box[3], box[0] : box[2]]):

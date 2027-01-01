@@ -42,6 +42,7 @@ from docrestore.utils.workspace_writers import (
 
 if TYPE_CHECKING:
     from docrestore.models import PageOCR
+    from docrestore.pipeline.photo_handoff import Handoff
     from docrestore.processing.ppvl_correction import CorrectionResult
     from docrestore.processing.ppvl_evidence import LineEvidence
 
@@ -111,6 +112,8 @@ class _ProgressWatch:
     total: int
     on_progress: Callable[[int, int], None] | None
     timing: canvas_timing.Reader | None = None
+    offset: int = 0
+    final: bool = True
 
 
 class _Summary(BaseModel):
@@ -126,6 +129,7 @@ class _Summary(BaseModel):
 class _ReportPage(BaseModel):
     model_config = ConfigDict(extra="ignore")
     page: str
+    source_sha256: str = Field(pattern=_HASH)
     status: Literal["failed", "review_required", "auto_resolved", "no_detected_issue"]
 
 
@@ -135,6 +139,15 @@ class _Report(BaseModel):
     status: Literal["failed", "review_required", "no_detected_issue"]
     summary: _Summary
     pages: list[_ReportPage]
+    final_sha256: str = Field(pattern=_HASH)
+    pp_manifest_sha256: str = Field(pattern=_HASH)
+
+
+@dataclass(frozen=True)
+class _Receipt:
+    final: str
+    report: str
+    manifest: str
 
 
 @dataclass(frozen=True)
@@ -147,11 +160,26 @@ class CanvasRun:
     inputs: dict[Path, Path]
     source_hashes: dict[Path, str]
     manifest_digest: str | None = None
+    handoff: Handoff | None = None
+    receipt: _Receipt | None = None
+
+    def check_delivery(self, work: Path) -> None:
+        """成稿核验和模型交接都可能耗时，在允许对外交付前重查本轮身份。"""
+        if self.receipt is not None and (
+            _sha(work / "document.md") != self.receipt.final
+            or _sha(self.review / "核验报告.json") != self.receipt.report
+            or _sha(self.preocr / "manifest.json") != self.receipt.manifest
+        ):
+            raise ValueError("画布核验报告与交付成稿或清单不一致")
+        for image, digest in self.source_hashes.items():
+            if _sha(image) != digest or _sha(self.source / image.name) != digest:
+                raise ValueError("核验期间来源图片发生变化")
 
     def commit_layout(self) -> None:
         """只发布首次读取时固定的版本。后续文件变化在读取时失效。"""
-        if self.manifest_digest is not None and not private_ocr_writes_active():
-            layout_cache.publish(self.preocr, self.manifest_digest)
+        digest = self.handoff.committed() if self.handoff else self.manifest_digest
+        if digest is not None and not private_ocr_writes_active():
+            layout_cache.publish(self.preocr, digest)
 
 
 @dataclass(frozen=True)
@@ -165,6 +193,7 @@ class CanvasReview:
     groups: int
     corrected: int
     unretained: int
+    receipt: _Receipt | None = None
 
 
 _FAILURE_MESSAGES = {
@@ -552,8 +581,8 @@ async def _wait_for_canvas_progress(
                 if watch.on_progress is not None:
                     watch.on_progress(completed, watch.total)
             if watch.timing is not None:
-                watch.timing.book.prepared = completed
-                await watch.timing.poll(final=bool(done))
+                watch.timing.book.prepared = watch.offset + completed
+                await watch.timing.poll(final=watch.final and bool(done))
             if done:
                 return waiter.result()
             if loop.time() >= deadline:
@@ -693,6 +722,19 @@ async def _canvas_device(
         yield device, reason
 
 
+def _bind_models(command: list[str], config: CanvasOCRConfig, ocr: OCRConfig) -> None:
+    if ocr.production_runtime:
+        identity = (
+            ocr.paddle_profile_path, ocr.paddle_profile_id,
+            ocr.paddle_profile_revision, ocr.paddle_profile_manifest_digest,
+        )
+        if not all(identity):
+            raise ValueError("生产画布 OCR 缺少已验证的 Paddle profile")
+        command.extend(("--paddle-profile", *identity))
+    else:
+        command.extend(("--model-root", config.model_root))
+
+
 async def prepare_canvas(
     images: list[Path], output_dir: Path, config: CanvasOCRConfig, ocr: OCRConfig,
     gpu_lock: asyncio.Lock | None, manager: EngineManager | None,
@@ -737,7 +779,6 @@ async def prepare_canvas(
             config.auto_correct, "canvas-structure-guard-v1",
         ])
         command.extend(("--layout-scope", scope))
-    command.extend(("--progress-file", str(progress_file)))
     progress = _ProgressWatch(progress_file, len(images), on_progress)
     if not auto_crop or manual_boxes or isolated:
         policy_file = run / "crop-policy.json"
@@ -746,16 +787,21 @@ async def prepare_canvas(
             "isolated_pages": isolated,
         }), encoding="utf-8")
         command.extend(("--crop-policy", str(policy_file)))
-    if ocr.production_runtime:
-        identity = (
-            ocr.paddle_profile_path, ocr.paddle_profile_id,
-            ocr.paddle_profile_revision, ocr.paddle_profile_manifest_digest,
-        )
-        if not all(identity):
-            raise ValueError("生产画布 OCR 缺少已验证的 Paddle profile")
-        command.extend(("--paddle-profile", *identity))
-    else:
-        command.extend(("--model-root", config.model_root))
+    _bind_models(command, config, ocr)
+    if config.handoff_pages is not None:
+        from docrestore.pipeline.photo_handoff import Handoff
+
+        names = {p.name for p in images}
+        if manual_boxes and not set(manual_boxes) <= names:
+            raise ValueError("裁剪设置引用了未选中的照片")
+        handoff = await finish_before_cancel(asyncio.to_thread(
+            Handoff, hashes, source, preocr, set(isolated), command,
+            config.handoff_pages, config.timeout_seconds, config.device, ocr,
+            gpu_lock, manager, on_progress, reuse,
+        ))
+        return CanvasRun(source, preocr, review, handoff.inputs, hashes,
+                         handoff=handoff)
+    command.extend(("--progress-file", str(progress_file)))
     async with _canvas_device(config.device, ocr, gpu_lock, manager) as selection:
         device, reason = selection
         command.extend(("--device", device, "--device-reason", reason))
@@ -794,8 +840,14 @@ async def audit_canvas(
         str(run.source), str(run.preocr), str(output_dir.resolve()), str(run.review),
         "--pipeline-output",
     ], run.review.parent / "audit.log", config.timeout_seconds)
-    report = _Report.model_validate_json((run.review / "核验报告.json").read_bytes())
+    raw = (run.review / "核验报告.json").read_bytes()
+    report = _Report.model_validate_json(raw)
     names = [p.name for p in run.source_hashes]
+    expected = run.handoff.digest if run.handoff is not None else run.manifest_digest
+    sources = [p.source_sha256 for p in report.pages]
+    if ((expected is not None and expected != report.pp_manifest_sha256)
+            or sources != list(run.source_hashes.values())):
+        raise ValueError("核验与本次交接来源不一致")
     if ([page.page for page in report.pages] != names or report.status == "failed"
             or any(page.status == "failed" for page in report.pages)):
         raise ValueError("PP/VL 核验页或状态与本次任务不一致")
@@ -808,4 +860,7 @@ async def audit_canvas(
     return CanvasReview(run.review / "00_阅读报告.md", summary.initial_review_issues,
                         summary.auto_resolved_issues, summary.remaining_review_issues,
                         summary.review_groups, summary.retained_corrections,
-                        summary.unretained_corrections)
+                        summary.unretained_corrections, _Receipt(
+                            report.final_sha256, hashlib.sha256(raw).hexdigest(),
+                            report.pp_manifest_sha256,
+                        ))

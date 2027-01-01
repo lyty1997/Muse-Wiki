@@ -114,11 +114,25 @@ def _read(
     return raw
 
 
-def _load(root: Path, scope: str) -> tuple[str, _Prior | None, str]:
+def version(root: Path) -> str:
+    """一册只取一次已提交指针。批次之间其他任务发布新版本不影响当前读取。"""
     if not (root / _READY).exists():
-        return "", None, "cold"
+        return "cold"
     try:
         marker = _Ready.model_validate_json(_file(root, _READY).read_bytes())
+    except (OSError, ValueError):
+        return "invalid_manifest"
+    return marker.model_dump_json()
+
+
+def _load(
+    root: Path, scope: str, frozen: str | None = None,
+) -> tuple[str, _Prior | None, str]:
+    fixed = version(root) if frozen is None else frozen
+    if fixed in {"cold", "invalid_manifest"}:
+        return "", None, fixed
+    try:
+        marker = _Ready.model_validate_json(fixed)
         raw = _file(root, marker.run, "preocr", "manifest.json").read_bytes()
         if hashlib.sha256(raw).hexdigest() != marker.digest:
             return "", None, "invalid_manifest"
@@ -134,18 +148,21 @@ def _load(root: Path, scope: str) -> tuple[str, _Prior | None, str]:
 def stage(
     target: Path, temp: Path, scope: str, entries: list[dict[str, Any]],
     manual: dict[str, tuple[int, int, int, int]], auto: bool,
+    *, frozen: str | None = None,
 ) -> Plan | None:
     """只在本轮临时目录准备候选。是否命中还要由独立 worker 核对当前权重。"""
     root = target.parent.parent
     if root.name != ".ppvl_runs" or not re.fullmatch(_RUN, target.parent.name):
         raise ValueError("仅受管画布任务可复用 PP 证据")
-    run, prior, reason = _load(root, scope)
+    run, prior, reason = _load(root, scope, frozen)
     by_name = {Path(p.source).name: p for p in prior.pages} if prior else {}
     prepared = {}
     for entry in entries:
         name = Path(entry["source"]).name
         filename = str(entry["candidate"])
         canvas_hash = hashlib.sha256((target / filename).read_bytes()).hexdigest()
+        if entry.get("preprocess_image_sha256", canvas_hash) != canvas_hash:
+            raise ValueError("核对缓存时画布底图发生变化")
         key = digest([
             name, filename, auto, manual.get(name), entry["source_sha256"],
             canvas_hash, entry["canvas_size"], entry["canvas_to_source"],

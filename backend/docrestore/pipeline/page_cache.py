@@ -11,6 +11,13 @@ from itertools import groupby, islice
 from pathlib import Path
 
 
+def canvas_candidate_name(page: Path, *, isolated: bool) -> str:
+    """快照、分批交接和实际落盘按同一来源身份命名。"""
+    if isolated:
+        return "drpage_" + hashlib.sha256(page.name.encode()).hexdigest() + ".png"
+    return page.stem + ".png"
+
+
 def page_cache_roots(siblings: Iterable[Path], output: Path) -> dict[Path, Path]:
     """同名或可互为派生名的来源使用独占目录；普通文档沿用原缓存。"""
     names: dict[str, list[Path]] = defaultdict(list)
@@ -29,7 +36,7 @@ def page_cache_roots(siblings: Iterable[Path], output: Path) -> dict[Path, Path]
                 isolated.update((stem, stem[:index]))
     return {
         page: output / ".ocr_pages" / (
-            "drpage_" + hashlib.sha256(page.name.encode()).hexdigest()
+            Path(canvas_candidate_name(page, isolated=True)).stem
         )
         for stem in isolated for page in names[stem]
     }

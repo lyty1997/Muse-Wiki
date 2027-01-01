@@ -20,11 +20,15 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self, cast
 
 from docrestore.source_formats import is_page_filename
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 GEOMETRY_REFERENCE_DIRNAME = ".ocr_geometry"
 LEGACY_GEOMETRY_DIRNAME = ".ocr_processed"
@@ -167,6 +171,29 @@ _SIZE_LOCK = Lock()
 _SIZE_LIMIT = 512
 
 
+def _decode(payload: bytes, digest: str) -> NDArray[np.uint8]:
+    """只记住实际解码的尺寸，调用方已按同一份不可变字节计算摘要。"""
+    import cv2
+    import numpy as np
+
+    decoded = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if decoded is None:
+        raise ValueError("证据图片无法解码")
+    with _SIZE_LOCK:
+        _DECODED_SIZES[digest] = (int(decoded.shape[1]), int(decoded.shape[0]))
+        if len(_DECODED_SIZES) > _SIZE_LIMIT:
+            _DECODED_SIZES.popitem(last=False)
+    return cast("NDArray[np.uint8]", decoded)
+
+
+def decode_geometry_pixels(payload: bytes, expected_sha256: str) -> NDArray[np.uint8]:
+    """复核和几何引用共用解码口径，拒绝用声明的尺寸或路径填充缓存。"""
+    actual = hashlib.sha256(payload).hexdigest()
+    if not hmac.compare_digest(actual, expected_sha256):
+        raise ValueError("画布或候选图片哈希不一致")
+    return _decode(payload, actual)
+
+
 def _verify_image(
     path: Path,
     *,
@@ -182,7 +209,6 @@ def _verify_image(
     """
     try:
         import cv2  # noqa: PLC0415 — 与 worker/v6 identity probe 保持一致
-        import numpy as np  # noqa: PLC0415
     except ImportError:
         return False
     try:
@@ -200,16 +226,8 @@ def _verify_image(
                 _DECODED_SIZES.move_to_end(actual_sha256)
                 return known == expected_size
 
-        encoded = np.frombuffer(image_bytes, dtype=np.uint8)
-        decoded = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-        if decoded is None:
-            return False
-        actual_size = (int(decoded.shape[1]), int(decoded.shape[0]))
-        with _SIZE_LOCK:
-            _DECODED_SIZES[actual_sha256] = actual_size
-            if len(_DECODED_SIZES) > _SIZE_LIMIT:
-                _DECODED_SIZES.popitem(last=False)
-        return actual_size == expected_size
+        decoded = _decode(image_bytes, actual_sha256)
+        return (decoded.shape[1], decoded.shape[0]) == expected_size
     except (OSError, ValueError, cv2.error):
         return False
 
