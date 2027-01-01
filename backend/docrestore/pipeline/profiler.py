@@ -189,6 +189,14 @@ class MemoryProfiler:
                 attrs=dict(attrs),
             ))
 
+    def intervals(self) -> tuple[StageEvent, ...]:
+        """进程内回读，用于按单调时钟交叠计量；事件附加属性不得写入成本表。"""
+        with self._lock:
+            return tuple(
+                StageEvent(e.name, e.start_ts, e.duration_s, e.depth, e.attrs.copy())
+                for e in self._events
+            )
+
     def export_json(self, path: Path) -> None:
         """落盘完整事件流。"""
         path.parent.mkdir(parents=True, exist_ok=True)

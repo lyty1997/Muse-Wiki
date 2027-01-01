@@ -35,6 +35,7 @@ from dataclasses import dataclass, replace
 from typing import TypeVar
 
 from docrestore.pipeline import resources
+from docrestore.pipeline.calibration import Calibration
 from docrestore.pipeline.leases import (
     Capacity, DeviceLock, LeasePool, RequestLimit, Ticket, Use,
 )
@@ -90,6 +91,7 @@ class PipelineScheduler:
         self.leases = LeasePool(Capacity.local(max_concurrent_llm_requests))
         self._gpu_lock = DeviceLock(self.leases)
         self._llm_semaphore = RequestLimit(self.leases)
+        self.calibration = Calibration()
         self._owned: dict[int, Binding] = {}
         self._latest: dict[int, Binding] = {}
 
