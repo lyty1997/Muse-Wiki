@@ -32,7 +32,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from docrestore.pipeline import resources
 from docrestore.pipeline.calibration import Calibration
@@ -40,12 +40,15 @@ from docrestore.pipeline.leases import (
     Capacity, DeviceLock, LeasePool, RequestLimit, Ticket, Use,
 )
 from docrestore.pipeline.resources import (
-    LANGUAGE, Binding, Owner, Plan, Snapshot, Stage, Step, Verdict,
+    Binding, Owner, Plan, Snapshot, Stage, Step, Verdict,
 )
 from docrestore.supervisor.base import ProcessTerminationError
 from docrestore.utils.async_lifecycle import finish_before_cancel
 
 _T = TypeVar("_T")
+
+if TYPE_CHECKING:
+    from docrestore.pipeline.dispatch import Inspector
 
 
 @dataclass(frozen=True)
@@ -70,18 +73,11 @@ def _use(step: Step, executor: Executor) -> Use:
     proof, peak = step.binding, step.peak
     if not request.authorized or proof is None or not peak:
         raise ValueError("缺少授权、执行身份或峰值证明")
-    local = request.owner != Owner.REMOTE
     managed = request.owner in (Owner.PROCESS, Owner.UNIT)
     if (managed != (executor.lifecycle is not None)
             or request.owner != proof.owner or request.target.devices is None):
         raise ValueError("执行器能力或设备边界不符")
-    return Use(
-        request.stage, request.target.devices,
-        (request.target.threads or 0) if local else 0,
-        peak.ram_mib if local else 0,
-        int(request.stage in {Stage.PREPARE, Stage.AUDIT}),
-        request.concurrent if request.stage in LANGUAGE else 0, proof,
-    )
+    return Use.planned(step)
 
 
 class PipelineScheduler:
@@ -92,6 +88,8 @@ class PipelineScheduler:
         self._gpu_lock = DeviceLock(self.leases)
         self._llm_semaphore = RequestLimit(self.leases)
         self.calibration = Calibration()
+        # 仅既有设备持有者可提供，不能从请求、持久化任务或名称推测执行能力。
+        self.inspector: Inspector | None = None
         self._owned: dict[int, Binding] = {}
         self._latest: dict[int, Binding] = {}
 

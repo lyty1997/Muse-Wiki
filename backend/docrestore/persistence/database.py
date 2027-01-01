@@ -41,6 +41,7 @@ import aiosqlite
 from pydantic import Field, TypeAdapter
 
 from docrestore.models import PipelineWarning
+from docrestore.pipeline.objectives import Schedule
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
@@ -81,7 +82,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     output_superseded INTEGER NOT NULL DEFAULT 0,
     output_claimed INTEGER NOT NULL DEFAULT 1,
     published_reports TEXT,
-    output_root TEXT
+    output_root TEXT,
+    schedule TEXT
 )"""
 
 _CREATE_TASKS_IDX_STATUS = (
@@ -154,10 +156,16 @@ def _history_fields(fields: str) -> str:
 _EXCLUSION_COUNT = (
     "(SELECT COUNT(*) FROM task_output_exclusions e WHERE e.task_id=t.task_id)"
 )
+_UNIT_COUNT = "(SELECT COUNT(*) FROM task_results r WHERE r.task_id=t.task_id)"
 _TASK_FIELDS = _history_fields("""
     task_id status image_dir output_dir llm ocr pii code error created_at updated_at
-    ppt output_superseded output_claimed published_reports output_root
+    ppt output_superseded output_claimed published_reports output_root schedule
 """) + ", " + _EXCLUSION_COUNT
+# 统一标记历史游标附加列，登记增加配置列时不能移位读取撤销记录或分册数。
+_EXCLUDED = 17
+_RESULT_COUNT = _EXCLUDED + 1
+_VALID_ORDER = _RESULT_COUNT + 1
+_HAS_NULL = _VALID_ORDER + 1
 _RESULT_FIELDS = _history_fields("""
     task_id output_path doc_title doc_dir error warnings preview_pages page_keys
 """)
@@ -177,7 +185,7 @@ async def _read_exclusions(
 ) -> dict[bytes, set[bytes]]:
     """在登记的读锁内按原始键取文本前缀，锁外再逐任务核对条数和编码。"""
     excluded: dict[bytes, set[bytes]] = {row[0]: set() for row in rows}
-    ids = tuple(row[0] for row in rows if row[16])
+    ids = tuple(row[0] for row in rows if row[_EXCLUDED])
     if ids:
         marks = ",".join(_HISTORY_TEXT_KEY for _ in ids)
         sql = f"""SELECT CAST(task_id AS BLOB), CAST(prefix AS BLOB)
@@ -300,6 +308,8 @@ class TaskRow:
     published_reports: set[str] | None = None
     output_root: str | None = None
     legacy_roots: frozenset[str] | None = None
+    schedule: Schedule | None = None
+    legacy_units: int = 0
 
 
 @dataclass
@@ -342,7 +352,7 @@ class TaskHistory:
 
     def decode(self) -> tuple[TaskRow, list[ResultRow]]:
         """少读分册不能按零分册旧记录解释，少读撤销也不能开放交付。"""
-        if len(self.results) != self.record[17]:
+        if len(self.results) != self.record[_RESULT_COUNT]:
             raise ValueError("历史分册与登记条数不符")
         task = TaskDatabase._row_to_task(self.record, self.encoding, self.exclusions)
         results = [ResultRow.from_row(_decoded(r, self.encoding)) for r in self.results]
@@ -470,7 +480,7 @@ class TaskDatabase:
         await self._db.execute(_CREATE_RESULTS_IDX)
         await self._db.execute(_CREATE_EXCLUSIONS)
 
-        for col in ("llm", "ocr", "pii", "code", "ppt"):
+        for col in ("llm", "ocr", "pii", "code", "ppt", "schedule"):
             await self._migrate_add_column("tasks", col, "TEXT")
         await self._migrate_add_column(
             "tasks", "output_superseded", "INTEGER NOT NULL DEFAULT 0",
@@ -543,6 +553,7 @@ class TaskDatabase:
         created_at: str | None = None,
         output_claimed: bool = True,
         output_root: str | None = None,
+        schedule: Schedule | None = None,
     ) -> None:
         """插入新任务。llm/ocr/pii/code/ppt 为完整 Config 快照。"""
         now = created_at or datetime.now().isoformat()
@@ -568,6 +579,7 @@ class TaskDatabase:
             now,
             int(output_claimed),
             output_root,
+            schedule.model_dump_json() if schedule is not None else None,
         )
         async with self._write_txn() as db:
             await db.execute(
@@ -575,10 +587,27 @@ class TaskDatabase:
                 INSERT INTO tasks
                     (task_id, status, image_dir, output_dir,
                      llm, ocr, pii, code, ppt,
-                     created_at, updated_at, output_claimed, output_root)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     created_at, updated_at, output_claimed, output_root, schedule)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 params,
             )
+
+    async def resolve_schedule(
+        self, task_id: str, created: str, registered: Schedule, resolved: Schedule,
+    ) -> None:
+        """只允许同一处理中的任务确认一次。登记变化时不得覆盖新持有者的目标。"""
+        if (registered.units is not None or resolved.units is None
+                or resolved != registered.resolve(resolved.units)):
+            raise ValueError("任务调度目标不匹配")
+        async with self._write_txn() as db:
+            async with db.execute(
+                "UPDATE tasks SET schedule=? WHERE task_id=? AND created_at=? "
+                "AND status=? AND schedule=?",
+                (resolved.model_dump_json(), task_id, created, "processing",
+                 registered.model_dump_json()),
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    raise ValueError("任务调度登记发生变化")
 
     async def update_status(
         self,
@@ -799,7 +828,9 @@ class TaskDatabase:
     async def get_task(self, task_id: str) -> TaskRow | None:
         """查询单个任务。"""
         db = self._get_db()
-        query = f"SELECT {_TASK_FIELDS} FROM tasks t WHERE task_id=?"  # noqa: S608
+        query = f"""SELECT {_TASK_FIELDS},
+                    CASE WHEN t.schedule IS NULL THEN {_UNIT_COUNT} ELSE 0 END
+                    FROM tasks t WHERE task_id=?"""  # noqa: S608
         async with self._write_lock:
             async with db.execute(query, (task_id,)) as cursor:
                 row = await cursor.fetchone()
@@ -837,9 +868,7 @@ class TaskDatabase:
         )
         # 普通 TEXT 主键允许 NULL，它与同秒游标比较不会命中。首批沿主键索引检查一次。
         nulls = "0" if before else "EXISTS(SELECT 1 FROM tasks WHERE task_id IS NULL)"
-        query = f"""SELECT {_TASK_FIELDS},
-                    (SELECT COUNT(*) FROM task_results r WHERE r.task_id=t.task_id),
-                    {_TEXT_ORDER}, {nulls}
+        query = f"""SELECT {_TASK_FIELDS}, {_UNIT_COUNT}, {_TEXT_ORDER}, {nulls}
                     FROM tasks t"""  # noqa: S608
         order = " ORDER BY created_at DESC, task_id DESC LIMIT ?"
         params = (*(before or ()), size + 1)
@@ -847,8 +876,8 @@ class TaskDatabase:
             sql = query + (" WHERE " + where if where else "") + order
             rows = list(await db.execute_fetchall(sql, params))
             # BLOB 与同字节 TEXT 可共存。预读行也要检查，异常批次重新选取文本键。
-            invalid = any(not row[18] for row in rows)
-            damaged = invalid or bool(rows and rows[0][19])
+            invalid = any(not row[_VALID_ORDER] for row in rows)
+            damaged = invalid or bool(rows and rows[0][_HAS_NULL])
             if invalid:
                 valid = _TEXT_ORDER + (" AND " + where if where else "")
                 sql = query + " WHERE " + valid + order
@@ -1043,7 +1072,7 @@ class TaskDatabase:
         record: aiosqlite.Row, encoding: str, exclusions: set[bytes],
     ) -> TaskRow:
         """历史加载、详情和清理共用登记校验。错型前缀不能在过滤后静默消失。"""
-        if len(exclusions) != record[16]:
+        if len(exclusions) != record[_EXCLUDED]:
             raise ValueError("任务失效前缀与登记条数不符")
         row = _decoded(record, encoding)
         llm_raw = row[4]
@@ -1078,6 +1107,13 @@ class TaskDatabase:
                 if row[14] is not None else None
             ),
             output_root=row[15],
+            schedule=(
+                Schedule.model_validate_json(row[16]) if row[16] is not None else None
+            ),
+            legacy_units=(
+                row[_RESULT_COUNT]
+                if row[16] is None and len(row) > _RESULT_COUNT else 0
+            ),
         )
 
 

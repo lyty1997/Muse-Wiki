@@ -155,7 +155,7 @@ from docrestore.pipeline.config import (
     PipelineConfig,
     PowerPointRestoreConfig,
 )
-from docrestore.pipeline import flow, gap_batches, photo_timing
+from docrestore.pipeline import dispatch, flow, gap_batches, photo_timing
 from docrestore.pipeline.leases import Resident
 from docrestore.pipeline.profiler import (
     MemoryProfiler,
@@ -3645,11 +3645,10 @@ class Pipeline:
         code: CodeRestoreConfig | None = None,
         ppt: PowerPointRestoreConfig | None = None,
     ) -> list[PipelineResult]:
-        """统一入口：处理叶子目录，或多子目录 → warmup cold start 并发。
+        """统一入口：按独立交付单元登记需求，资源兼容的叶子目录并发。
 
         - 输入目录本身含图片 → 直接 `process_many()`（单文档）
-        - 含多个子目录 → 按页数降序，最长子目录先串行 warmup（让
-          `RateController` 完成冷启动采样），再并发剩余子目录
+        - 含多个子目录 → 按页数降序排队，段长采样不阻止其他册执行
         - 返回 `list[PipelineResult]`，每个子目录一份（单目录 list 长度 1）
         """
         private = (pii or self._config.pii).enable
@@ -3667,6 +3666,7 @@ class Pipeline:
                 # #6：PPTX 输入是结构化源，直接解析为 Markdown + images/，不进入 OCR。
                 # 单 PPTX 落 output_dir 根，多 PPTX 分子目录；部分失败按
                 # PipelineResult.error 交 TaskManager 聚合。
+                await dispatch.native(len(pptxs))
                 pptx_results = await self._ingest_pptx(image_dir, output_dir, pptxs)
                 if pptx_results:
                     return pptx_results
@@ -3684,6 +3684,7 @@ class Pipeline:
                 )
                 if not leaf_dirs:
                     if pdf_failures:
+                        await dispatch.native(len(pdf_failures))
                         return pdf_failures  # 全部 PDF 渲染失败 → task FAILED
                     msg = "未找到图片文件" + ("" if private else f": {image_dir}")
                     raise FileNotFoundError(msg)
@@ -3707,6 +3708,19 @@ class Pipeline:
                         raise FileNotFoundError(msg)
 
                 code_cfg = code if code is not None else self._config.code
+
+                active_llm = llm or self._config.llm
+                await dispatch.ready(
+                    leaf_dirs, "code" if code_cfg.enable else
+                    "ppt" if (ppt or self._config.ppt).enable else
+                    "pdf" if renders else "photo",
+                    ocr or self._config.ocr, active_llm, pii or self._config.pii,
+                    rotation=bool(
+                        self.llama_swap and self.llama_swap.matches(active_llm)
+                    ),
+                    failed=len(pdf_failures),
+                    count=lambda path: _count_images(path, overrides),
+                )
 
                 # 单目录：直接委托 process_many（无需 warmup）
                 if len(leaf_dirs) == 1 and leaf_dirs[0] == image_dir:
@@ -4197,6 +4211,7 @@ class Pipeline:
 
         canvas_run = None
         canvas_audit_supported = False
+        canvas_config = dispatch.canvas(self._config.canvas_ocr)
         if screen_document:
             from docrestore.pipeline.canvas_ocr import (
                 prepare_canvas,
@@ -4218,14 +4233,14 @@ class Pipeline:
             photo_timing.configuration(
                 len(images), canvas_ocr_cfg.ocr_acceleration_profile,
                 canvas_ocr_cfg.resolved_ocr_acceleration_profile,
-                self._config.canvas_ocr.device,
+                canvas_config.device,
             )
             async with (
                 contextlib.nullcontext() if self._engine_manager is not None
                 else photo_timing.lock(self._canvas_lock, "canvas")
             ):
                 canvas_run = await prepare_canvas(
-                    images, output_dir, self._config.canvas_ocr, canvas_ocr_cfg,
+                    images, output_dir, canvas_config, canvas_ocr_cfg,
                     gpu_lock, self._engine_manager,
                     auto_crop=(self._config.content_crop.enable
                                and canvas_ocr_cfg.enable_content_crop),
@@ -4260,7 +4275,7 @@ class Pipeline:
                 prepared_inputs=canvas_run.inputs if canvas_run else None,
                 handoff=handoff,
                 canvas_run=(
-                    canvas_run if self._config.canvas_ocr.auto_correct
+                    canvas_run if canvas_config.auto_correct
                     and canvas_audit_supported else None
                 ),
                 review_source_hashes=(
@@ -4343,7 +4358,7 @@ class Pipeline:
                 async with canvas_host(self._engine_manager, Stage.AUDIT):
                     with photo_timing.span("audit"):
                         review = await audit_canvas(
-                            canvas_run, output_dir, self._config.canvas_ocr,
+                            canvas_run, output_dir, canvas_config,
                         )
             else:
                 await asyncio.to_thread(verify_canvas_inputs, canvas_run)

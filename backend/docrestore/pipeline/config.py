@@ -34,6 +34,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from docrestore.pipeline.objectives import Preferences, Schedule
+
 
 _GPU_DEVICE_INDEX_PATTERN = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
 
@@ -590,6 +592,7 @@ class PipelineConfig(BaseModel):
     ppt: PowerPointRestoreConfig = Field(default_factory=PowerPointRestoreConfig)
     content_crop: ContentCropConfig = Field(default_factory=ContentCropConfig)
     canvas_ocr: CanvasOCRConfig = Field(default_factory=CanvasOCRConfig)
+    scheduling: Preferences = Field(default_factory=Preferences)
     pdf: PdfRenderConfig = Field(default_factory=PdfRenderConfig)
     db_path: str = "data/docrestore.db"  # SQLite 持久化路径
     debug: bool = True  # 落盘各阶段中间结果到 output_dir/debug/
@@ -600,3 +603,13 @@ class PipelineConfig(BaseModel):
     profiling_enable: bool = False
     # profile.json 输出路径；空串 → {output_dir}/profile.json
     profiling_output_path: str = ""
+
+    def schedule(self, preferences: Preferences | None = None) -> Schedule:
+        """只接受服务端可信配置。任务目标可覆盖默认目标，设备和窗口仍受固定值限制。"""
+        canvas = self.canvas_ocr
+        base = Schedule.capture(self.scheduling, canvas.device, canvas.handoff_pages)
+        if preferences is None:
+            return base
+        return Schedule.capture(
+            preferences, canvas.device, canvas.handoff_pages,
+        ).constrain(base)

@@ -49,15 +49,17 @@ from docrestore.output.doc_meta_sidecar import (
     DOC_META_FILENAME, from_dict as doc_meta_from_dict,
     has_entity_check_notice, with_entity_check_notice,
 )
-from docrestore.pipeline import photo_timing
+from docrestore.pipeline import dispatch, photo_timing
 from docrestore.pipeline.config import (
     CodeRestoreConfig,
     LLMConfig,
     OCRConfig,
     OCR_REUSABLE_TASK_FIELDS,
     PIIConfig,
+    PipelineConfig,
     PowerPointRestoreConfig,
 )
+from docrestore.pipeline.objectives import Preferences, Schedule
 from docrestore.pipeline.pipeline import (
     Pipeline, PrivateProcessingFailure, PrivateValidationFailure,
 )
@@ -166,6 +168,10 @@ class Task:
     deferred_hydration: dict[str, asyncio.Lock] = field(
         default_factory=dict, repr=False,
     )
+    schedule: Schedule = field(default_factory=lambda: Schedule.capture(
+        Preferences(), "auto", None, legacy=True,
+    ))
+    trace: dispatch.Trace = field(default_factory=dispatch.Trace, repr=False)
 
     @property
     def owner(self) -> OutputOwner:
@@ -736,6 +742,16 @@ class TaskManager:
         )
         return default_ocr.model_copy(update=reusable, deep=True)
 
+    def _schedule(self, request: Preferences | Schedule | None) -> Schedule:
+        config = self._pipeline.config
+        if isinstance(config, PipelineConfig):
+            if isinstance(request, Schedule):
+                return request.constrain(config.schedule())
+            return config.schedule(request)
+        if isinstance(request, Schedule):
+            return request
+        return Schedule.capture(request or Preferences(), "auto", None)
+
     def create_task(
         self,
         image_dir: str,
@@ -745,6 +761,7 @@ class TaskManager:
         pii: PIIConfig | None = None,
         code: CodeRestoreConfig | None = None,
         ppt: PowerPointRestoreConfig | None = None,
+        *, schedule: Preferences | Schedule | None = None,
     ) -> Task:
         """创建任务，状态为 PENDING。同步返回，DB 写入由后台完成。"""
         task_id = self._generate_task_id()
@@ -777,6 +794,7 @@ class TaskManager:
             code=code,
             ppt=ppt,
             mode_recorded=True,
+            schedule=self._schedule(schedule),
         )
         self._tasks[task_id] = task
         self._ownership_revision += 1
@@ -808,6 +826,7 @@ class TaskManager:
                 ppt=task.ppt or self._pipeline.config.ppt,
                 created_at=task.created_at.isoformat(),
                 output_claimed=False,
+                schedule=task.schedule,
             )
         except Exception as exc:
             # 保留内存态错误。run_task 等待登记结束，失败时绝不打开输出工作区。
@@ -935,6 +954,12 @@ class TaskManager:
             if safe_results is not None:
                 task.results = safe_results
             task.error = safe_error
+            # 流水正常返回也可能含失败册。终态与调度退出、授权入口实际回读分别记录。
+            task.trace.terminal = (
+                "termination_unconfirmed" if task.termination_unconfirmed else
+                "cancelled" if error in {"任务取消", "用户取消"} else new_status.value
+            )
+            logger.info("调度终态 %s %s", task.trace.correlation, task.trace.terminal)
             self.publish_progress(task_id, task.terminal_progress())
             return True
 
@@ -1003,6 +1028,13 @@ class TaskManager:
         peers.mark(self._tasks)
         self._ownership_revision += 1
 
+    async def _resolve_schedule(self, task: Task, schedule: Schedule) -> None:
+        if self._db is not None:
+            await self._db.resolve_schedule(
+                task.task_id, task.created_at.isoformat(), task.schedule, schedule,
+            )
+        task.schedule = schedule
+
     async def run_task(  # noqa: C901
         self, task_id: str,
         *,
@@ -1029,13 +1061,20 @@ class TaskManager:
             if task.registration_failed:
                 await self._finalize(task_id, TaskStatus.FAILED, error=task.error)
                 return
+            if self._schedule(task.schedule) != task.schedule:
+                raise ValueError("排队期间服务端调度约束发生变化，请重新核对")
             # 核对阶段只读，允许取消。只保护归属事务与内存同步。
             peers = await self._output_peers(task, output_prefix, include_older=True)
             task.published_reports = set()
             await finish_before_cancel(self._claim_output(
                 task, peers, asyncio.current_task(),
             ))
-            with photo_timing.task(
+            async def persist(schedule: Schedule) -> None:
+                await finish_before_cancel(self._resolve_schedule(task, schedule))
+
+            with dispatch.session(
+                task.schedule, persist, self._scheduler, task.trace,
+            ), photo_timing.task(
                 private=(task.pii or self._pipeline.config.pii).enable,
             ), track_report_publications(
                 self._storage.path_for_key(output_prefix), task.published_reports,
@@ -1470,6 +1509,9 @@ class TaskManager:
             created_at=datetime.fromisoformat(row.created_at),
             output_superseded=row.output_superseded,
             excluded_outputs=row.excluded_outputs,
+            schedule=row.schedule or Schedule.capture(
+                Preferences(), "auto", None, legacy=True,
+            ).resolve(row.legacy_units),
             output_claimed=row.output_claimed,
             published_reports=row.published_reports,
         )
@@ -2502,6 +2544,13 @@ class TaskManager:
                 batch.watch.close()
         return deleted, errors
 
+    def _recovery_schedule(self, task: Task) -> Schedule | str:
+        # 原任务未能解析输入就失败时按未知处理，不能从变化后的目录重新决定目标。
+        try:
+            return self._schedule(task.schedule.resolve(0))
+        except ValueError:
+            return "原任务的调度约束与当前服务策略冲突，请核对后新建任务"
+
     async def retry_task(
         self, task_id: str, *, check: RecoveryCheck | None = None,
     ) -> Task | str | None:
@@ -2521,6 +2570,9 @@ class TaskManager:
         if task.status != TaskStatus.FAILED:
             return f"任务状态为 {task.status.value}，仅失败任务可重试"
 
+        schedule = self._recovery_schedule(task)
+        if isinstance(schedule, str):
+            return schedule
         # 用原任务配置创建新任务。代码 / PPT 互斥：code 命中时不再推断 ppt，
         # 避免旧 output_dir 同时残留 files-index.json 与 .rectified/ 时二者都
         # enable（pipeline 调度按 code→ppt 顺序会静默落到代码模式）。
@@ -2529,6 +2581,7 @@ class TaskManager:
             await check(task, code, ppt)
         return self.create_task(
             image_dir=task.image_dir,
+            schedule=schedule,
             llm=task.llm,
             ocr=task.ocr,
             pii=task.pii,
@@ -2596,6 +2649,9 @@ class TaskManager:
                     await check(task, code, ppt)
                 if self._registered_prefix(task) != output_prefix:
                     return "未持有完整输出目录，请使用新目录重试"
+                schedule = self._recovery_schedule(task)
+                if isinstance(schedule, str):
+                    return schedule
                 # #3：续跑复用 output_dir 前清空导出缓存（``.exports/``）。
                 await finish_before_cancel(asyncio.to_thread(
                     clear_export_caches, output_workspace,
@@ -2618,6 +2674,7 @@ class TaskManager:
                 self._resuming_output_prefixes.discard(output_prefix)
                 return self.create_task(
                     image_dir=task.image_dir,
+                    schedule=schedule,
                     output_dir=task.output_dir,  # 关键：复用 → OCR cache 命中
                     llm=task.llm,
                     ocr=task.ocr,

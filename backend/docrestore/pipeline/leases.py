@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import count
+from typing import Protocol
 
 from docrestore.pipeline import photo_timing
-from docrestore.pipeline.resources import LANGUAGE, Binding, Owner, Stage
+from docrestore.pipeline.resources import LANGUAGE, Binding, Owner, Stage, Step
 from docrestore.supervisor.base import ProcessTerminationError
 
 
@@ -29,6 +31,19 @@ class Use:
     io: int = 0
     calls: int = 0
     binding: Binding | None = None
+
+    @classmethod
+    def planned(cls, step: Step) -> Use:
+        """选优、已绑定执行器和现有阶段入口使用同一组额度。"""
+        r, peak = step.request, step.peak
+        if not peak or not step.binding or not r.authorized:
+            raise ValueError("缺少授权、执行身份或峰值证明")
+        local = r.owner != Owner.REMOTE
+        return cls(
+            r.stage, r.target.devices, (r.target.threads or 0) if local else 0,
+            peak.ram_mib if local else 0, int(r.stage in (Stage.PREPARE, Stage.AUDIT)),
+            r.concurrent if r.stage in LANGUAGE else 0, step.binding,
+        )
 
     @classmethod
     def canvas(cls, stage: Stage, *, accelerated: bool = False) -> Use:
@@ -61,6 +76,25 @@ class Resident:
     number: int
     stage: Stage
     identity: object = field(repr=False)
+
+
+class _Admission(Protocol):
+    def reserve(self, use: Use) -> Use: ...
+
+    async def check(self, pool: LeasePool, ticket: Ticket, admitted: bool) -> None: ...
+
+
+_guard: ContextVar[_Admission | None] = ContextVar("lease_guard", default=None)
+
+
+@contextmanager
+def checking(guard: _Admission) -> Iterator[None]:
+    """计划不能替代实际许可。只在本次任务及其子协程取得许可后复查。"""
+    token = _guard.set(guard)
+    try:
+        yield
+    finally:
+        _guard.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +248,9 @@ class LeasePool:
     async def hold(
         self, use: Use, *, wait_s: float | None = None,
     ) -> AsyncIterator[Ticket]:
+        guard = _guard.get()
+        if guard is not None:
+            use = guard.reserve(use)
         if (min(use.threads, use.io, use.ram_mib, use.calls) < 0
                 or not self.capacity.fits([use])):
             raise ValueError("阶段需求超出调度器可承诺量")
@@ -224,7 +261,12 @@ class LeasePool:
             with photo_timing.span("lease_held", stage=use.stage.value):
                 if (use.cards is None and use.stage not in LANGUAGE
                         and self._drain is not None):
+                    if guard is not None:
+                        await guard.check(self, ticket, False)
+                        self.check()
                     await self._drain()
+                if guard is not None:
+                    await guard.check(self, ticket, True)
                 self.check()
                 yield ticket
                 self.check()

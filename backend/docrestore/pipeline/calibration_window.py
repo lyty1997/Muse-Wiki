@@ -5,13 +5,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import math
+import secrets
+import time
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-from docrestore.pipeline.calibration import Frozen, Outcome, Profile, Result
+from docrestore.pipeline.calibration import (
+    CALIBRATION_GROUP, Calibration, Frozen, Outcome, Profile, Result,
+)
+from docrestore.pipeline.cost_timing import Delivery
+from docrestore.pipeline.profiler import MemoryProfiler
 
 State = Literal[
     "authorization", "idle", "measuring", "ready", "stale", "failed", "budget",
@@ -61,6 +69,14 @@ class Windows:
         if not math.isfinite(now) or now < self._time:
             raise ValueError("校准时钟失效")
         self._time = now
+
+    def verify(self, profiles: tuple[Profile, ...]) -> None:
+        """整组验证先于取位。未授权的计划不能消耗预算或给原有证据记一次失败。"""
+        allowed = {p.key: p for p in profiles}
+        if len(allowed) != len(profiles) or any(
+            allowed.get(key) != trial.profile for key, trial in self._pending.items()
+        ):
+            raise ValueError("本窗口没有登记所需执行方案")
 
     def open(self, now: float, *, authorized: bool, idle: bool) -> bool:
         """只在既有许可和独立空闲窗口均可用时开启新一轮。"""
@@ -145,3 +161,93 @@ class Windows:
             self._end = now
         elif outcome != "ok":
             self._failed.add(attempt.trial.profile.key)
+
+
+@dataclass(frozen=True)
+class Observation:
+    """观察者核实实际工作量、执行身份、逐层结果及本轮可读性之后交回。"""
+
+    actual: Profile
+    delivery: Delivery
+    profiler: MemoryProfiler
+
+
+def _close(
+    window: Windows, attempt: Attempt, ledger: Calibration,
+    outcome: Outcome, sample: Observation | None,
+) -> Outcome:
+    ended = time.monotonic()
+    if ended > attempt.deadline:
+        outcome = "interrupted"
+    try:
+        result = ledger.observe(
+            attempt.trial.profile, event=secrets.token_hex(16), at=int(time.time()),
+            outcome=outcome, origin="synthetic", source_group=CALIBRATION_GROUP,
+            profiler=sample.profiler if sample else None,
+            delivery=sample.delivery if sample else None,
+        )
+        outcome = result or "missing"
+    finally:
+        window.finish(attempt, outcome, ended)
+    return outcome
+
+
+async def _measure(
+    attempt: Attempt, execute: Callable[[Attempt], Awaitable[Observation]],
+    authorized: Callable[[], bool],
+) -> Observation:
+    remaining = attempt.deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("校准窗口已关闭")
+    async with asyncio.timeout(remaining):
+        readback = await execute(attempt)
+    if readback.actual != attempt.trial.profile:
+        raise ValueError("实测配置、设备或工作量与计划不符")
+    if not authorized():
+        raise RuntimeError("校准授权已失效")
+    return readback
+
+
+async def run_window(
+    window: Windows, ledger: Calibration, profiles: tuple[Profile, ...], *,
+    source_group: str, authorized: Callable[[], bool], idle: Callable[[], bool],
+    execute: Callable[[Attempt], Awaitable[Observation]],
+) -> tuple[tuple[str, Outcome], ...]:
+    """由获准执行器显式调用，每次尝试前确认独占窗口。业务任务不得主动触发。"""
+    if source_group != CALIBRATION_GROUP:
+        raise ValueError("只允许独立的校准原组")
+    if not authorized():
+        return ()
+    window.verify(profiles)
+    if not window.open(
+        time.monotonic(), authorized=True, idle=idle(),
+    ):
+        return ()
+    results: list[tuple[str, Outcome]] = []
+    while True:
+        snapshot = ledger.freeze(profiles, int(time.time()))
+        permitted = authorized()
+        free = permitted and idle()
+        attempt = window.take(
+            snapshot, time.monotonic(), authorized=permitted, idle=free,
+        )
+        if attempt is None:
+            return tuple(results)
+        candidate = attempt.trial.profile
+        try:
+            readback = await _measure(attempt, execute, authorized)
+        except BaseException as exc:
+            # 记录开销不能覆盖运行失败，尤其不能吞掉未确认退出和取消。
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            try:
+                _close(window, attempt, ledger, "cancelled" if cancelled else "failed",
+                       None)
+            except Exception as error:
+                logging.getLogger(__name__).error(
+                    "校准失败记录未确认，停止本组（%s）", type(error).__name__,
+                )
+            raise
+        outcome = _close(window, attempt, ledger, "ok", readback)
+        results.append((candidate.key, outcome))
+        if outcome != "ok":
+            return tuple(results)
