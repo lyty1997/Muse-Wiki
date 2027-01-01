@@ -107,7 +107,7 @@ class LLMConfigRequest(BaseModel):
     model: str | None = None
     api_base: str | None = None
     api_key: str | None = None
-    max_chars_per_segment: int | None = None
+    max_chars_per_segment: int | None = Field(default=None, gt=0)  # 普通文档新增正文。专用轮换固定 3000
     code_refine_mode: str | None = None
     enable_refine: bool | None = None
 

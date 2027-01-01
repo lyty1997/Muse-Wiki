@@ -51,6 +51,14 @@ from .support.ocr_engine import FixtureOCREngine
 
 
 @pytest.fixture
+def synthetic_llm_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """与替代传输匹配的合成上下文，不改变真实闸口、排队或授权。"""
+    from tests.support.llm_slot import bind_slot
+
+    bind_slot(monkeypatch)
+
+
+@pytest.fixture
 def explicit_unredacted_egress() -> Iterator[None]:
     """非隐私测试显式选择不脱敏；隐私闸口测试不使用此 fixture。"""
     from docrestore.llm.egress_gate import CloudEgressPolicy, egress_scope

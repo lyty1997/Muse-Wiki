@@ -399,6 +399,9 @@ def _capture_code_refine(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]
             message=SimpleNamespace(content=response), finish_reason="stop",
         )])
 
+    from tests.support.llm_slot import bind_slot
+
+    bind_slot(monkeypatch)
     monkeypatch.setattr("litellm.acompletion", echo)
     return sent
 

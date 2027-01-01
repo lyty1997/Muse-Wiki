@@ -46,7 +46,7 @@ from docrestore.llm.cloud import CloudLLMRefiner
 from docrestore.models import RefineContext
 from docrestore.pipeline.config import LLMConfig
 
-pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress")
+pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress", "synthetic_llm_slot")
 
 
 def _make_response(content: str = "ok") -> SimpleNamespace:
@@ -165,6 +165,7 @@ class TestTimeoutPassedToLitellm:
             return _make_response()
 
         cfg = LLMConfig(
+            max_chars_per_segment=30_000,
             model="m", api_key="k",
             timeout=60,
             timeout_per_1k_chars_s=3.0,
@@ -231,6 +232,7 @@ class TestTimeoutPassedToLitellm:
             return _make_response()
 
         cfg = LLMConfig(
+            max_chars_per_segment=50_000,
             model="m", api_key="k",
             timeout=120,
             timeout_per_1k_chars_s=0.0,  # 关闭动态放大

@@ -57,6 +57,9 @@ _PERSON = "张三"
 _ORG = "示例机构"
 
 
+pytestmark = pytest.mark.usefixtures("synthetic_llm_slot")
+
+
 def _make_response(content: str = "ok") -> SimpleNamespace:
     message = SimpleNamespace(content=content)
     choice = SimpleNamespace(message=message, finish_reason="stop")

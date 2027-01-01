@@ -335,6 +335,9 @@ _SAFE_CODE_REPORT_ISSUES = {
     "llm.repeat_review_skipped": (
         "llm_segment", "warn", "长重复未确认，已跳过受影响的模型处理",
     ),
+    "llm.segment_limit": ("llm", "warn", "正文无法安全拆分，已跳过相关精修"),
+    "llm.context_unknown": ("llm", "warn", "无法确认模型上下文，相关请求未发送"),
+    "llm.context_exceeded": ("llm", "warn", "请求超过模型上下文，相关请求未发送"),
     "render.source_image_missing": ("render", "warn", "已引用的源插图文件缺失"),
 }
 

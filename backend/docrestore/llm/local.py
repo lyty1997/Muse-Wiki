@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
+from docrestore.llm import request_budget
 from docrestore.llm.base import BaseLLMRefiner
 
 if TYPE_CHECKING:
@@ -40,6 +41,11 @@ class LocalLLMRefiner(BaseLLMRefiner):
     """
 
     swap: LlamaSwap | None = None
+
+    def _counter(self) -> request_budget.Meter | None:
+        if self.swap is None or not self.swap.matches(self._config):
+            return None
+        return self.swap.count_request
 
     def _build_kwargs(
         self, messages: list[dict[str, str]], *, prediction_content: str | None = None,

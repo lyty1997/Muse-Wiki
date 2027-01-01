@@ -252,6 +252,9 @@ def install_transport(patch: pytest.MonkeyPatch) -> None:
     reset_all_breakers()
     patch.setattr(guard, "get_detector", lambda _: _ACTIVE.get())
     patch.setattr(document, "get_detector", lambda _: _ACTIVE.get())
+    from tests.support.llm_slot import bind_slot
+
+    bind_slot(patch)
     patch.setattr("litellm.acompletion", _send)
     build = BaseLLMRefiner._build_kwargs
 

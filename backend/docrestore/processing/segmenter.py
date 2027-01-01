@@ -30,7 +30,7 @@ import re
 from bisect import bisect_right
 
 from docrestore.models import Segment
-from docrestore.output.markdown_refs import markdown_lines
+from docrestore.output.markdown_refs import image_spans, markdown_lines
 from docrestore.privacy.aliases import complete_alias_at_cut
 
 
@@ -231,7 +231,10 @@ class StreamSegmentExtractor:
             refine(seg_text)
     """
 
-    def __init__(self, overlap_lines: int = 5) -> None:
+    def __init__(self, overlap_lines: int = 5, *, limit: int | None = None) -> None:
+        if limit is not None and limit < 1:
+            raise ValueError("分段上限必须为正")
+        self._limit = limit
         self._overlap_lines = overlap_lines
         self._prev_tail_lines: list[str] = []
         self._protected: list[tuple[int, int]] = []
@@ -242,7 +245,21 @@ class StreamSegmentExtractor:
 
     def register_ranges(self, ranges: tuple[tuple[int, int], ...]) -> None:
         """新页追加时登记属于它的引用，硬切也应保留完整目标。"""
-        self._protected.extend(ranges)
+        for start, end in sorted(ranges):
+            if self._protected and self._protected[-1][1] > start:
+                left, right = self._protected[-1]
+                self._protected[-1] = (min(start, left), max(end, right))
+            else:
+                self._protected.append((start, end))
+
+    def register_page(
+        self, text: str, start: int, ranges: tuple[tuple[int, int], ...],
+    ) -> None:
+        """只处理本页新增文本。图片的标签、图注及目标共享一个不可分的原文范围。"""
+        area = text[start:]
+        if "![" in area or "<img" in area.lower():
+            ranges += tuple((start + i, start + j) for i, j, _ in image_spans(area))
+        self.register_ranges(ranges)
 
     def try_extract(
         self, full_text: str, offset: int, max_chars: int,
@@ -257,6 +274,10 @@ class StreamSegmentExtractor:
 
         返回 (segment_text_with_backward_overlap, new_offset)。
         """
+        if self._limit is not None:
+            max_chars = min(max_chars, self._limit)
+        if max_chars < 1:
+            raise ValueError("分段目标必须为正")
         remaining_len = len(full_text) - offset
         if remaining_len < max_chars:
             return None
@@ -264,16 +285,46 @@ class StreamSegmentExtractor:
         cut_pos = self._find_cut_position(
             full_text, offset, max_chars,
         )
+        if cut_pos is not None:
+            cut_pos = self._complete(full_text, cut_pos)
+        if self._limit and remaining_len >= self._limit and (
+            cut_pos is None or cut_pos - offset > self._limit
+        ):
+            cut_pos = self._within_limit(full_text, offset, offset + self._limit)
         if cut_pos is None:
             return None
-        cut_pos = complete_alias_at_cut(full_text, cut_pos)
-        i = bisect_right(self._protected, cut_pos - 1, key=lambda span: span[0]) - 1
-        if i >= 0:
-            cut_pos = max(cut_pos, self._protected[i][1])
         actual = full_text[offset:cut_pos]
         seg_text = self._compose_with_overlap(actual)
         self._update_tail(actual)
         return seg_text, cut_pos
+
+    def _complete(self, text: str, cut: int) -> int:
+        cut = complete_alias_at_cut(text, cut)
+        if text[cut - 1:cut + 1] == "\r\n":
+            cut += 1
+        i = bisect_right(self._protected, cut - 1, key=lambda span: span[0]) - 1
+        if i >= 0:
+            cut = max(cut, self._protected[i][1])
+        return cut
+
+    def _within_limit(self, text: str, start: int, end: int) -> int | None:
+        """退到上限内最后一个安全行界。不可分割时保留来源，由调用层拒绝超限请求。"""
+        pos = end
+        while pos > start:
+            pos = text.rfind("\n", start, pos) + 1
+            if pos <= start:
+                break
+            if (self._complete(text, pos) == pos
+                    and not self._near_page_marker(text, pos)):
+                return pos
+            pos -= 1
+        # 整个窗口都处在受保护区域。找到下一个可独立处理的位置，后文仍可继续精修。
+        pos = end
+        while (pos := text.find("\n", pos) + 1) > 0:
+            if (self._complete(text, pos) == pos
+                    and not self._near_page_marker(text, pos)):
+                return pos
+        return None
 
     def extract_remaining(
         self, full_text: str, offset: int,
@@ -314,7 +365,8 @@ class StreamSegmentExtractor:
         切点取 `\\n` 之后的行起始位置（即从 cut_pos 开始是新一行）。
         """
         total = len(text)
-        min_cut = offset + int(max_chars * 0.8)
+        # 上限为一时向下取整会重选起点，消费循环将不再前进。
+        min_cut = offset + max(1, int(max_chars * 0.8))
         max_cut = offset + int(max_chars * 1.2)
         if max_cut > total:
             max_cut = total

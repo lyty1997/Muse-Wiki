@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from PIL import Image
 
-from docrestore.llm.cache import LLMCache
+from docrestore.llm.cache import LLMCache, SegmentUse
 from docrestore.models import PageOCR, RefinedResult
 from docrestore.pipeline import llama_swap
 from docrestore.pipeline.config import LLMConfig, PIIConfig, PipelineConfig
@@ -66,6 +66,9 @@ class TwoBooks:
         self.book = ContextVar[str]("scheduler_leaf", default="A")
         self.log = Events()
         self.control = AsyncMock()
+        from tests.support.llm_slot import bind_slot
+
+        bind_slot(patch)
         if armed:
             patch.setattr(llama_swap, "_control", self.control)
             patch.setattr(llama_swap, "_ready", AsyncMock())
@@ -128,9 +131,10 @@ class TwoBooks:
 
         def read(
             cache: LLMCache, *, model: str, api_base: str, text: str,
-            slide: bool = False,
+            slide: bool = False, use: SegmentUse | None = None,
         ) -> RefinedResult | None:
-            hit = get(cache, model=model, api_base=api_base, text=text, slide=slide)
+            hit = get(cache, model=model, api_base=api_base, text=text,
+                      slide=slide, use=use)
             if hit is not None:
                 self.log.mark("hit" + self.book.get())
             return hit

@@ -110,6 +110,9 @@ async def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     monkeypatch.setattr(engines, "_prepare_ppocr_server", AsyncMock())
     monkeypatch.setattr(llama_swap, "_control", control)
     monkeypatch.setattr(llama_swap, "_ready", AsyncMock())
+    from tests.support.llm_slot import bind_slot
+
+    bind_slot(monkeypatch)
     monkeypatch.setattr("litellm.acompletion", send)
     monkeypatch.setattr(circuit_breaker, "_breakers", {})
     db = TaskDatabase(str(tmp_path / "tasks.db"))

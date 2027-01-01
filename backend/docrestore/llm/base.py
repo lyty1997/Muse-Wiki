@@ -37,6 +37,7 @@ from collections.abc import AsyncIterator
 from types import ModuleType
 from typing import Any, Protocol
 
+from docrestore.llm import request_budget
 from docrestore.llm.circuit_breaker import (
     LLMCircuitOpenError,
     get_breaker,
@@ -85,9 +86,13 @@ def _gap_excerpt(content: str, current: str, following: str | None) -> str:
     return ""
 
 
-def _checked_client(kwargs: dict[str, object], provider: str) -> ModuleType:
+def _checked_client(
+    kwargs: dict[str, object], provider: str, can_count: bool,
+) -> ModuleType:
     """复用检查线程加载客户端，避免无精修任务和事件循环承担首次导入。"""
     enforce_egress(kwargs, provider)
+    if not can_count:
+        raise request_budget.BudgetError()
     import litellm
 
     return litellm
@@ -234,6 +239,10 @@ class BaseLLMRefiner:
         )
         return int(clamped)
 
+    def _counter(self) -> request_budget.Meter | None:
+        """普通外部部署没有绑定到本次实际执行槽的可信计数。"""
+        return None
+
     def _build_kwargs(
         self,
         messages: list[dict[str, str]],
@@ -293,8 +302,16 @@ class BaseLLMRefiner:
         （本地和云端调用共用策略）；拒发抛 CloudEgressBlockedError，
         与熔断同样被上层 fallback 接住，不占 semaphore、不计熔断。
         """
+        counter = self._counter()
+        if self._config.llama_swap and (
+            kwargs.get("model") != self._config.model
+            or kwargs.get("base_url") != self._config.api_base
+            or kwargs.get("num_retries") != 0
+        ):
+            # 计数证明只属于固定单元。其他目的地和 SDK 内隐重试均未取得本次证明。
+            counter = None
         litellm = await asyncio.to_thread(
-            _checked_client, kwargs, self._config.provider,
+            _checked_client, kwargs, self._config.provider, counter is not None,
         )
 
         prof = current_profiler()
@@ -326,6 +343,9 @@ class BaseLLMRefiner:
             wait_start = time.monotonic()
             async with self._rate_limit():
                 # 排队或本机加载跨过熔断窗口时，旧名额不能绕开本轮的唯一探测。
+                generation = await breaker.before_call(generation)
+                limit = await request_budget.authorize(counter, kwargs)
+                kwargs = {**kwargs, "max_tokens": limit}
                 generation = await breaker.before_call(generation)
                 wait_s = time.monotonic() - wait_start
                 photo_timing.record(
@@ -372,6 +392,12 @@ class BaseLLMRefiner:
         3. 解析 GAP 标记
         4. 返回 RefinedResult
         """
+        if not context.is_slide:
+            source = raw_markdown
+            if context.overlap_before:
+                source = source.removeprefix(context.overlap_before + "\n")
+            if len(source) > self._config.max_chars_per_segment:
+                raise request_budget.BudgetError("segment_limit")
         messages = build_refine_prompt(raw_markdown, context)
         # 精修输出 ≈ 输入（只改格式 + 去重复），把原文作为 prediction 给支持的模型
         kwargs = self._build_kwargs(

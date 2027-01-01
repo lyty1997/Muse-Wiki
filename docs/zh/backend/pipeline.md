@@ -586,6 +586,9 @@ structure/VL 的 bbox 底图不再复制到 `.ocr_processed`。Pipeline 为每�
 
 ### 9.2 LLM API 全局限流（asyncio.Semaphore）
 
+流式目标不能突破任务段长上限。重叠与正文分列，每种精修在取得并发额度后还须通过
+[完整请求预算](llm.md#分段和完整请求的硬预算)。缓存命中、预算不足都不产生新推理样本。
+
 - `PipelineScheduler.llm_semaphore` 由 `LLMConfig.max_concurrent_requests`（默认 3）
   构造，跨所有 pipeline 实例共享。
 - `BaseLLMRefiner._call_llm()` 是所有 LLM 调用的统一出口：`refine` / `fill_gap` /

@@ -83,7 +83,7 @@ from docrestore.processing.dedup import IncrementalMerger
 from docrestore.storage.base import StorageArea
 from docrestore.storage.local import LocalFileSystemStorage
 
-pytestmark = pytest.mark.usefixtures("stub_canvas_stages")
+pytestmark = pytest.mark.usefixtures("stub_canvas_stages", "synthetic_llm_slot")
 
 _NAME = "张三"  # 仅出现在 producer 之后、需 LLM 检测的人名（正则兜不住）
 
@@ -1000,7 +1000,10 @@ def _review_pipeline(
     refine: bool = True, transform: Callable[[str], str] = str,
     overlap_lines: int = 0,
 ) -> tuple[Pipeline, LLMConfig, list[tuple[str, str]], MagicMock]:
-    """从 OCR 到真实提示构造与传输参数，仅用本地回显替换传输。"""
+    """从 OCR 到真实提示构造与传输参数，固定合成槽并在传输处本地回显。"""
+    from tests.support.llm_slot import bind_slot
+
+    bind_slot(monkeypatch)
     llm = LLMConfig(
         provider="cloud", model="stub", api_key="fixture", enable_refine=refine,
         enable_prediction=True, enable_cache=False, enable_final_refine=False,

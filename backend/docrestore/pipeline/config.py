@@ -326,8 +326,8 @@ class LLMConfig(BaseModel):
     model: str = ""  # litellm 模型名
     api_base: str = ""  # 自定义 API 地址，为空用默认
     api_key: str = ""  # 为空则由 litellm 从环境变量自动读取
-    max_chars_per_segment: int = 8000  # 分段上限（中文字符 token 密度高，需保守）
-    segment_overlap_lines: int = 5
+    max_chars_per_segment: int = Field(default=8000, gt=0)  # 每段新增正文字符数
+    segment_overlap_lines: int = Field(default=5, ge=0)
     max_retries: int = 2
     #: 基础超时（秒）。实际 timeout 按 input_chars 线性放大，见 effective_timeout。
     #: 默认 60s —— 正常 API p95 远低于此值；超时代表服务端真的挂了，快速失败

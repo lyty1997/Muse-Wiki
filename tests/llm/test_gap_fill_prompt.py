@@ -36,7 +36,7 @@ from docrestore.llm.prompts import (
 from docrestore.models import Gap
 from docrestore.pipeline.config import LLMConfig
 
-pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress")
+pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress", "synthetic_llm_slot")
 
 
 def _make_gap(

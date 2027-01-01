@@ -24,7 +24,7 @@
 设计要点
 ========
 - **内容寻址**：key = sha256(model | api_base | prompt 字面量 | 输入文本)，
-  输入内容相同就命中；配置变更（换模型、换 prompt）fingerprint 变，自然 miss。
+  分段另核对序号、总段数和重叠行数，配置变更（换模型、换 prompt）自然 miss。
 - **只缓存成功结果**：`truncated=True` 或 refine 抛异常时不 put，下次 resume
   给它再一次机会。截断的结果若写进缓存，会让后续所有续跑永远用半截输出。
 - **段级 + 整文档级两套**：prompt 不同、用途不同，各自独立命名空间。
@@ -34,8 +34,7 @@
 与 OCR 缓存的对比
 ================
 OCR 层：`{stem}_OCR/result.mmd` 存在即 load，按 image stem 粒度。
-LLM 层：同一份输入 → 同一 markdown 输出（纯函数），所以用内容哈希更通用 —
-即使 segment 边界变化，只要文本片段相同依旧命中。
+LLM 层：保留原地址，以便私有续跑仍能核实同源回复。旧边界不能证明时只作复核证据。
 """
 
 from __future__ import annotations
@@ -60,6 +59,15 @@ logger = logging.getLogger(__name__)
 _KIND_SEGMENT = "seg"
 _KIND_SLIDE = "slide"
 _KIND_FINAL = "final"
+
+
+@dataclass
+class SegmentUse:
+    """本次查找的合同。一次调用内返回兼容性，不在共享缓存实例上存最近查询状态。"""
+
+    boundary: tuple[int, int, int]
+    review: bool
+    compatible: bool = False
 
 
 @dataclass(repr=False)
@@ -118,6 +126,7 @@ class LLMCache:
 
     def get_segment(
         self, *, model: str, api_base: str, text: str, slide: bool = False,
+        use: SegmentUse | None = None,
     ) -> RefinedResult | None:
         """命中段级缓存返回 RefinedResult；miss 返回 None。
 
@@ -126,7 +135,7 @@ class LLMCache:
         """
         kind = _KIND_SLIDE if slide else _KIND_SEGMENT
         return self._get(
-            kind, model=model, api_base=api_base, text=text,
+            kind, model=model, api_base=api_base, text=text, use=use,
         )
 
     def put_segment(
@@ -137,12 +146,13 @@ class LLMCache:
         text: str,
         result: RefinedResult,
         slide: bool = False,
+        boundary: tuple[int, int, int] = (0, 1, 0),
     ) -> None:
         """写段级缓存。`truncated=True` 直接跳过。``slide=True`` 走 slide 命名空间。"""
         kind = _KIND_SLIDE if slide else _KIND_SEGMENT
         self._put(
             kind,
-            model=model, api_base=api_base, text=text, result=result,
+            model=model, api_base=api_base, text=text, result=result, boundary=boundary,
         )
 
     def discard_used_segments(self) -> None:
@@ -314,6 +324,7 @@ class LLMCache:
         model: str,
         api_base: str,
         text: str,
+        use: SegmentUse | None = None,
     ) -> RefinedResult | None:
         if not self._enabled:
             return None
@@ -331,6 +342,13 @@ class LLMCache:
             return None
 
         try:
+            if use is not None:
+                stored = data.get("segment")
+                use.compatible = (
+                    stored == list(use.boundary) and all(type(n) is int for n in stored)
+                )
+                if not use.compatible and not use.review:
+                    return None
             aliases = active_aliases.get()
             markdown = data["markdown"]
             gaps = data.get("gaps", [])
@@ -363,6 +381,7 @@ class LLMCache:
         api_base: str,
         text: str,
         result: RefinedResult,
+        boundary: tuple[int, int, int] | None = None,
     ) -> None:
         if not self._enabled:
             return
@@ -384,6 +403,8 @@ class LLMCache:
             "truncated": result.truncated,
             "input_len": len(text),
         }
+        if boundary is not None:
+            payload["segment"] = list(boundary)
         review = self._review
         if review is not None and (path in review.hits or path in review.changes):
             # 在当前别名作用域内完成编码。新键照常落盘，保留中断续跑能力。

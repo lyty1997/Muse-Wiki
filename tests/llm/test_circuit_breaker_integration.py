@@ -46,7 +46,7 @@ from docrestore.llm.cloud import CloudLLMRefiner
 from docrestore.models import RefineContext
 from docrestore.pipeline.config import LLMConfig
 
-pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress")
+pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress", "synthetic_llm_slot")
 
 
 def _make_context() -> RefineContext:

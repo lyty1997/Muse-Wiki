@@ -268,7 +268,8 @@ async def test_recheck_unverified_disk_reply(
             model=llm.model, api_base=llm.api_base, markdown=key, result=bad,
         )
     else:
-        store.put_segment(model=llm.model, api_base=llm.api_base, text=key, result=bad)
+        store.put_segment(model=llm.model, api_base=llm.api_base, text=key, result=bad,
+                          boundary=(0, 0, 0))
     sent.clear()
     engine.ocr = AsyncMock(side_effect=[_page(out, source)])
     result = await pipe.process_many(tmp_path, out, llm=llm, pii=pii)

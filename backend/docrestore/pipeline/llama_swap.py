@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Literal
 import httpx
 from pydantic import BaseModel
 
+from docrestore.llm import request_budget
 from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import LLMConfig, OCRConfig
 from docrestore.supervisor.base import ProcessTerminationError
@@ -150,6 +151,16 @@ class LlamaSwap:
                     raise
                 self._loaded = True
             yield
+
+    async def count_request(self, payload: dict[str, object]) -> request_budget.Count:
+        """仅在已核身的专用单元持有当前调用时使用同源模板和词表。"""
+        if not self._loaded or not self._inference.locked():
+            raise request_budget.BudgetError()
+        async with httpx.AsyncClient(
+            base_url=BASE.removesuffix("/v1"), trust_env=False,
+            follow_redirects=False, timeout=10,
+        ) as client:
+            return await request_budget.fixed_slot(client, self.model, payload)
 
     async def restore_ocr(self) -> None:
         async with photo_timing.lock(self._inference, "model"):

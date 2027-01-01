@@ -58,8 +58,9 @@ if TYPE_CHECKING:
 
 import aiofiles
 
+from docrestore.llm import request_budget
 from docrestore.llm.base import BaseLLMRefiner, LLMRefiner
-from docrestore.llm.cache import LLMCache
+from docrestore.llm.cache import LLMCache, SegmentUse
 from docrestore.llm.cloud import CloudLLMRefiner
 from docrestore.llm.egress_gate import (
     CloudEgressBlockedError,
@@ -4017,6 +4018,7 @@ class Pipeline:
                     ))
                 with (
                     alias_scope(refs_config), egress_scope(policy),
+                    request_budget.collect(),
                     document_work_directory(
                         output_dir, private_canvas=private_content,
                     ) as work,
@@ -4409,6 +4411,13 @@ class Pipeline:
                 stage="render", severity="warn", code="render.source_image_missing",
                 message=f"第 {page_number} 页的 {missing} 个已引用源插图文件缺失",
                 metadata={"page_number": page_number, "count": missing},
+            ))
+
+        for reason in request_budget.reasons():
+            result.warnings.append(PipelineWarning("llm_" + reason))
+            await quality.add(QualityIssue(
+                stage="llm", code="llm." + reason,
+                message=request_budget.REASONS[reason] + "，相关请求未发送",
             ))
 
         # 写质量报告（只读操作，放在 finally 外，shutdown 异常时不写）
@@ -6378,7 +6387,8 @@ class Pipeline:
             )
 
         extractor = StreamSegmentExtractor(
-            overlap_lines=self._config.llm.segment_overlap_lines,
+            overlap_lines=llm_cfg.segment_overlap_lines,
+            limit=llm_cfg.max_chars_per_segment,
         )
         delay_first_segments = self._entity_redaction_pending(pii_cfg)
         # 实体脱敏器：精修路径在送云端前复用词表
@@ -6448,9 +6458,10 @@ class Pipeline:
                 merger.add_page(page, page_name=name, ocr_dirname=directory,
                                 source_join=page.source_join)
                 await _report_overlap(page, quality)
-                if references.private:
-                    added = references.request_ranges(merger.get_markdown(), start)
-                    extractor.register_ranges(added)
+                merged = merger.get_markdown()
+                extractor.register_page(
+                    merged, start, references.request_ranges(merged, start),
+                )
 
                 if (
                     pii_cfg.enable and not pii_entity_done
@@ -6698,7 +6709,10 @@ class Pipeline:
             len(md), segmented_offset, merger.page_count,
         )
         while True:
-            target = review.target if review else controller.target_segment_chars()
+            target = min(
+                review.target if review else controller.target_segment_chars(),
+                llm_cfg.max_chars_per_segment,
+            )
             seg = extractor.try_extract(md, segmented_offset, target)
             if seg is None:
                 logger.info(
@@ -7290,7 +7304,7 @@ class Pipeline:
             text = _protect_reply_source(text)
         # 段首 backward overlap（#19）：在 redact 之后按行数切开（redact 不增删换行，
         # 行数稳定）。body=剥除段首 overlap 的正文，overlap_head=供 LLM 去重的定位串。
-        # 缓存键仍用完整 text（含 overlap），resume 命中行为不变。
+        # 完整 text 仍是可追溯旧证据的依据，不能用旧重叠归属决定本轮交付。
         _, body = _split_overlap_head(text, overlap_lines)
 
         policy = current_egress_policy()
@@ -7300,11 +7314,13 @@ class Pipeline:
 
         cache_incomplete = False
         if cache.enabled:
+            use = SegmentUse((index, total, overlap_lines), guard is not None)
             cached = cache.get_segment(
                 model=llm_cfg.model,
                 api_base=llm_cfg.api_base,
                 text=text,
                 slide=slide_mode,
+                use=use,
             )
             if review is not None:
                 review.record(cached, text, body)
@@ -7318,7 +7334,7 @@ class Pipeline:
                 )
                 if checked_cached is None:
                     return RefinedResult(markdown=_protect_reply_source(body)), False
-                if not cache_incomplete:
+                if not cache_incomplete and use.compatible:
                     if checked_cached.truncated or (
                         guard is not None and not _preserves_protected_records(
                             body, checked_cached.markdown, prose=slide_mode,
@@ -7349,6 +7365,7 @@ class Pipeline:
                         cache.put_segment(
                             model=llm_cfg.model, api_base=llm_cfg.api_base,
                             text=text, result=checked_cached, slide=slide_mode,
+                            boundary=use.boundary,
                         )
                     return _without_echoed_context(checked_cached, text, body), False
 
@@ -7377,6 +7394,9 @@ class Pipeline:
             text = _protect_reply_source(text)
         overlap_head, body = _split_overlap_head(text, overlap_lines)
         if policy is not None and (policy.block_cloud or policy.cache_review_pending):
+            return RefinedResult(markdown=body), False
+        if not slide_mode and len(body) > llm_cfg.max_chars_per_segment:
+            request_budget.refused("segment_limit")
             return RefinedResult(markdown=body), False
         ctx = RefineContext(
             segment_index=index + 1,
@@ -7511,6 +7531,7 @@ class Pipeline:
                 text=text,
                 result=result,
                 slide=slide_mode,
+                boundary=(index, total, overlap_lines),
             )
         return _without_echoed_context(result, text, body), True
 

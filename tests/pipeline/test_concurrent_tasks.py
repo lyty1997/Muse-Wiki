@@ -90,7 +90,7 @@ def _build_image_dir(root: Path, file_names: list[str]) -> Path:
     return root
 
 
-@pytest.mark.usefixtures("stub_canvas_stages")
+@pytest.mark.usefixtures("stub_canvas_stages", "synthetic_llm_slot")
 class TestMultiTaskLLMSemaphore:
     """多任务并发下 llm_semaphore 的约束。"""
 
@@ -195,7 +195,7 @@ class TestMultiTaskLLMSemaphore:
         assert active == 0
 
 
-@pytest.mark.usefixtures("stub_canvas_stages")
+@pytest.mark.usefixtures("stub_canvas_stages", "synthetic_llm_slot")
 class TestGapFillLockSequence:
     """验证 gap fill 三段锁序：llm_sem → gpu_lock（re-OCR）→ llm_sem。
 

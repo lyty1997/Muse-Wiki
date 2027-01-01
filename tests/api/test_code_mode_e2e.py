@@ -150,6 +150,9 @@ async def test_private_code_repair_compiles_local_source(
             message=SimpleNamespace(content=json.dumps(reply)), finish_reason="stop",
         )])
 
+    from tests.support.llm_slot import bind_slot
+
+    bind_slot(monkeypatch)
     monkeypatch.setattr("litellm.acompletion", echo)
     out = tmp_path / "out"
     with patch(
@@ -236,6 +239,9 @@ async def test_code_refine_entity_gate_and_partial_delivery(
     from unittest.mock import AsyncMock
 
     send = AsyncMock(return_value=response)
+    from tests.support.llm_slot import bind_slot
+
+    bind_slot(monkeypatch)
     monkeypatch.setattr("litellm.acompletion", send)
     out = tmp_path / "out"
     result = await pipe.process_many(

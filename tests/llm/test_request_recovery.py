@@ -20,7 +20,7 @@ from docrestore.llm.cloud import CloudLLMRefiner
 from docrestore.llm.local import LocalLLMRefiner
 from docrestore.pipeline.config import LLMConfig
 
-pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress")
+pytestmark = pytest.mark.usefixtures("explicit_unredacted_egress", "synthetic_llm_slot")
 
 
 @dataclass
