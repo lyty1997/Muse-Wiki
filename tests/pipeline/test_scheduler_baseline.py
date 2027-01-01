@@ -202,32 +202,13 @@ class TwoBooks:
         return self.log
 
     async def baseline(self, patch: pytest.MonkeyPatch) -> Events:
-        """旧版观察模式。只在 A 结束后跳时，不能改变 60 秒或三个有效样本。"""
+        """沿用三个样本和原始超时，任何阻塞等待都算回归。"""
         assert RateController.COLD_START_TIMEOUT_S == 60
         assert RateController.MIN_SAMPLES_FOR_REGRESSION == 3
-        loop = asyncio.get_running_loop()
-        clock = loop.time
-        offset = 0.0
-        with patch.context() as local:
-            local.setattr(loop, "time", lambda: clock() + offset)
-            task = asyncio.create_task(self.run())
-            try:
-                await asyncio.sleep(0)
-                await asyncio.wait_for(self.log.finished.wait(), 8)
-                log = self.log
-                if "wait" in log.times and "ready" not in log.times:
-                    offset = log.times["wait"] + 59 - clock()
-                    for _ in range(3):
-                        await asyncio.sleep(0)
-                    assert "createB" not in log.times
-                    assert not task.done()
-                    log.mark("pending")
-                    offset += 1.05
-                return await asyncio.wait_for(task, 8)
-            finally:
-                if not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+        log = await asyncio.wait_for(self.run(), 8)
+        assert not log.counts["wait"]
+        assert not log.counts["timeout"]
+        return log
 
 
 @pytest.mark.parametrize(("lines", "samples"), [
@@ -241,23 +222,24 @@ async def test_samples_and_real_requests(
     log = await books.baseline(monkeypatch)
     assert log.counts["ocrA"] == log.counts["ocrB"] == 2
     assert log.counts["sampleA"] == log.counts["requestA"] == samples
-    assert log.counts["pending"] == log.counts["timeout"] == int(samples < 3)
-    if samples < 3:
-        assert log.times["ocrB"] - log.times["wait"] >= 60
+    assert log.counts["sampleB"] == log.counts["requestB"]
 
 
-@pytest.mark.parametrize(("rows", "hits", "calls"), [(4, 2, 0), (20, 2, 1)])
+@pytest.mark.parametrize(("rows", "segments", "calls"), [(4, 1, 0), (20, 2, 1)])
 async def test_cached_samples(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: int, hits: int, calls: int,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: int,
+    segments: int, calls: int,
 ) -> None:
     books = TwoBooks(monkeypatch, tmp_path, lines=(rows, rows))
-    await books.baseline(monkeypatch)
+    first = await books.baseline(monkeypatch)
+    assert first.counts["requestA"] == first.counts["requestB"] == segments
     books.changed = rows == 20
     log = await books.baseline(monkeypatch)
-    assert log.counts["hitA"] + log.counts["hitB"] == hits
+    assert log.counts["hitA"] == segments - calls
+    assert log.counts["hitB"] == segments
     assert log.counts["requestA"] == log.counts["sampleA"] == calls
     assert log.counts["requestB"] == log.counts["sampleB"] == 0
-    assert log.counts["timeout"] == 1
+    assert not log.counts["wait"]
 
 
 @pytest.mark.parametrize("case", ["fail", "local", "single", "off", "root"])
@@ -274,7 +256,7 @@ async def test_leaf_boundaries(
         assert not log.counts["createA"]
     else:
         log = await books.baseline(monkeypatch)
-    assert log.counts["timeout"] == int(case not in ("off", "root"))
+    assert not log.counts["timeout"]
     assert log.counts["ocrB"] == (0 if case in ("single", "root") else 2)
     assert log.counts["sampleA"] == int(case not in ("fail", "off"))
 
@@ -289,11 +271,9 @@ async def test_cancel_real_request(
     try:
         await asyncio.sleep(0)
         await asyncio.wait_for(books.log.sending.wait(), 6)
-        assert not books.scheduler.gpu_lock.locked()
-        if not armed:
-            assert not books.log.counts["ocrB"]
-        assert books.log.peak == 1
-        assert bool(books.log.counts["wait"]) != armed
+        await asyncio.wait_for(books.log.other.wait(), 3)
+        assert books.log.peak == 2
+        assert not books.log.counts["wait"]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -310,10 +290,10 @@ async def test_service_capability_and_document_execution(
 ) -> None:
     books = TwoBooks(monkeypatch, tmp_path, provider=provider, armed=True)
     log = await asyncio.wait_for(books.run(), 6)
-    assert books.control.await_count == 2
+    books.control.assert_not_awaited()
     assert log.counts["wait"] == 0
     assert log.counts["ocrA"] == log.counts["ocrB"] == 2
     assert log.counts["sampleA"] == int(provider != "off")
-    # 即使 B 比 A 先拿到独占，实际分册也不重叠。
+    # 只具有轮换能力并不构成使用单卡专用单元的需求。
     assert log.counts["createA"] == log.counts["createB"] == 1
-    assert log.peak == 1
+    assert log.peak == 2

@@ -363,8 +363,8 @@ docrestore/
 - 相邻段保留 backward overlap 提供上下文（拼入段文本，由 LLM 精修时去重）
 - 支持云端（litellm）和本地（OpenAI 兼容 API：vLLM / ollama / llama.cpp）两种 provider
 - Linux 单进程开发服务可显式启用[单卡轮换](backend/llm.md#单卡轮换)。
-  只控制用户预装的固定 systemd 单元。整册 OCR 完成后，首次实际精修才释放 OCR；
-  再次识别前停止该单元。未启用时保留原有流式并行。
+  只控制用户预装的固定 systemd 单元。按任务实际需求区分专用单元与独立端点。
+  只有已获准的本机精修实际执行时才释放 OCR。再次识别前核对冲突并交还设备。
 - 当前本地 provider 仍要求用户自行部署端点；产品内托管 `llama.cpp`、模型生命周期、readiness 和
   Pipeline 内部端点注入属于 [托管本地 LLM 路线](managed-local-llm-roadmap.md)，L1 的目标组件与事务
   契约见 [详细设计](managed-local-llm-design.md)；两者均尚未实现
@@ -379,8 +379,9 @@ docrestore/
   能力枚举不改变运行状态。设备未知、授权不符和临时资源不足分别处理。
 - GPU 串行（`asyncio.Lock` 保护 OCR 调用 + 引擎切换）
 - `EngineManager.switch_lock` 防止并发切换，等待当前 OCR 操作释放 `gpu_lock` 后再切换引擎
-- 无组级并发（单任务独占 GPU）；任务级并发由 TaskManager 控制
-- **流式并行已落地**：`process_many` 内 OCR 生产者与 LLM 消费者并发；`process_tree` 多子目录用最长目录 warmup cold start 后并发，共享一个 `RateController`。设计反转由来见 `docs/zh/backend/references/streaming-pipeline.md`，事实源以 `pipeline/` 代码和 `backend/pipeline.md` 为准
+- TaskManager 管理任务，Pipeline 按阶段申请执行许可。册内有序，跨册共用设备额度。
+- `process_tree` 让长册优先排队。相同快照的分册共享段长估计，冷启动期间即可推进。
+  [固定编排](backend/scheduling-resources.md#分册与阶段编排)约束并行窗口、积压、交接和收尾。
 
 ## 6. 扩展性设计
 

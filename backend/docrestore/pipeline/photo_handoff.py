@@ -12,6 +12,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -249,7 +250,10 @@ class Handoff:
         target = self.preocr.parent / f"part-{batch.offset}"
         command = self.command.copy()
         command[3] = str(target)
-        async with photo_timing.lock(lock, "canvas"):
+        async with (
+            nullcontext() if self.manager is not None
+            else photo_timing.lock(lock, "canvas")
+        ):
             with canvas_timing.observe(
                 command, target.with_suffix(".activity"), batch.images,
                 offset=batch.offset,

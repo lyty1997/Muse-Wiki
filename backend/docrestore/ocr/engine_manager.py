@@ -47,7 +47,9 @@ from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
 from docrestore.ocr.router import _parse_model, create_engine
 from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import OCRConfig
-from docrestore.pipeline.leases import Capacity, DeviceLock, LeasePool, Use
+from docrestore.pipeline.leases import (
+    Capacity, DeviceLock, LeasePool, Resident, Ticket, Use,
+)
 from docrestore.pipeline.resources import Stage
 from docrestore.privacy.sanitization import (
     opaque_text_metadata,
@@ -162,8 +164,17 @@ async def gpu_operation(
     )
     async with (
         pool.hold(use) if pool is not None else nullcontext(),
-        photo_timing.lock(lock, "gpu") if lock is not None else nullcontext(),
+        _device_operation(manager, lock),
     ):
+        yield
+
+
+@asynccontextmanager
+async def _device_operation(
+    manager: EngineManager | None, lock: asyncio.Lock | None,
+) -> AsyncIterator[None]:
+    """已取得阶段许可，设备锁内重新核对终态。"""
+    async with photo_timing.lock(lock, "gpu") if lock is not None else nullcontext():
         if manager is not None:
             manager.check_inference_allowed()
             manager._raise_if_unexpected_runtime_exit()
@@ -195,6 +206,7 @@ class EngineManager:
             default_supervisor() if supervisor is None else supervisor
         )
         self._engine: OCREngine | None = None
+        self._suspended = False
         self._current_model: str = ""
         self._current_gpu: str = ""
         self._current_gpu_name: str = ""
@@ -525,6 +537,8 @@ class EngineManager:
         self,
         ocr: OCRConfig | None = None,
         on_progress: ProgressFn | None = None,
+        *,
+        _page: Ticket | None = None,
     ) -> OCREngine:
         """确保引擎匹配请求的模型，必要时切换。
 
@@ -575,7 +589,7 @@ class EngineManager:
             return self._engine  # type: ignore[return-value]
 
         async with (
-            self.leases.hold(Use(Stage.PREHEAT)),
+            self.leases.preheat(_page),
             photo_timing.lock(self._switch_lock, "switch"),
         ):
             self._raise_if_runtime_rejected()
@@ -634,6 +648,31 @@ class EngineManager:
             )
             return engine
 
+    @asynccontextmanager
+    async def use_page(
+        self, engine: OCREngine, config: OCRConfig | None, reason: str,
+        lock: asyncio.Lock | None, stage: Stage, generation: Resident | None,
+    ) -> AsyncIterator[OCREngine]:
+        """同一排队位置完成重取与识别。切换锁的取得必须在设备锁之外。"""
+        if lock is not None and lock is not self._gpu_lock:
+            raise ValueError("OCR 必须共享 GPU 锁")
+        async with self.leases.hold(Use(stage)) as ticket:
+            async with _device_operation(self, self._gpu_lock):
+                if (self.engine is engine
+                        and generation is self.leases.resident(Stage.PRIMARY)):
+                    if self.degraded_reason != reason:
+                        raise RuntimeError("本册 OCR 引擎降级状态已改变")
+                    yield engine
+                    return
+                if self.engine is None and not self._suspended:
+                    raise RuntimeError("OCR 引擎已释放")
+            with photo_timing.span("ocr_restore"):
+                replacement = await self.ensure(config, _page=ticket)
+            async with _device_operation(self, self._gpu_lock):
+                if self.engine is not replacement or self.degraded_reason != reason:
+                    raise RuntimeError("重新取得的 OCR 引擎或降级状态已改变")
+                yield replacement
+
     async def release_for_inference(self) -> None:
         """沿用切换锁顺序，确认旧 worker 和 server 退出后才允许占用同卡。"""
         async with (
@@ -642,8 +681,10 @@ class EngineManager:
         ):
             self.raise_if_termination_failed()
             self._raise_if_runtime_rejected()
+            suspended = self._engine is not None or self._suspended
             try:
                 await self._shutdown_current()
+                self._suspended = suspended
             except asyncio.CancelledError:
                 self.raise_if_termination_failed()
                 raise
@@ -798,6 +839,7 @@ class EngineManager:
         被 cancel 都会被调用；唯一例外是 VL worker 切换且 server 进程身份
         未变化，此时保留独立 server，避免重复冷启动。
         """
+        self._suspended = False
         engine_termination_error: ProcessTerminationError | None = None
         try:
             try:

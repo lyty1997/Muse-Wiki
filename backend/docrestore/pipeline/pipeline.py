@@ -155,7 +155,8 @@ from docrestore.pipeline.config import (
     PipelineConfig,
     PowerPointRestoreConfig,
 )
-from docrestore.pipeline import photo_timing
+from docrestore.pipeline import flow, photo_timing
+from docrestore.pipeline.leases import Resident
 from docrestore.pipeline.profiler import (
     MemoryProfiler,
     NullProfiler,
@@ -249,18 +250,6 @@ def _private_llm_cache_path(output_dir: Path, pii_cfg: PIIConfig) -> Path:
         values, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
     return output_dir / ".llm_cache_private_v2" / fingerprint
-
-class _PageQueue(asyncio.Queue[PageOCR | None]):
-    """分批时只有生产者真正成功，消费者才能把队尾当作可收稿的整册。"""
-
-    producer: asyncio.Task[None] | None = None
-
-    async def get(self) -> PageOCR | None:
-        page = await super().get()
-        if page is None and self.producer is not None:
-            await asyncio.shield(self.producer)
-        return page
-
 
 # 进度回调类型
 class ReportFn(Protocol):
@@ -2941,6 +2930,7 @@ class _OCRBinding:
     engine: OCREngine
     config: OCRConfig | None
     degraded_reason: str
+    generation: Resident | None = None
 
 
 @dataclass(repr=False)
@@ -3004,14 +2994,11 @@ class ImageOverrides:
         )
 
 
-def _count_images(d: Path) -> int:
-    """统计目录下图片文件数量（不递归，与 scan_images 一致）。"""
+def _count_images(d: Path, overrides: ImageOverrides) -> int:
+    """只用于排序。扫描与身份错误留给本册按正常部分失败合同报告。"""
     try:
-        return sum(
-            1 for p in d.iterdir()
-            if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
-        )
-    except OSError:
+        return len(overrides.selected(d))
+    except (OSError, ValueError):
         return 0
 
 
@@ -3279,7 +3266,7 @@ class Pipeline:
         self.llama_swap: LlamaSwap | None = None
         self._refiner: LLMRefiner | None = None
         self._llm_semaphore: asyncio.Semaphore | None = None
-        # 多文档共享 Pipeline 时，限制前置模型 worker 的同时驻留数量。
+        # 未注入调度器时仍限制前置 worker，受管模型使用分阶段的资源许可。
         self._canvas_lock = asyncio.Lock()
 
     @property
@@ -3299,6 +3286,15 @@ class Pipeline:
     def set_engine_manager(self, manager: EngineManager) -> None:
         """注入引擎管理器（生产环境使用，支持按需切换）"""
         self._engine_manager = manager
+
+    def _book_rotation(self, llm: LLMConfig | None, *, local_document: bool) -> bool:
+        """只有实际启用同卡专用模型时，才可选保守整册等待。"""
+        config = llm or self._config.llm
+        return bool(
+            not local_document and config.enable_refine and config.model
+            and self.llama_swap and self.llama_swap.matches(config)
+            and flow.current().rotation == "book"
+        )
 
     def _check_handover(self) -> None:
         """各模式都能回退原文，但只有受管树交接已确认才允许交付。"""
@@ -3751,69 +3747,38 @@ class Pipeline:
         overrides: ImageOverrides,
         failures: list[ProcessTerminationError],
     ) -> list[PipelineResult]:
-        """多子目录分支：按页数降序 warmup cold start，再并发剩余子目录。
-
-        - leaves 按页数降序（最长子目录作 warmup 样本源最稳）
-        - RateController 全局共享：warmup 期间采集 3+ 个 LLM 样本，剩余子目录读到的
-          target_segment_chars() 已是解析解 L*
-        - 严格"先串行 warmup → 等 cold_start_done → 再 gather 剩余"，不再 LPT
-          （LPT 在 gather 下 acquire 顺序被 async IO race 污染）
-        - 容错：某子目录失败不拖垮其他，异常转占位 PipelineResult；CancelledError
-          不吞，外层 cancel（shutdown / 用户取消）应一路传播
-        """
-        leaves_sorted = sorted(
-            leaf_dirs,
-            key=lambda p: (-_count_images(p), str(p)),
-        )
+        """长册先排队。运行中的样本只影响后续段长，不阻塞其他分册。"""
+        leaves_in_order = await _finish_before_cancel(asyncio.to_thread(
+            sorted, leaf_dirs, key=lambda p: (-_count_images(p, overrides), str(p)),
+        ))
         private = (pii or self._config.pii).enable
-        controller = RateController(llm if llm and llm.llama_swap else self._config.llm)
-        warmup_leaf, *rest = leaves_sorted
-
-        warmup_task = asyncio.create_task(
-            self._process_leaf(
-                0, warmup_leaf, image_dir, output_dir,
-                on_progress, llm, gpu_lock, pii, ocr, code, ppt,
-                total=len(leaves_sorted),
-                controller=controller,
-                overrides=overrides,
-            ),
-            name="warmup-leaf-1" if private else f"warmup-leaf-{warmup_leaf.name}",
+        controller = (
+            RateController(llm or self._config.llm, shared=len(leaves_in_order) > 1)
+            if self._will_stream_refine(llm, code, ppt) else None
         )
-        # 仅云端流式文档精修才需冷启动校准段长 L*；code/PPT/关精修/未配 model 的
-        # 多目录任务不走该路径，跳过 wait_cold_start 直接并发，免白等最长 60s（#44）。
-        if not self.llama_swap and self._will_stream_refine(llm, code, ppt):
-            try:
-                await controller.wait_cold_start()
-            except BaseException:
-                warmup_task.cancel()
-                with contextlib.suppress(
-                    asyncio.CancelledError, Exception,
-                ):
-                    await _finish_before_cancel(warmup_task)
-                _raise_leaf_termination_failure((warmup_task,))
-                raise
+        window = flow.LeafWindow()
 
-        rest_tasks = [
-            asyncio.create_task(
-                self._process_leaf(
-                    i + 1, leaf, image_dir, output_dir,
+        async def enter(index: int, leaf: Path) -> PipelineResult:
+            async with window.enter():
+                return await self._process_leaf(
+                    index, leaf, image_dir, output_dir,
                     on_progress, llm, gpu_lock, pii, ocr, code, ppt,
-                    total=len(leaves_sorted),
-                    controller=controller,
+                    total=len(leaves_in_order), controller=controller,
                     overrides=overrides,
-                ),
-                name=f"leaf-{i + 2}" if private else f"leaf-{leaf.name}",
+                )
+
+        leaves = [
+            asyncio.create_task(
+                enter(i, leaf),
+                name=f"leaf-{i + 1}" if private else f"leaf-{leaf.name}",
             )
-            for i, leaf in enumerate(rest)
+            for i, leaf in enumerate(leaves_in_order)
         ]
-        leaves = (warmup_task, *rest_tasks)
         try:
             raw = await asyncio.gather(*leaves, return_exceptions=True)
         except asyncio.CancelledError:
-            # gather 在所有子任务收尾后才返回取消，即使某个子任务以真实失败结束。
             _raise_leaf_termination_failure(leaves)
             raise
-        leaves_in_order = [warmup_leaf, *rest]
         failures.extend(
             item for item in raw if isinstance(item, ProcessTerminationError)
         )
@@ -3870,7 +3835,7 @@ class Pipeline:
     ) -> PipelineResult:
         """process_tree 并行分支：处理单个叶子目录并补全 doc_dir。
 
-        `controller` 非空时使用共享实例（warmup cold start 复用）。
+        `controller` 非空时在同一任务快照内共享有效样本。
         `overrides` 为根入口解析好的任务级覆盖（排除 + 用户框），必须转传——
         漏传时 _stream_pipeline 会按叶子目录重解析，根相对 key 失配静默失效。
         """
@@ -4043,7 +4008,11 @@ class Pipeline:
                 ):
                     try:
                         async with (
-                            self.llama_swap.document() if self.llama_swap
+                            self.llama_swap.document(
+                                whole_book=self._book_rotation(
+                                    llm, local_document=local_document,
+                                ),
+                            ) if self.llama_swap
                             else contextlib.nullcontext()
                         ):
                             result, canvas, quality = await self._stream_pipeline(
@@ -4194,12 +4163,11 @@ class Pipeline:
             raise RuntimeError(msg)
 
         if controller is None:
-            controller = RateController(
-                llm if llm and llm.llama_swap else self._config.llm,
-            )
+            controller = RateController(llm or self._config.llm)
 
-        page_queue = _PageQueue()
         pages_ref: list[PageOCR] = []
+        deferred = self._book_rotation(llm, local_document=local_document)
+        page_queue = flow.PageQueue(pages_ref if deferred else None)
         # #96：本任务 ensure() 时刻捕获的引擎降级原因（生产者同步写入）。绝不读共享
         # live 标志——并发混模式任务会互改全局 degraded_reason，造成误报/漏报。
         document_ocr = _DocumentOCR()
@@ -4256,7 +4224,10 @@ class Pipeline:
                 canvas_ocr_cfg.resolved_ocr_acceleration_profile,
                 self._config.canvas_ocr.device,
             )
-            async with photo_timing.lock(self._canvas_lock, "canvas"):
+            async with (
+                contextlib.nullcontext() if self._engine_manager is not None
+                else photo_timing.lock(self._canvas_lock, "canvas")
+            ):
                 canvas_run = await prepare_canvas(
                     images, output_dir, self._config.canvas_ocr, canvas_ocr_cfg,
                     gpu_lock, self._engine_manager,
@@ -4304,11 +4275,10 @@ class Pipeline:
             ),
             name="ocr-producer" if pii_cfg.enable else f"ocr-producer-{image_dir.name}",
         )
-        if canvas_run is not None:
-            page_queue.producer = ocr_task
+        page_queue.producer = ocr_task
         try:
-            # 单卡模式下禁止边识别边卸载。队列无容量上限，页面对象与 pages_ref 共享。
-            if self.llama_swap and self.llama_swap.matches(llm_cfg_for_breaker):
+            # 整册按已有引用回放，流式先启动消费者。两者都不允许生产者等不到空位。
+            if deferred:
                 await ocr_task
             if code_cfg.enable:
                 # AGE-8 代码模式：跳过 LLM 流式精修，OCR 收齐后跑 ide_layout
@@ -4340,6 +4310,7 @@ class Pipeline:
             # 消费者异常/取消 → 立即取消仍在跑的 OCR 生产者，避免它把剩余图全部
             # OCR 完才结束（持 gpu_lock 阻塞 shutdown / 遗弃任务 + GPU 空转）；
             # 吞掉其 CancelledError 等清理异常，保留消费者原异常向上抛。
+            page_queue.abandon()
             producer_failed = await self._cancel_producer_log_real(
                 ocr_task, private=pii_cfg.enable,
             )
@@ -5691,26 +5662,29 @@ class Pipeline:
         manager = self._engine_manager
         if manager is None:
             return _OCRBinding(engine, None, "")
-        return _OCRBinding(engine, manager.current_config, manager.degraded_reason)
+        return _OCRBinding(
+            engine, manager.current_config.model_copy(deep=True),
+            manager.degraded_reason, manager.leases.resident(Stage.PRIMARY),
+        )
 
     @contextlib.asynccontextmanager
     async def _locked_ocr_engine(
         self, binding: _OCRBinding, gpu_lock: asyncio.Lock | None,
         *, stage: Stage = Stage.PRIMARY,
     ) -> AsyncIterator[OCREngine]:
-        """等待时可能换过引擎，按原选择重新获取，避免持 GPU 锁再申请切换锁。"""
+        """在同一个排队位置取回本册引擎，避免按相邻册的配置多次装卸。"""
         manager = self._engine_manager
-        while True:
-            async with gpu_operation(manager, gpu_lock, stage=stage):
-                if manager is None or manager.engine is binding.engine:
-                    yield binding.engine
-                    return
-                if manager.engine is None:
-                    raise RuntimeError("OCR 引擎已释放")
-            replacement = await manager.ensure(binding.config)
-            if manager.degraded_reason != binding.degraded_reason:
-                raise RuntimeError("重新取得的 OCR 引擎降级状态已改变")
-            binding.engine = replacement
+        if manager is None:
+            async with gpu_operation(None, gpu_lock, stage=stage):
+                yield binding.engine
+            return
+        async with manager.use_page(
+            binding.engine, binding.config, binding.degraded_reason, gpu_lock, stage,
+            binding.generation,
+        ) as engine:
+            binding.engine = engine
+            binding.generation = manager.leases.resident(Stage.PRIMARY)
+            yield engine
 
     async def _resolve_ocr_engine(
         self,
@@ -6791,10 +6765,15 @@ class Pipeline:
             len(md), segmented_offset, merger.page_count,
         )
         while True:
-            target = min(
-                review.target if review else controller.target_segment_chars(),
-                llm_cfg.max_chars_per_segment,
-            )
+            if review:
+                target = review.target
+            elif controller.shared and cache.enabled and guard is None:
+                target = await flow.shared_target(
+                    cache, controller, llm_cfg, segment_index, md, segmented_offset,
+                )
+            else:
+                target = controller.target_segment_chars()
+            target = min(target, llm_cfg.max_chars_per_segment)
             seg = extractor.try_extract(md, segmented_offset, target)
             if seg is None:
                 logger.info(
@@ -8142,7 +8121,7 @@ class Pipeline:
         # OCR 引擎必须支持 reocr_page
         active_engine = ocr_binding.engine if ocr_binding else self._ocr_engine
         if not hasattr(active_engine, "reocr_page") and not (
-            self.llama_swap and self.llama_swap.can_reocr
+            ocr_binding is None and self.llama_swap and self.llama_swap.can_reocr
         ):
             logger.info("OCR 引擎不支持 reocr_page，跳过缺口补充")
             return doc
@@ -8397,7 +8376,7 @@ class Pipeline:
                 options["expected_sha256"] = page.ocr_input_sha256
         else:
             image_path = page
-        if self.llama_swap:
+        if self.llama_swap and ocr_binding is None:
             await self.llama_swap.restore_ocr()
         if ocr_binding is None:
             if self._ocr_engine is None or self._engine_manager is not None:
@@ -8475,12 +8454,7 @@ class Pipeline:
         code: CodeRestoreConfig | None,
         ppt: PowerPointRestoreConfig | None,
     ) -> bool:
-        """多子目录是否会走云端流式文档精修（决定是否需 warmup 冷启动校准 L*）。
-
-        代码 / PPT 模式有各自的精修路径、不经 RateController 段长冷启动；关精修
-        （enable_refine=False）或未配 model 则根本不精修。任一成立 → 无需冷启动，
-        直接并发所有子目录免白等最长 60s（#44）。
-        """
+        """仅同一任务的流式文档精修共享段长样本，不以样本数决定是否并发。"""
         effective_code = code if code is not None else self._config.code
         if effective_code is not None and effective_code.enable:
             return False

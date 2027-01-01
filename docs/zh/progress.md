@@ -9,6 +9,19 @@ DocRestore Pro modified this file after 2026-07-03.
 
 # 开发进度
 
+## 2027-01-01 · 分册准入与同卡恢复（#304）
+
+按[固定编排](backend/scheduling-resources.md#分册与阶段编排)让就绪册在有空位时进入。
+前三段目标按册确定，后续普通缓存只附记目标字符数。启动轮换能力的进程也允许其他工作流交错。
+保守整册按序读取已有页引用，流式按页数和正文内存限制积压。所有模式收稿前均核对生产者成功。
+重新取得 OCR 引擎时沿用本页独占执行许可，核对本册配置、驻留代次和降级状态。
+
+实钟合成双册对照保持原始超时和采样门槛。第二册首次进入 OCR 从冷态约 60.02 秒、
+暖态约 60.07 秒分别提前到 0.17 秒、0.01 秒。
+这是[受控处理器的准入时间](../../tests/scheduling/clock_replay.py)，实机吞吐另按 #308 和 #312 验收。
+[分册反例](../../tests/pipeline/test_scheduler_overlap.py)、[同卡恢复](../../tests/pipeline/test_scheduler_rotation.py)
+和[跨册画布](../../tests/pipeline/test_scheduler_canvas.py)分别约束排队、恢复与资源占用。
+
 ## 2027-01-01 · 照片分批交接与整册核验（#311）
 
 保留整册路径，新增每批一到四页的[固定交接](doc-content-crop.md#有界交接和独立复核)。

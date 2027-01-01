@@ -211,7 +211,7 @@ async def test_handover_decides_task_outcome(
         assert (Path(task.output_dir) / "document.md").exists() == (expected is None)
         assert run.send.await_count == int(expected is None)
         if failure:
-            run.control.assert_awaited_once_with("stop")
+            run.control.assert_not_awaited()
             if failure.startswith("server"):
                 assert run.swap.manager._ppocr_server_proc is run.supervisor.next_proc
             else:
@@ -344,7 +344,7 @@ async def test_waiter_does_not_inherit_failed_writer(
         assert ProcessTerminationError.code in second.error
         assert second.active_prefix is None
         assert not second.termination_unconfirmed
-        run.control.assert_awaited_once_with("stop")
+        run.control.assert_not_awaited()
         run.engine.ocr.assert_awaited_once()
         run.send.assert_not_awaited()
     finally:
@@ -472,4 +472,4 @@ async def test_owner_lost_during_request_blocks_final_file_and_reuse(
     assert not second.termination_unconfirmed
     run.send.assert_awaited_once()
     run.engine.ocr.assert_awaited_once()
-    assert [c.args[0] for c in run.control.await_args_list] == ["stop", "start"]
+    assert [c.args[0] for c in run.control.await_args_list] == ["start"]

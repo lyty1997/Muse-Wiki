@@ -49,6 +49,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from docrestore.models import Gap, RefinedResult
 from docrestore.privacy.aliases import active_aliases
 
@@ -59,6 +61,13 @@ logger = logging.getLogger(__name__)
 _KIND_SEGMENT = "seg"
 _KIND_SLIDE = "slide"
 _KIND_FINAL = "final"
+
+
+class _Cut(BaseModel):
+    """分册内的切点提示。其值不具有授权、缓存命中或执行样本语义。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    chars: int = Field(gt=0)
 
 
 @dataclass
@@ -123,6 +132,30 @@ class LLMCache:
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    def pin_target(
+        self, *, model: str, api_base: str, anchor: str, suggested: int,
+        minimum: int, maximum: int,
+    ) -> int:
+        """只在本册普通缓存内回放切段目标。无效时重估，不能覆盖本轮硬上限。"""
+        if not self.enabled or self._private or self._review is not None:
+            return suggested
+        key = self._make_key(
+            _KIND_SEGMENT, model=model, api_base=api_base, text=anchor,
+        )
+        path = self._path("cut", key)
+        raw = self._read(path)
+        if raw is not None:
+            try:
+                target = _Cut.model_validate_json(raw).chars
+                if minimum <= target <= maximum:
+                    return target
+            except ValidationError:
+                pass
+            self._warn("切点提示无效，按本轮估计重建", path)
+        if minimum <= suggested <= maximum:
+            self._write(path, {"chars": suggested})
+        return suggested
 
     def get_segment(
         self, *, model: str, api_base: str, text: str, slide: bool = False,

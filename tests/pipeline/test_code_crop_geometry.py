@@ -243,7 +243,7 @@ async def test_code_geometry_reset_hides_old_layout_before_first_ocr_failure(
 
     pipeline = Pipeline(PipelineConfig(debug=False, llm=LLMConfig(model="")))
     pipeline.set_ocr_engine(_FailingEngine())
-    with pytest.raises(RuntimeError, match="OCR producer 未产出任何页"):
+    with pytest.raises(RuntimeError, match="first OCR failed"):
         await pipeline.process_many(
             image_dir, output_dir, ocr=OCRConfig(paddle_pipeline="basic"),
             code=CodeRestoreConfig(enable=True),

@@ -10,7 +10,7 @@ import os
 import re
 import socket
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Literal
 
 import httpx
@@ -149,8 +149,11 @@ class LlamaSwap:
         raise ProcessTerminationError(owner.pid if owner else 0)
 
     @asynccontextmanager
-    async def document(self) -> AsyncIterator[None]:
-        async with photo_timing.lock(self._owner, "owner"):
+    async def document(self, *, whole_book: bool = True) -> AsyncIterator[None]:
+        """仅保守同卡方案预留整册。其他方案在实际占用时由阶段租约完成交接。"""
+        async with (
+            photo_timing.lock(self._owner, "owner") if whole_book else nullcontext()
+        ):
             try:
                 self.manager.raise_if_termination_failed()
             except ProcessTerminationError as exc:
@@ -158,15 +161,12 @@ class LlamaSwap:
                 raise RuntimeError(
                     f"上次 OCR 进程终止未确认，服务不可用（{exc.code}）",
                 ) from exc
-            async with (
-                self._leases.hold(Use(Stage.REFINE)),
-                photo_timing.lock(self._inference, "model"),
-            ):
-                await finish_before_cancel(
-                    self._stop(), propagate=(ProcessTerminationError,),
-                )
-                self._restore = None
-                self.can_reocr = False
+            if whole_book and self._loaded:
+                # 后端首次接管在 single_backend 中完成。轮换只交还实际驻留的代次，
+                # 排到时也可能已由另一项识别完成交接。
+                async with self._leases.hold(Use(Stage.PREHEAT)):
+                    self._restore = None
+                    self.can_reocr = False
             try:
                 yield
             finally:

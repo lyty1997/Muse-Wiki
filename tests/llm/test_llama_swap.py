@@ -103,10 +103,10 @@ async def test_cycle(
             assert manager.engine is None
             assert swap.can_reocr
         async with ref._rate_limit():
-            assert control.await_count == 2
+            assert control.await_count == 1
         await swap.restore_ocr()
         ensure.assert_awaited_once_with(pipeline.config.ocr)
-    assert [c.args[0] for c in control.await_args_list] == ["stop", "start", "stop"]
+    assert [c.args[0] for c in control.await_args_list] == ["start", "stop"]
 
 
 async def test_unconfirmed_worker_blocks_inference(
@@ -160,9 +160,7 @@ async def test_release_failure_survives_cancellation_and_parallel_fallback(
         with pytest.raises(ProcessTerminationError) as caught:
             await task
         assert caught.value.process_id == 42
-        assert [c.args[0] for c in control.await_args_list] == (
-            ["stop"] if aggregate else []
-        )
+        control.assert_not_awaited()
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
@@ -198,7 +196,7 @@ async def test_cancel_then_warmup(
     await asyncio.wait_for(warmup, 3)
     ensure.assert_awaited_once()
     assert [c.args[0] for c in control.await_args_list] == [
-        "stop", "start", "stop", "stop",
+        "start", "stop",
     ]
 
 

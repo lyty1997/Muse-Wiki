@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 lyty1997
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This file contains material from the public DocRestore baseline at
+# 19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+# DocRestore Pro modified this file after 2026-07-03.
+
 # Copyright 2026 @lyty1997
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -115,8 +122,11 @@ class RateController:
     #: 稳态每采样多少段后强制重探索一次相邻更大桶（检测拐点漂移）。
     REEXPLORE_EVERY: int = 30
 
-    def __init__(self, llm_config: LLMConfig | None = None) -> None:
+    def __init__(
+        self, llm_config: LLMConfig | None = None, *, shared: bool = False,
+    ) -> None:
         self._llm_config = llm_config
+        self.shared = shared
         self._ocr_ema: float | None = None
         self._chars_per_page_ema: float | None = None
         self._llm_samples: list[tuple[int, float]] = []

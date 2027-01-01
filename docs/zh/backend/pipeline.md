@@ -615,13 +615,13 @@ structure/VL 的 bbox 底图不再复制到 `.ocr_processed`。Pipeline 为每�
 
 ### 9.3 子目录并行（process_tree）
 
-`process_tree` 发现 image_dir 下有多个叶子子目录时，用 `asyncio.gather` 并行调用
-`process_many`，而不是串行 for 循环。每个子目录内部仍完整走 OCR → PII → LLM →
-render 流水。实际并发度由底层锁决定：
+`process_tree` 对选中的叶子执行有界并行，每个叶子仍通过 `process_many` 处理。
+按[固定编排](scheduling-resources.md#分册与阶段编排)分开控制阶段需求、实际设备、
+待处理页和并发调用。排序只影响排队，长册首轮不足三个样本也允许其他册进入。
 
 - **OCR**：`gpu_lock` 强制串行（峰值并发 ≤ 1），防止 GPU OOM；
 - **LLM**：`llm_semaphore` 限流（默认 3），多子目录的 refine/gap_fill 可并发进入；
-- **PII / dedup / reassemble / render**：纯 CPU / IO，完全并行。
+- **PII / dedup / reassemble / render** 在各自分册内有序处理，独立的 CPU 与 I/O 工作可以并行。
 
 因此 subdir 1 进入 LLM 阶段（已释放 `gpu_lock`）时，subdir 2 的 OCR 可立即启动，
 避免"做 LLM 时 GPU 空闲"。

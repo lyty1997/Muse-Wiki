@@ -53,6 +53,7 @@ class Use:
 class Ticket:
     number: int
     use: Use
+    owner: asyncio.Task[object] | None = field(repr=False)
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -216,7 +217,7 @@ class LeasePool:
         if (min(use.threads, use.io, use.ram_mib, use.calls) < 0
                 or not self.capacity.fits([use])):
             raise ValueError("阶段需求超出调度器可承诺量")
-        ticket = Ticket(next(self._ids), use)
+        ticket = Ticket(next(self._ids), use, asyncio.current_task())
         with photo_timing.span("lease_wait", stage=use.stage.value):
             await self._enter(ticket, wait_s)
         try:
@@ -235,6 +236,20 @@ class LeasePool:
             raise
         finally:
             self.release(ticket)
+
+    @asynccontextmanager
+    async def preheat(self, page: Ticket | None = None) -> AsyncIterator[None]:
+        """页已排到独占时段时复用本任务的许可。预热本身始终另行排队。"""
+        if page is None:
+            async with self.hold(Use(Stage.PREHEAT)):
+                yield
+            return
+        self.check()
+        if (page not in self._active or page.owner is not asyncio.current_task()
+                or page.use.cards is not None
+                or page.use.stage not in (Stage.PRIMARY, Stage.REOCR)):
+            raise RuntimeError("重取 OCR 引擎需要当前页的独占许可")
+        yield
 
 
 class DeviceLock(asyncio.Lock):
