@@ -344,7 +344,7 @@ Contains many fields, grouped by sub-feature:
 **PaddleOCR specific**
 - `paddle_use_doc_unwarping: bool = False` -- UVDoc non-linear unwarping for visibly curved paper pages. It defaults off to protect photographed screens, flat pages, scans, and rendered PDF pages. Only the `vl` and `structure` pipelines support it; `basic` does not
 - `paddle_python: str = ""` -- PaddleOCR worker conda environment python path
-- `paddle_ocr_timeout: int = 300` / `paddle_restart_interval: int = 20`
+- `paddle_ocr_timeout: int = 300` / `paddle_restart_interval: int | Literal["auto"] = "auto"`
 - `paddle_worker_script: str = ""` -- empty string falls back to the default in-repo path
 - `paddle_server_url: str = ""` -- when empty, EngineManager auto-assembles from host/port/api_version
 - `paddle_server_model_name: str = "PaddleOCR-VL-1.6-0.9B"`

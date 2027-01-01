@@ -179,6 +179,7 @@ class Controlled:
             self.mark("ocr+")
             engine._ready = True
             engine._worker_generation = object()
+            engine._ocr_count = 0
             engine._process = SimpleNamespace(returncode=None)  # type: ignore[assignment]
 
         async def close(**kwargs: object) -> None:

@@ -4235,19 +4235,26 @@ class Pipeline:
                 canvas_ocr_cfg.resolved_ocr_acceleration_profile,
                 canvas_config.device,
             )
-            async with (
-                contextlib.nullcontext() if self._engine_manager is not None
-                else photo_timing.lock(self._canvas_lock, "canvas")
+            with dispatch.photo_queue(
+                Stage.LAYOUT,
+                eligible=(canvas_config.handoff_pages is None
+                          and len(images) > max(1, canvas_ocr_cfg.ocr_batch_size)),
             ):
-                canvas_run = await prepare_canvas(
-                    images, output_dir, canvas_config, canvas_ocr_cfg,
-                    gpu_lock, self._engine_manager,
-                    auto_crop=(self._config.content_crop.enable
-                               and canvas_ocr_cfg.enable_content_crop),
-                    manual_boxes={image.name: overrides.crop_boxes[image]
-                                  for image in images if image in overrides.crop_boxes},
-                    on_progress=report_canvas_progress,
-                )
+                async with (
+                    contextlib.nullcontext() if self._engine_manager is not None
+                    else photo_timing.lock(self._canvas_lock, "canvas")
+                ):
+                    canvas_run = await prepare_canvas(
+                        images, output_dir, canvas_config, canvas_ocr_cfg,
+                        gpu_lock, self._engine_manager,
+                        auto_crop=(self._config.content_crop.enable
+                                   and canvas_ocr_cfg.enable_content_crop),
+                        manual_boxes={
+                            image.name: overrides.crop_boxes[image]
+                            for image in images if image in overrides.crop_boxes
+                        },
+                        on_progress=report_canvas_progress,
+                    )
 
         # 预处理可能失败；只在启动生产者前订阅并在消费者退出时撤销。
         llm_cfg_for_breaker = llm if llm is not None else self._config.llm
@@ -6324,6 +6331,10 @@ class Pipeline:
                     pii_cfg.enable, workspace=output_dir,
                 ), photo_timing.batch(
                     batch_number, {path: idx + 1 for idx, _, path, _ in batch},
+                ), dispatch.photo_queue(
+                    Stage.PRIMARY,
+                    eligible=(prepared_inputs is not None and handoff is None
+                              and len(batch) == len(images)),
                 ):
                     pages = await self._run_ocr_pages(
                         binding,

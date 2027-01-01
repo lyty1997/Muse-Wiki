@@ -351,7 +351,7 @@ class PaddleOCREngine:
 | `paddle_server_shutdown_timeout` | `10.0` | SIGTERM wait during shutdown (escalates to SIGKILL on timeout) |
 | `paddle_server_model_name` | `"PaddleOCR-VL-1.6-0.9B"` | Server-side model name |
 | `paddle_ocr_timeout` | `300` | Per-image OCR timeout (seconds) |
-| `paddle_restart_interval` | `20` | Restart worker every N images (recommend `0` in server mode) |
+| `paddle_restart_interval` | `"auto"` | Check after 20 requests. A verified local VL client may serve up to 30. A positive integer sets a fixed cap and `0` disables periodic recycling. See the [client policy](../../zh/backend/ocr.md#主识别工作进程回收). |
 | `paddle_worker_script` | `""` | Worker script path; empty string falls back to the repository default (supports absolute paths) |
 | `paddle_min_image_size` | `64` | Filter out small icons with width or height below this value (px) |
 | `worker_terminate_timeout` | `5.0` | Worker process terminate wait timeout (shared by paddle/deepseek) |

@@ -423,7 +423,8 @@ class ColumnFilterThresholds(BaseModel):
 **PaddleOCR 专用**
 - `paddle_use_doc_unwarping: bool = False` — 曲面纸页 UVDoc 非线性去畸变；默认关闭以保护屏幕照片、平整纸页、扫描件和 PDF 渲染页，只有明显卷曲书页才显式开启。仅 `vl` / `structure` 支持，`basic` 不支持
 - `paddle_python: str = ""` — PaddleOCR worker conda 环境 python 路径
-- `paddle_ocr_timeout: int = 300` / `paddle_restart_interval: int = 20`
+- `paddle_ocr_timeout: int = 300` / `paddle_restart_interval: int | Literal["auto"] = "auto"`，
+  旧整数保留[固定回收语义](ocr.md#主识别工作进程回收)。
 - `paddle_worker_script: str = ""` — 空串回退仓库内默认路径
 - `paddle_server_url: str = ""` — 为空时 EngineManager 按 host/port/api_version 自动拼装
 - `paddle_server_model_name: str = "PaddleOCR-VL-1.6-0.9B"`

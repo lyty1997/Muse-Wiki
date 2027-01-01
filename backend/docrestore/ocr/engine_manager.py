@@ -44,6 +44,7 @@ from docrestore.ocr.base import (
     _drain_stream_to_logger,
 )
 from docrestore.ocr.gpu_detect import list_gpus, pick_best_gpu
+from docrestore.ocr.paddle_recycling import policy as recycle_policy
 from docrestore.ocr.router import _parse_model, create_engine
 from docrestore.pipeline import photo_timing
 from docrestore.pipeline.config import OCRConfig
@@ -211,6 +212,7 @@ class EngineManager:
         self._current_gpu: str = ""
         self._current_gpu_name: str = ""
         self._current_config: OCRConfig | None = None
+        self._client_policy = recycle_policy(default_config, managed=True)
         # paddle_pipeline 也是匹配维度：vl ↔ basic 切换需重启 worker
         # （vl 需要 ppocr-server / basic 直接本地推理，行为完全不同；且
         # basic 输出 text_lines 给 AGE-8 代码模式，vl 不输出）
@@ -518,6 +520,7 @@ class EngineManager:
             self._current_pipeline = target_pipeline
             self._current_use_doc_unwarping = target_use_doc_unwarping
             self._current_config = config
+            self._client_policy = recycle_policy(config)
             self.leases.observe(Stage.PRIMARY, engine)
             self._complete_observed_switch(switch_observer)
             return engine
@@ -582,10 +585,7 @@ class EngineManager:
         # 快速路径：引擎已匹配且当前无切换进行中。加 is_switching 守卫堵 TOCTOU
         # （#40）：切换中 _current_* 仍指旧值，异配并发请求若走快速路径会拿到正被
         # _shutdown_current 拆除的旧引擎；切换中一律落 _switch_lock 双检兜底。
-        if not self.is_switching and self._is_matched(
-            target_model, target_gpu, target_pipeline,
-            target_use_doc_unwarping,
-        ):
+        if not self.is_switching and self._is_matched(config, target_gpu):
             return self._engine  # type: ignore[return-value]
 
         async with (
@@ -599,10 +599,7 @@ class EngineManager:
             # 轮询前到达的请求把死亡进程原地重建并恢复 200。
             self._raise_if_unexpected_runtime_exit()
             # 双重检查（另一个协程可能刚完成切换）
-            if self._is_matched(
-                target_model, target_gpu, target_pipeline,
-                target_use_doc_unwarping,
-            ):
+            if self._is_matched(config, target_gpu):
                 return self._engine  # type: ignore[return-value]
 
             self._log_switch_reason(
@@ -618,12 +615,7 @@ class EngineManager:
                 # 再检查一次。受控 Paddle restart 在持锁期间由
                 # _worker_restart_active 排除，完成握手后这里会看到 ready。
                 self._raise_if_unexpected_runtime_exit()
-                if self._is_matched(
-                    target_model,
-                    target_gpu,
-                    target_pipeline,
-                    target_use_doc_unwarping,
-                ):
+                if self._is_matched(config, target_gpu):
                     return self._engine  # type: ignore[return-value]
                 reuse_ppocr_server = self._can_reuse_ppocr_server(config)
                 config = self._config_for_reused_ppocr_server(
@@ -698,14 +690,8 @@ class EngineManager:
             await self._shutdown_current()
         logger.info("EngineManager 已关闭")
 
-    def _is_matched(
-        self,
-        target_model: str,
-        target_gpu: str,
-        target_pipeline: str,
-        target_use_doc_unwarping: bool,
-    ) -> bool:
-        """当前引擎的 model + gpu + pipeline + UVDoc 是否匹配目标。
+    def _is_matched(self, target: OCRConfig, target_gpu: str) -> bool:
+        """当前引擎的 model、GPU、pipeline、UVDoc 和工作进程回收策略是否匹配。
 
         ``paddle_pipeline`` 是关键维度：vl 需要 ppocr-server 推理输出
         ``raw_text``；basic 纯本地推理输出 ``text_lines`` 给 AGE-8 代码
@@ -714,11 +700,12 @@ class EngineManager:
         return (
             self._engine is not None
             and self.is_ready
-            and self._current_model == target_model
+            and self._current_model == target.model
             and self._current_gpu == target_gpu
-            and self._current_pipeline == target_pipeline
-            and self._current_use_doc_unwarping
-            == target_use_doc_unwarping
+            and self._current_pipeline == target.paddle_pipeline
+            and self._current_use_doc_unwarping == target.paddle_use_doc_unwarping
+            and (_parse_model(target.model)[0] != "paddle-ocr"
+                 or self._client_policy == recycle_policy(target, managed=True))
         )
 
     def _log_switch_reason(
@@ -750,7 +737,7 @@ class EngineManager:
             parts.append(
                 f"UVDoc {before} → {target_use_doc_unwarping}"
             )
-        logger.info("切换 OCR 引擎: %s", ", ".join(parts))
+        logger.info("切换 OCR 引擎: %s", ", ".join(parts) or "核实工作进程与回收策略")
 
     @staticmethod
     def _resolve_ppocr_server_gpu(config: OCRConfig) -> str:

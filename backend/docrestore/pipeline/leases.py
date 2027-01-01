@@ -87,6 +87,26 @@ class _Admission(Protocol):
 _guard: ContextVar[_Admission | None] = ContextVar("lease_guard", default=None)
 
 
+@dataclass(frozen=True, eq=False, slots=True)
+class _PhotoTurn:
+    """一次整册前置或一次短册交接的身份，限本调度器使用。"""
+
+    pool: LeasePool
+    stage: Stage
+
+
+_turn: ContextVar[_PhotoTurn | None] = ContextVar("photo_turn", default=None)
+
+
+@contextmanager
+def photo_turn(pool: LeasePool | None, stage: Stage) -> Iterator[None]:
+    token = _turn.set(_PhotoTurn(pool, stage) if pool is not None else None)
+    try:
+        yield
+    finally:
+        _turn.reset(token)
+
+
 @contextmanager
 def checking(guard: _Admission) -> Iterator[None]:
     """计划不能替代实际许可。只在本次任务及其子协程取得许可后复查。"""
@@ -133,6 +153,7 @@ class LeasePool:
         self.capacity = capacity
         self._ids = count(1)
         self._pending: list[Ticket] = []
+        self._yield_to: dict[Ticket, _PhotoTurn | None] = {}
         self._active: set[Ticket] = set()
         self._changed = asyncio.Event()
         self._blocked = asyncio.Event()
@@ -221,8 +242,30 @@ class LeasePool:
         self._active.remove(ticket)
         self._wake()
 
+    def _enqueue(self, ticket: Ticket) -> None:
+        """每张长册票只让行一个就绪短册，缓存核对和上卡沿用同一个身份。"""
+        turn, use = _turn.get(), ticket.use
+        position = len(self._pending)
+        if (turn is not None and turn.pool is self
+                and turn.stage == use.stage and use.binding is None):
+            if use.stage == Stage.LAYOUT and use.cards is None:
+                self._yield_to[ticket] = None
+            elif use.stage == Stage.PRIMARY:
+                for earlier in reversed(self._pending):
+                    if (earlier not in self._yield_to
+                            or self._yield_to[earlier] not in (None, turn)):
+                        break
+                    self._yield_to[earlier] = turn
+                    position -= 1
+                if position < len(self._pending):
+                    photo_timing.point(
+                        "primary_advance", crossed=len(self._pending) - position,
+                        device=int(use.cards != ()),
+                    )
+        self._pending.insert(position, ticket)
+
     async def _enter(self, ticket: Ticket, wait_s: float | None) -> None:
-        self._pending.append(ticket)
+        self._enqueue(ticket)
         try:
             async with asyncio.timeout(wait_s):
                 self.check()
@@ -240,6 +283,7 @@ class LeasePool:
                 self._active.add(ticket)
         finally:
             self._pending.remove(ticket)
+            self._yield_to.pop(ticket, None)
             if not self._pending:
                 self._blocked.clear()
             self._wake()

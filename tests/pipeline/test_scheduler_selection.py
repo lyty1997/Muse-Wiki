@@ -261,6 +261,60 @@ def _station(
     scheduler.inspector = read
 
 
+@pytest.mark.parametrize("case", [
+    "auto", "explicit", "manual", "legacy", "private", "partial", "rotation",
+    "fixed_device", "other_mode", "bound", "gap", "fixed_rotation",
+])
+async def test_only_unbound_automatic_whole_photos_may_offer_a_turn(case: str) -> None:
+    """受控成本绑定、隐私任务和手动约束不能被队列优化重排。"""
+    from docrestore.pipeline.config import LLMConfig, OCRConfig, PIIConfig
+
+    scheduler = PipelineScheduler()
+    pool = scheduler.leases
+    pool.capacity = _pool().capacity
+    preferences = Preferences(
+        handoff_pages=0 if case == "explicit" else None,
+        leaves=1 if case == "manual" else None,
+        gap_pages=1 if case == "gap" else None,
+        rotation="batch" if case == "fixed_rotation" else None,
+    )
+    goal = Schedule.capture(
+        preferences, "gpu:0" if case == "fixed_device" else "auto", None,
+        legacy=case == "legacy",
+    )
+    if case == "bound":
+        _station(scheduler, _photo(), ((900, 1900), (960, 1980), (970, 1990)))
+    trace = dispatch.Trace()
+
+    async def canvas() -> None:
+        with dispatch.session(goal, AsyncMock(), scheduler, trace):
+            await dispatch.ready(
+                [Path("not-read")], "code" if case == "other_mode" else "photo",
+                OCRConfig(), LLMConfig(enable_refine=False),
+                PIIConfig(enable=case == "private"), rotation=case == "rotation",
+                failed=int(case == "partial"), count=lambda _: 5,
+            )
+            with dispatch.photo_queue(Stage.LAYOUT, eligible=True):
+                async with pool.hold(Use.canvas(Stage.LAYOUT, accelerated=True)):
+                    pass
+
+    async with asyncio.timeout(5):
+        async with pool.hold(Use(Stage.PRIMARY)):
+            task = asyncio.create_task(canvas())
+            try:
+                await pool.wait_queued()
+                assert bool(pool._yield_to) == (case == "auto")
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+    assert not pool.queued
+    assert not pool._yield_to
+    assert trace.reason == ("measured" if case == "bound" else
+                            "private" if case == "private" else
+                            "partial_input" if case == "partial" else "no_binding")
+
+
 @pytest.mark.parametrize(("goal", "peak"), [
     ("interactive", 1), ("batch", 2), ("auto", 2),
 ])

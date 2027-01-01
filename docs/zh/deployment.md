@@ -491,7 +491,7 @@ PPOCR_GPU_ID=0 PPOCR_PORT=9119 bash scripts/start.sh ppocr-server
 | `paddle_server_host` / `paddle_server_port` / `paddle_server_api_version` | 自动拼接 `paddle_server_url`（默认 `http://localhost:8119/v1`） |
 | `paddle_server_model_name` | server 模型名（默认 `PaddleOCR-VL-1.6-0.9B`） |
 | `paddle_ocr_timeout` | 单张 OCR 超时秒数（默认 300） |
-| `paddle_restart_interval` | 每 N 张重启 worker（server 模式建议设 0） |
+| `paddle_restart_interval` | 默认 `auto`，也可用正整数固定上限或 0 关闭定期回收。见[工作进程回收](backend/ocr.md#主识别工作进程回收) |
 
 > `paddle_server_python` 为空时跳过 server 自动启动，回退到本地推理模式。
 

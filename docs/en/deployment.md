@@ -14,6 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+SPDX-FileCopyrightText: 2026 lyty1997
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+This file contains material from the public DocRestore baseline at
+19ca6b1444758d076d5c3e66b78f68d0066a4694. Original portions remain under Apache-2.0.
+DocRestore Pro modified this file after 2026-07-03.
+-->
+
 # DocRestore Deployment Guide
 
 ## 1. Requirements
@@ -223,7 +232,7 @@ PPOCR_GPU_ID=0 PPOCR_PORT=9119 bash scripts/start.sh ppocr-server
 | `paddle_server_host` / `paddle_server_port` / `paddle_server_api_version` | Auto-assembled into `paddle_server_url` (default `http://localhost:8119/v1`) |
 | `paddle_server_model_name` | Server model name (default `PaddleOCR-VL-1.6-0.9B`) |
 | `paddle_ocr_timeout` | Per-image OCR timeout in seconds (default 300) |
-| `paddle_restart_interval` | Restart worker every N images (recommend 0 in server mode) |
+| `paddle_restart_interval` | Defaults to `auto`. Use a positive request limit or 0 to disable periodic recycling. See the [worker settings](backend/ocr.md). |
 
 > When `paddle_server_python` is empty, automatic server startup is skipped and the engine falls back to local inference mode.
 

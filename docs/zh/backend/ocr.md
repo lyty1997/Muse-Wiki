@@ -591,7 +591,7 @@ export FLAGS_use_mkldnn=0 FLAGS_enable_mkldnn=0 FLAGS_use_onednn=0
 | `paddle_server_shutdown_timeout` | `10.0` | 关闭阶段 SIGTERM 等待（超时后升级 SIGKILL） |
 | `paddle_server_model_name` | `"PaddleOCR-VL-1.6-0.9B"` | server 端模型名称 |
 | `paddle_ocr_timeout` | `300` | 单张 OCR 超时（秒） |
-| `paddle_restart_interval` | `20` | 每 N 张重启 worker（server 模式建议 `0`） |
+| `paddle_restart_interval` | `"auto"` | [主识别工作进程回收](#主识别工作进程回收)。显式正整数为固定上限，0 关闭定期回收 |
 | `paddle_worker_script` | `""` | worker 脚本路径；空串回退仓库内默认（支持绝对路径） |
 | `paddle_min_image_size` | `64` | 过滤宽或高小于此值的小图标（px） |
 | `worker_terminate_timeout` | `5.0` | worker 进程 terminate 等待超时（paddle/deepseek 共用） |
@@ -680,3 +680,25 @@ Windows 商业首版把 FastAPI、Pipeline 和 OCR 全部运行在托管 WSL2 �
 EngineManager、Worker 协议和 POSIX ProcessSupervisor 继续作为运行事实源。Windows 外壳不直接启动
 OCR Worker；GPU 预检、发行版生命周期和跨边界数据路径见
 [Windows 外壳与 WSL2 运行时架构](../windows-wsl2-product-architecture.md)。
+
+## 主识别工作进程回收
+
+Paddle 客户端持续处理图片时可能积累资源。单独的 VL 模型服务和客户端进程分别管理。
+从同一代第一次实际识别开始计数，跨册累计。纯命中不消耗额度。原图、恢复未完成的侧栏和
+同页二次裁图都在发送前检查。因失败或取消而无法确认完成的已提交尝试保守计入。
+只有旧进程退出、新进程握手成功后才开始新一代。协议失步、超时、强退和无法确认退出时
+沿用原有流程。回收参数改变时重新匹配客户端，保留仍符合条件的已有模型服务。
+
+- 显式正整数 N 在下一次调用前执行既有的 N 次上限。0 只关闭定期回收。
+  默认 `auto` 以 20 次为检查点。基础识别、Structure、生产包、非本机服务及未验证组合仍按 20 次回收。
+- 允许推迟的范围限定为 Linux、单卡、本机 VL 1.6 服务、标准客户端、`gpu_balanced`、
+  无 UVDoc。每次拟超过 20 次之前，重新核实进程身份、物理卡与可用资源。
+  保留 [GPU 前置余量](#画布前置设备)和配置的安全余量，主机及可见内存组可用至少 16 GiB。
+  本代客户端显存占用最多 1 GiB，进程常驻内存高水位最多 3 GiB。任一项不符或无法核实，
+  下次调用前按原流程回收，记录脱敏原因。只使用当前设备和当前子进程的数值，
+  参考 [NVIDIA 进程查询](https://docs.nvidia.com/deploy/nvidia-smi/index.html)
+  和 [Linux 进程内存指标](https://docs.kernel.org/filesystems/proc.html)。
+- 自动模式最多追加半个原周期。达到 30 次后必须在下一次调用前回收，
+  不因低占用或换文档重置。这是限制增长窗口的保守试验上限，不能据此推断其他硬件的最优周期。
+  复测同时保留跨册、单页失效、20 次检查点、强制上限及前后两侧的内存和时延。
+  计入所有重启、重试和首张冷调用，不将重启简单挪到计时之前。

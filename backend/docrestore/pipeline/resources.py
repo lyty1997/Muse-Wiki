@@ -88,6 +88,15 @@ class Card:
     foreign: bool | None = None
 
     @property
+    def physical_address(self) -> str | None:
+        """两个来源都返回 N/A 不能证明同一张卡。"""
+        if self.pci and re.fullmatch(
+            r"[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", self.pci,
+        ):
+            return self.pci
+        return None
+
+    @property
     def available(self) -> int | None:
         if (self.free_mib is None or self.free_mib > self.total_mib
                 or min(self.free_mib, self.promised_mib, self.margin_mib) < 0):
@@ -315,9 +324,7 @@ def _locations(
         board = hardware.card(index)
         if board is None:
             return Verdict.UNAVAILABLE, "gpu_missing"
-        if not board.pci or not re.fullmatch(
-            r"[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", board.pci,
-        ):
+        if board.physical_address is None:
             return Verdict.UNKNOWN, "physical_unknown"
         if board.pci != physical:
             return Verdict.UNAVAILABLE, "physical_changed"

@@ -238,7 +238,8 @@ class OCRConfig(BaseModel):
     paddle_profile_manifest_digest: str = ""
     paddle_python: str = ""  # PaddleOCR conda 环境的 python 路径
     paddle_ocr_timeout: int = 300  # 单张 OCR 超时（秒）
-    paddle_restart_interval: int = 20  # 每 N 张图片重启 worker（0 禁用）
+    # 整数按实际请求次数固定回收，0 禁用定期回收。自动模式仍有强制上限。
+    paddle_restart_interval: int | Literal["auto"] = "auto"
     # worker 脚本路径（空串时使用默认仓库内路径）
     paddle_worker_script: str = ""
     # ppocr-server 的 --backend_config YAML 路径（默认指向仓库内 enforce_eager

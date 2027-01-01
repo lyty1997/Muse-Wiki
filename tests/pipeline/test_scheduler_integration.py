@@ -22,7 +22,8 @@ import numpy as np
 import pytest
 
 from docrestore.llm.local import LocalLLMRefiner
-from docrestore.pipeline.leases import Use
+from docrestore.pipeline.leases import Capacity, Ticket, Use
+from docrestore.pipeline.objectives import Preferences
 from docrestore.pipeline.render import pptx_slides
 from docrestore.pipeline.resources import Stage
 from docrestore.pipeline.task_manager import Task, TaskStatus
@@ -318,6 +319,71 @@ async def _geometry(reader: Reader, done: Read, levels: list[int]) -> None:
     assert pixels is not None
     assert pixels.shape == (65, 81, 3)
     assert np.all(pixels == levels[1])
+
+
+@pytest.mark.parametrize("handoff", [None, 0])
+async def test_short_book_can_finish_while_the_next_large_canvas_is_still_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handoff: int | None,
+) -> None:
+    """两册长画布一跑一等，短册已完成前置。显式整册仍按原队列执行。"""
+    async with _service(tmp_path, monkeypatch) as (run, reader):
+        run.pipe.config.scheduling = Preferences(
+            objective="batch", handoff_pages=handoff,
+        )
+        run.pipe.config.ocr.ocr_batch_size = 2
+        run.source("short", [40, 41])
+        run.source("long", list(range(65, 87)))
+        run.source("next", list(range(101, 115)))
+        block, ready = asyncio.Event(), asyncio.Event()
+        run.block = "long", "infer"
+        original = run.pipe._run_ocr_pages
+
+        async def pause(*args: Any, **kwargs: Any) -> Any:
+            if run.job.get() == "short":
+                ready.set()
+                await block.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(run.pipe, "_run_ocr_pages", pause)
+        pool = run.scheduler.leases
+        pool.capacity = Capacity(4, 8192, 2, 1)
+        pending = asyncio.Event()
+        can_enter = pool._ready
+
+        def check(ticket: Ticket) -> bool:
+            allowed = can_enter(ticket)
+            if (not allowed and ticket.use.stage == Stage.PRIMARY
+                    and run.job.get() == "short"):
+                pending.set()
+            return allowed
+
+        monkeypatch.setattr(pool, "_ready", check)
+        async with asyncio.timeout(30):
+            try:
+                short = await run.submit(reader, "short")
+                await ready.wait()
+                first = await run.submit(reader, "long")
+                await run.waiting.wait()
+                last = await run.submit(reader, "next")
+                await pool.wait_queued()
+                block.set()
+                # 两张票都已登记，原始调度在这里阻塞的是 CPU 缓存核对。
+                await pending.wait()
+                assert pool.queued == 2
+            finally:
+                block.set()
+                run.release.set()
+            deliveries = await asyncio.gather(*(
+                _finish(reader, job) for job in (short, first, last)
+            ))
+        for name, done in zip(("short", "long", "next"), deliveries, strict=True):
+            n = len(run.inputs[name])
+            await _inspect(run, reader, Work(name, n, 0, tuple(range(1, n + 1))), done)
+            assert done.task.trace.reason == "no_binding"
+        assert not run.requests
+        assert run.events.index(("long", "infer")) < run.events.index(("short", "vl"))
+        ahead = run.events.index(("short", "vl")) < run.events.index(("next", "infer"))
+        assert ahead == (handoff is None)
 
 
 async def _photo_round(

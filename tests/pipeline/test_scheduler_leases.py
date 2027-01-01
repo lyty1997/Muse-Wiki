@@ -17,7 +17,7 @@ import pytest
 from docrestore.ocr.engine_manager import EngineManager, gpu_operation
 from docrestore.pipeline import fixed_unit, llama_swap, photo_timing
 from docrestore.pipeline.config import OCRConfig
-from docrestore.pipeline.leases import Capacity, LeasePool, Use
+from docrestore.pipeline.leases import Capacity, LeasePool, Use, photo_turn
 from docrestore.pipeline.resources import Binding, Owner, Snapshot, Stage, Step
 from docrestore.pipeline.scheduler import Executor, Lifecycle, PipelineScheduler
 from docrestore.supervisor.base import ProcessTerminationError
@@ -417,6 +417,96 @@ async def test_dedicated_refusal_uses_client_and_real_capacity() -> None:
     with pytest.raises(ValueError, match="可承诺量"):
         await failed.run(scheduler)
     assert not failed.events
+
+
+@pytest.mark.parametrize("action", ["finish", "cancel", "timeout", "failed"])
+async def test_layout_yields_to_one_batch_only_and_releases_its_ticket(
+    action: str,
+) -> None:
+    pool = LeasePool(Capacity(4, 8192, 2, 1))
+    events: list[str] = []
+    layout = Use.canvas(Stage.LAYOUT, accelerated=True)
+
+    async def large() -> None:
+        with photo_turn(pool, Stage.LAYOUT):
+            async with pool.hold(layout):
+                events.append("large")
+
+    async def short(name: str) -> None:
+        with photo_turn(pool, Stage.PRIMARY):
+            async with pool.hold(Use.canvas(Stage.PRIMARY)):
+                events.append("probe-" + name)
+            timeout = 0.01 if action == "timeout" and name == "one" else None
+            async with pool.hold(Use(Stage.PRIMARY), wait_s=timeout):
+                events.append(name)
+
+    async with asyncio.timeout(5):
+        async with pool.hold(layout):
+            first = asyncio.create_task(large())
+            await pool.wait_queued()
+            one = asyncio.create_task(short("one"))
+            await asyncio.sleep(0)
+            assert events == ["probe-one"]
+            assert pool.queued == 2
+            if action == "cancel":
+                one.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await one
+            elif action == "timeout":
+                with pytest.raises(TimeoutError):
+                    await one
+            two = asyncio.create_task(short("two"))
+            await asyncio.sleep(0)
+            assert events == ["probe-one"]
+        if action == "failed":
+            pool.fail(ProcessTerminationError(72))
+            for job in (first, one, two):
+                with pytest.raises(ProcessTerminationError):
+                    await job
+            assert events == ["probe-one"]
+        else:
+            await asyncio.gather(first, two)
+            if action == "finish":
+                await one
+            front = ["one"] if action == "finish" else []
+            assert events == ["probe-one", *front, "large", "probe-two", "two"]
+    assert not pool.active
+    assert not pool.queued
+    assert not pool._yield_to
+
+
+@pytest.mark.parametrize("barrier", ["foreign", "preheat", "unmarked", "other_stage"])
+async def test_last_batch_must_respect_other_reservations(barrier: str) -> None:
+    pool = LeasePool(Capacity(4, 8192, 2, 1))
+    events: list[str] = []
+
+    async def enter(use: Use, name: str, *, mark: LeasePool | None = None) -> None:
+        with photo_turn(mark, Stage.PRIMARY if name == "last" else Stage.LAYOUT):
+            async with pool.hold(use):
+                events.append(name)
+
+    async with asyncio.timeout(5):
+        async with pool.hold(Use(Stage.LAYOUT)):
+            large = asyncio.create_task(enter(
+                Use.canvas(Stage.LAYOUT, accelerated=True), "large",
+                mark=pool if barrier != "unmarked" else None,
+            ))
+            await pool.wait_queued()
+            tasks = [large]
+            if barrier == "preheat":
+                tasks.append(asyncio.create_task(enter(Use(Stage.PREHEAT), "other")))
+            stage = Stage.REOCR if barrier == "other_stage" else Stage.PRIMARY
+            tasks.append(asyncio.create_task(enter(
+                Use(stage), "last",
+                mark=_scheduler().leases if barrier == "foreign" else pool,
+            )))
+            await asyncio.sleep(0)
+            assert not events
+            assert pool.queued == len(tasks)
+        await asyncio.gather(*tasks)
+    middle = ["other"] if barrier == "preheat" else []
+    assert events == ["large", *middle, "last"]
+    assert not pool._yield_to
 
 
 @pytest.mark.parametrize("private", [True, False])

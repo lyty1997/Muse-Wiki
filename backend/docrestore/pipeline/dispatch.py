@@ -124,6 +124,7 @@ class Run:
         self.actions = Actions.fixed(schedule)
         self.stack = ExitStack()
         self.stopped = False
+        self.auto_photos = False
 
     async def register(self, units: int) -> None:
         resolved = self.schedule.resolve(units)
@@ -261,6 +262,13 @@ async def ready(
     await run.register(len(leaves) + failed)
     if run.scheduler is not None:
         run.scheduler.leases.check()
+    prefs = run.schedule.preferences
+    run.auto_photos = (
+        run.inspector is None and not pii.enable and not failed and mode == "photo"
+        and run.schedule.device == "auto" and not run.schedule.legacy
+        and prefs.handoff_pages is None and prefs.rotation is None and not rotation
+        and prefs.leaves is None and prefs.gap_pages is None
+    )
     if run.inspector is None or pii.enable or failed:
         # 无绑定的旧入口仍由原有画布设备锁、引擎持有者和发送闸口逐次验证。
         run.trace.reason = (
@@ -286,6 +294,16 @@ async def ready(
         run.chosen = await run.select()
         run.actions = run.chosen.actions
     run.apply()
+
+
+@contextmanager
+def photo_queue(stage: Stage, *, eligible: bool) -> Iterator[None]:
+    """实际交接条件与任务约束均满足时才参与让行，不改绑定计划和成本证据。"""
+    run = _run.get()
+    pool = (run.scheduler.leases if eligible and run is not None and run.auto_photos
+            and run.scheduler is not None and run.chosen is None else None)
+    with leases.photo_turn(pool, stage):
+        yield
 
 
 def canvas(config: CanvasOCRConfig) -> CanvasOCRConfig:

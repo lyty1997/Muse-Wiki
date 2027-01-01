@@ -50,6 +50,7 @@ from pydantic import (
 )
 
 from docrestore.models import LayoutRegion, PageOCR, Region, TextLine
+from docrestore.ocr import paddle_recycling
 from docrestore.ocr.base import (
     OCRLifecycleObserver,
     OCRWorkerRecoveredTimeout,
@@ -342,7 +343,8 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             supervisor,
             lifecycle_observer=lifecycle_observer,
         )
-        self._ocr_count = 0  # 已处理图片计数（重启阈值依据）
+        self._ocr_count = 0
+        self._recycle = paddle_recycling.policy(config)
         # 配置指纹由主进程生成；最终指纹还要由 worker 混入真实运行时版本。
         # 两者分开保存，worker 重启时始终发送配置指纹，避免重复哈希。
         self._geometry_runtime_fingerprint: str | None = None
@@ -549,6 +551,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
 
         try:
             await super().initialize(on_progress)
+            self._ocr_count = 0
         except RuntimeError:
             # 基类在 initialize 响应失败时会抛错，但不会替子类回收已启动的
             # worker。这里必须先关闭半初始化进程；否则直接使用引擎（未经过
@@ -560,10 +563,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
     # 处理，本引擎的 worker 不 fork 子进程，因此沿用基类默认的"不独占进程组"。
 
     async def _restart_worker(self) -> None:
-        """重启 worker 并重置 _ocr_count。"""
+        """新一代握手成功后由 initialize 重置计数。"""
         with photo_timing.span("primary_restart"):
             await super()._restart_worker()
-        self._ocr_count = 0
 
     def _uses_geometry_cache(self) -> bool:
         """structure/VL 的 bbox 属于处理图坐标；basic 仍使用原图坐标。"""
@@ -1204,9 +1206,6 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         )
         if crop_box_norm is None or cached.geometry_image_path is None:
             return cached
-        restart_interval = self._config.paddle_restart_interval
-        if restart_interval > 0 and self._ocr_count >= restart_interval:
-            await self._restart_worker()
         cropped = await self._crop_and_reocr(
             image_path,
             cached.geometry_image_path,
@@ -1310,14 +1309,9 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                     )
                 return final
 
-        # 定期重启 worker（防止显存累积）
-        restart_interval = self._config.paddle_restart_interval
-        if restart_interval > 0 and self._ocr_count >= restart_interval:
-            await self._restart_worker()
-
         # 执行 OCR，超时时重启并重试一次
         try:
-            resp = await self._send_ocr_cmd(
+            resp = await self._request_ocr(
                 image_path,
                 output_dir,
                 use_doc_unwarping=self._config.paddle_use_doc_unwarping,
@@ -1327,7 +1321,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 "OCR 超时，worker 已重启，重试: %s",
                 self._log_value(image_path.name),
             )
-            resp = await self._send_ocr_cmd(
+            resp = await self._request_ocr(
                 image_path,
                 output_dir,
                 use_doc_unwarping=self._config.paddle_use_doc_unwarping,
@@ -1341,8 +1335,6 @@ class PaddleOCREngine(WorkerBackedOCREngine):
                 development_prefix="PaddleOCR 处理失败",
             )
             raise RuntimeError(msg)
-
-        self._ocr_count += 1
 
         raw_text = str(resp.get("raw_text", ""))
         source = resp.get("input_sha256")
@@ -1458,6 +1450,46 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             geometry_image_path=geometry_image_path,
             geometry_sha256=geometry_sha256,
         )
+
+    async def _check_recycle(self) -> None:
+        rule = self._recycle
+        if rule.limit <= 0:
+            return
+        if self._ocr_count >= rule.limit:
+            reason = "limit"
+        elif rule.card is not None and self._ocr_count >= paddle_recycling.CHECKPOINT:
+            proc, generation = self._process, self._worker_generation
+            reason = "unverified"
+            if proc is not None and generation is not None and self.is_ready:
+                with photo_timing.span("primary_recycle_probe"):
+                    reason = await finish_before_cancel(asyncio.to_thread(
+                        paddle_recycling.check_client, rule, proc.pid,
+                    ))
+                if (proc is not self._process
+                        or generation is not self._worker_generation
+                        or not self.is_ready):
+                    raise RuntimeError("回收检查期间 OCR 工作进程发生变化")
+        else:
+            return
+        photo_timing.point("primary_recycle", reason=reason, attempts=self._ocr_count)
+        if reason != "defer":
+            logger.info("OCR 定期回收，已请求 %d 次，原因 %s", self._ocr_count, reason)
+            await self._restart_worker()
+
+    async def _request_ocr(
+        self, image_path: Path, output_dir: Path, *, use_doc_unwarping: bool,
+    ) -> dict[str, object]:
+        """原图、重试、首遍或缓存恢复后的重裁共享同一代的实际请求额度。"""
+        await self._check_recycle()
+        generation = self._worker_generation
+        try:
+            return await self._send_ocr_cmd(
+                image_path, output_dir, use_doc_unwarping=use_doc_unwarping,
+            )
+        finally:
+            # 失败或取消可能已写出命令。超时恢复已经换代时不能把它记入新进程。
+            if self._worker_generation is generation:
+                self._ocr_count += 1
 
     async def _send_ocr_cmd(
         self,
@@ -1707,7 +1739,7 @@ class PaddleOCREngine(WorkerBackedOCREngine):
         )
 
         with photo_timing.derived(image_path, cropped_path):
-            resp = await self._send_ocr_cmd(
+            resp = await self._request_ocr(
                 cropped_path,
                 output_dir,
                 use_doc_unwarping=False,
@@ -1722,7 +1754,6 @@ class PaddleOCREngine(WorkerBackedOCREngine):
             )
             raise RuntimeError(msg)
 
-        self._ocr_count += 1
         if resp.get("input_sha256") != expected_crop:
             raise RuntimeError("侧栏二次识别输入与本轮裁剪不一致")
 
