@@ -24,20 +24,22 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _page(
+def verify_page_files(
     source: Path, directory: Path, run: Path,
     entry: dict[str, Any], audit: dict[str, Any],
-) -> list[object]:
+) -> tuple[Path, Path]:
+    """逐文件复算来源、画布、布局、裁片、识别与坐标凭据，像素真值由样本另验。"""
     page = source.name
     assert Path(entry["source"]).name == page
-    assert _digest(run / "source" / page) == _digest(source)
+    original = _digest(source)
+    assert _digest(run / "source" / page) == original
     root = run / "preocr"
     stem = source.stem
     result = directory / f"{stem}_OCR"
     canvas = root / ".canvas_input" / f"{stem}.png"
     layout = root / ".layout_evidence" / f"{stem}.json"
     candidate = root / f"{stem}.png"
-    assert audit["source_sha256"] == entry["source_sha256"] == _digest(source)
+    assert audit["source_sha256"] == entry["source_sha256"] == original
     assert audit["canvas_sha256"] == entry["preprocess_image_sha256"] == _digest(canvas)
     assert audit["pp_evidence_sha256"] == entry["layout_evidence_sha256"]
     assert audit["pp_evidence_sha256"] == _digest(layout)
@@ -47,6 +49,17 @@ def _page(
     coords = json.loads((result / "coordinates.json").read_bytes())
     assert coords["input_sha256"] == audit["vl_input_sha256"]
     assert coords["result_sha256"] == audit["vl_result_sha256"]
+    with Image.open(candidate) as ocr:
+        assert coords["image_size"] == list(ocr.size)
+    assert audit["crop_box"] == entry["content_box"]
+    return canvas, candidate
+
+
+def _page(
+    source: Path, directory: Path, run: Path,
+    entry: dict[str, Any], audit: dict[str, Any],
+) -> list[object]:
+    canvas, candidate = verify_page_files(source, directory, run, entry, audit)
     assert audit["crop_box"] is None
     assert entry["content_box"] is None
     # 独立于 OpenCV 的像素预期。这两页没有屏幕边界和侧栏。

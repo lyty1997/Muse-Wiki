@@ -19,7 +19,13 @@ import httpx
 from fastapi import Depends, FastAPI
 
 from docrestore.api import auth, routes
-from docrestore.api.schemas import TaskResponse, TaskResultResponse, TaskResultsResponse
+from docrestore.api.errors import ApiBusinessError, api_business_error_handler
+from docrestore.api.schemas import (
+    ActionResponse,
+    TaskResponse,
+    TaskResultResponse,
+    TaskResultsResponse,
+)
 from docrestore.api.upload import UploadRuntime
 from docrestore.persistence.database import TaskDatabase
 from docrestore.pipeline.pipeline import Pipeline
@@ -38,20 +44,44 @@ class Read:
     last: float
     terminal: float
     longest_poll: float
+    previous: frozenset[Path] = field(repr=False)
 
 
 @dataclass(frozen=True)
 class Reader:
     manager: TaskManager
     api: httpx.AsyncClient = field(repr=False)
+    _existing: dict[str, frozenset[Path]] = field(default_factory=dict, repr=False)
 
     async def submit(self, payload: dict[str, object]) -> tuple[Task, float]:
+        return await self._post("/tasks", payload, payload.get("output_dir"))
+
+    async def recover(self, parent: Task, action: str) -> tuple[Task, float]:
+        assert action in ("retry", "resume")
+        return await self._post(
+            f"/tasks/{parent.task_id}/{action}", None, parent.output_dir,
+        )
+
+    async def _post(
+        self, route: str, payload: dict[str, object] | None, output: object,
+    ) -> tuple[Task, float]:
+        # 在接纳计时前固定复用目录已有代次。合成组只有单册和一级分册。
+        previous: frozenset[Path] = frozenset()
+        if isinstance(output, str):
+            folder = Path(output)
+            self.manager.storage.key_for_path(StorageArea.OUTPUTS, folder)
+            previous = frozenset(
+                child.resolve() for pattern in (".ppvl_runs/*", "*/.ppvl_runs/*")
+                for child in folder.glob(pattern) if child.is_dir()
+            )
         accepted = time.monotonic()
-        response = await self.api.post("/tasks", json=payload)
+        response = await self.api.post(route, json=payload)
         response.raise_for_status()
-        key = TaskResponse.model_validate_json(response.content).task_id
+        model = TaskResponse if payload is not None else ActionResponse
+        key = model.model_validate_json(response.content).task_id
         task = self.manager.get_task(key)
         assert task is not None
+        self._existing[key] = previous
         return task, accepted
 
     async def read(self, task: Task, accepted: float, count: int) -> Read:
@@ -99,9 +129,14 @@ class Reader:
             assert item.output_path == str(expected.output_path)
             assert not item.error
             assert item.markdown
-            assert item.markdown == expected.markdown
+            if task.code and task.code.enable:
+                # 代码模式只在磁盘交付文件与文稿，PipelineResult 不保留正文。
+                assert item.markdown == expected.output_path.read_text(encoding="utf-8")
+            else:
+                assert item.markdown == expected.markdown
         return Read(
             task, tuple(group.results), accepted, first, last, terminal, longest,
+            self._existing[key],
         )
 
 
@@ -114,6 +149,10 @@ async def reading(
     database = TaskDatabase(str(root / "tasks.db"))
     manager = TaskManager(pipe, scheduler, database, storage)
     app = FastAPI()
+    app.add_exception_handler(
+        ApiBusinessError,
+        api_business_error_handler,  # type: ignore[arg-type]
+    )
     app.state.upload_runtime = UploadRuntime(storage)
     app.include_router(routes.router, dependencies=[Depends(auth.require_auth)])
     # 每个独立观察者生成临时测试值，只供同一进程验证受权读取。
