@@ -215,6 +215,10 @@ GAP 标记解析：
 
 ### 5.5 Provider 选择与 PII 接缝
 
+同册复识可[合并待识别页](scheduling-resources.md#按需复识和逐条补缺)。
+`fill_gap` 仍逐条检查本页、下一页与上下文，核实实际输入和允许的请求目标后发送。
+复识缓存、此前的识别或实体检测成功均不能代替本次检查。
+
 Provider 选择由 Pipeline 完成：
 
 - `LLMConfig.provider == "cloud"` → `CloudLLMRefiner`

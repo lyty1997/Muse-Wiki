@@ -42,7 +42,7 @@ from docrestore.llm.circuit_breaker import (
     LLMCircuitOpenError,
     get_breaker,
 )
-from docrestore.llm.egress_gate import enforce_egress
+from docrestore.llm.egress_gate import enforce_egress, recheck_source
 from docrestore.llm.prompts import (
     GAP_FILL_EMPTY_MARKER,
     build_final_refine_prompt,
@@ -354,6 +354,7 @@ class BaseLLMRefiner:
                 generation = await breaker.before_call(generation)
                 limit = await request_budget.authorize(counter, kwargs)
                 kwargs = {**kwargs, "max_tokens": limit}
+                await recheck_source()
                 generation = await breaker.before_call(generation)
                 wait_s = time.monotonic() - wait_start
                 photo_timing.record(

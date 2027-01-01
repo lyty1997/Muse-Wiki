@@ -33,6 +33,7 @@ class Window(BaseModel):
     rotation: Literal["book", "batch"] = "book"
     leaves: int = Field(default=4, ge=1, le=4)
     pages: int = Field(default=4, ge=1, le=4)
+    gap_pages: int = Field(default=1, ge=1, le=4)
     text_bytes: int = Field(default=16 << 20, ge=1, le=16 << 20)
 
 

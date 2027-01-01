@@ -410,7 +410,7 @@ Pipeline.process_many(image_dir, output_dir, ...) → PipelineResult（单文档
     │
     └─ ③ 终结化 _finalize_single_doc（段全部收齐后）
          reassemble(refined_results) → doc            debug: reassembled.md
-         → gap fill（可选 enable_gap_fill）：re-OCR(gpu_lock)+fill_gap，单 gap 异常降级
+         → gap fill（可选 enable_gap_fill）：同册有界复识，按原序逐条核验、授权和补入
          → final refine（可选 enable_final_refine）：失败回退；重复 H2 触发一次带提示重做
          → 程序化兜底（0 LLM 成本）：dedup_html_tables / dedup_h2_sections
                                     / strip_code_block_line_numbers / strip_residual_ui_noise
@@ -468,7 +468,8 @@ Pipeline.process_many(image_dir, output_dir, ...) → PipelineResult（单文档
   均为独立的本机复核依据。当前输入已因遮盖触发回退或键发生变化时也不能漏查另一处。
   在补缺、整篇精修与重试前，按相应键只读复核已有回复。发现需要保护的来源时，
   跳过后续模型调用并使用已遮盖的原稿。未完整命中时不拼接猜测的历史，不枚举磁盘记录。
-- **PII 流式策略**：OCR 生产阶段逐页 `redact_regex_only` 先行；满 `_PII_DETECT_THRESHOLD`（5）页后异步取一次 `EntityLexicon`（**本地 NER**，S3 起，原云端 detect；`asyncio.to_thread` 卸载），供 gap fill re-OCR 片段复用（详见 [privacy.md](privacy.md)）。
+- **PII 流式策略**沿用请求级配置，首遍检出的实体不代表后续[补缺复识](scheduling-resources.md#按需复识和逐条补缺)
+  均已检查。页缓存命中和新识别的文本逐次复查，沿用[隐私约束](privacy.md)。
 - **debug 中间产物**：定位各阶段差异，文件名以实现为准（`{stem}_cleaned.md` / `merged_raw.md` / `reassembled.md` / `rate_controller.json` 等）。
 - **截断检测（truncation detection）**：识别 LLM 输出被长度截断的风险，以 warnings 透出，不中断流程。阈值见 [llm.md §6](llm.md#6-截断检测truncation-detection)。
 - **PDF 页数**　按分册分别记录上限省略的页数 `pdf_pages_truncated`（源页数减本轮计划页数）

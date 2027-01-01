@@ -155,7 +155,7 @@ from docrestore.pipeline.config import (
     PipelineConfig,
     PowerPointRestoreConfig,
 )
-from docrestore.pipeline import flow, photo_timing
+from docrestore.pipeline import flow, gap_batches, photo_timing
 from docrestore.pipeline.leases import Resident
 from docrestore.pipeline.profiler import (
     MemoryProfiler,
@@ -224,10 +224,6 @@ from docrestore.processing.dedup import (
 
 #: 流式 Pipeline 延迟 PII 实体检测的页面阈值（见 streaming-pipeline §6）。
 _PII_DETECT_THRESHOLD = 5
-
-
-class _RepeatReviewRequired(RuntimeError):
-    """重识别出现未确认的长重复，不能送入补缺模型。"""
 
 
 async def _warn_unfilled_gap(
@@ -8133,11 +8129,11 @@ class Pipeline:
             return doc
 
         # 来源标识始终指向原页。保留首遍实际输入及其摘要供重识别时核对。
-        page_map = {
-            (references.register(p)[0] if references else p.image_path.name): p
+        page_order = [
+            references.register(p)[0] if references else p.image_path.name
             for p in pages
-        }
-        page_order = list(page_map)
+        ]
+        page_map = dict(zip(page_order, pages, strict=True))
 
         doc, filled_count = await self._fill_gaps(
             doc, gaps, page_map, page_order,
@@ -8171,7 +8167,19 @@ class Pipeline:
 
         ``pii_cfg`` 请求级 PII 配置（#36），透传给 _fill_one_gap 脱敏 re-OCR 文本。
         """
-        reocr_cache: dict[str, str] = {}
+        names = [
+            references.request_name(g.after_image) if references else g.after_image
+            for g in gaps
+        ]
+        pairs = gap_batches.register(names, page_order, page_map)
+        window = gap_batches.Window(pairs, gaps)
+
+        async def read(source: gap_batches.Source) -> str:
+            return await self._reocr_cached(
+                source.name, page_map, window.cache, gpu_lock,
+                source=source, ocr_binding=ocr_binding,
+            )
+
         markdown = doc.markdown
         filled_count = 0
         profiler = current_profiler()
@@ -8192,14 +8200,13 @@ class Pipeline:
                 },
             )
 
-            # 安全检查：after_image 必须在已知页面中
-            name = (references.request_name(gap.after_image)
-                    if references else gap.after_image)
-            if name not in page_map:
-                if pii_guard is not None:
-                    logger.warning("缺口所指页面未登记，跳过")
-                else:
-                    logger.warning("gap.after_image=%s 不在已知页面中，跳过", name)
+            pair = pairs[gi]
+            name = pair.name
+            if not pair.pages:
+                await _warn_unfilled_gap(
+                    quality, name if name in page_map else "", "llm.gap_page_mismatch",
+                    "补缺来源未登记或页序不唯一，保留缺口待复核",
+                )
                 continue
 
             try:
@@ -8212,12 +8219,14 @@ class Pipeline:
                     request_gap = gap if gap.after_image == name else replace(
                         gap, after_image=name,
                     )
+                    await window.prepare(gi, read)
                     filled_text = await self._fill_one_gap(
                         request_gap, page_map, page_order,
-                        reocr_cache, gpu_lock, refiner,
+                        window.cache, gpu_lock, refiner,
                         entity_lexicon,
                         pii_guard=pii_guard,
                         ocr_binding=ocr_binding,
+                        pair=pair,
                     )
             except ProcessTerminationError:
                 # 受管树未确认退出时，不允许沿用普通补缺失败的交付路径。
@@ -8228,7 +8237,7 @@ class Pipeline:
                     "缺口重识别无法核对首遍输入，保留缺口待复核",
                 )
                 continue
-            except _RepeatReviewRequired:
+            except gap_batches.RepeatReviewRequired:
                 await _warn_unfilled_gap(
                     quality, name, "llm.repeat_review_skipped",
                     "重识别含未确认长重复，缺口保留待复核",
@@ -8240,6 +8249,8 @@ class Pipeline:
                     quality, name, "llm.gap_failed", "缺口补充失败，保留缺口待复核",
                 )
                 continue
+            finally:
+                window.release(gi)
 
             if not filled_text:
                 await _warn_unfilled_gap(
@@ -8280,6 +8291,7 @@ class Pipeline:
         *,
         pii_guard: PIIGuard | None,
         ocr_binding: _OCRBinding | None = None,
+        pair: gap_batches.Pair | None = None,
     ) -> str:
         """对单个 gap 做 re-OCR + LLM 提取。
 
@@ -8291,25 +8303,24 @@ class Pipeline:
         脱敏，必须在送 fill_gap 云端前补脱；None 表示未开 PII。
         """
         del entity_lexicon
-        if any(OCRCleaner().has_suspected_degenerate_run(text) for text in (
-            gap.context_before, gap.context_after,
-        )):
-            raise _RepeatReviewRequired("缺口上下文存在未经确认的长重复")
+        if pair is None:
+            pair, = gap_batches.register([gap.after_image], page_order, page_map)
+        if not pair.pages or pair.name != gap.after_image:
+            raise OCRInputMismatch("缺口来源无法对应")
+        gap_batches.check_context(gap)
         # re-OCR 当前页
         current_text = await self._reocr_cached(
             gap.after_image, page_map, reocr_cache, gpu_lock,
-            ocr_binding=ocr_binding,
+            source=pair.pages[0], ocr_binding=ocr_binding,
         )
 
         # re-OCR 下一页（如果有）
-        idx = page_order.index(gap.after_image)
-        next_page_name: str | None = None
+        next_page_name = pair.following
         next_page_text: str | None = None
-        if idx + 1 < len(page_order):
-            next_page_name = page_order[idx + 1]
+        if next_page_name is not None:
             next_page_text = await self._reocr_cached(
                 next_page_name, page_map, reocr_cache, gpu_lock,
-                ocr_binding=ocr_binding,
+                source=pair.pages[1], ocr_binding=ocr_binding,
             )
 
         # 重识别及模型返回均是新的来源，不能沿用首窗词表的覆盖假设。
@@ -8333,9 +8344,11 @@ class Pipeline:
                 next_page_text = checked_next.markdown
 
         # LLM 提取缺失内容
+        await pair.verify(page_map)
         with egress_checked_texts(
             current_text, next_page_text or "", gap.after_image,
             gap.context_before, gap.context_after,
+            verify=pair.recheck,
         ):
             filled: str = await refiner.fill_gap(  # type: ignore[attr-defined]
                 gap, current_text, next_page_text, next_page_name,
@@ -8343,6 +8356,7 @@ class Pipeline:
         checked_filled, _ = await asyncio.to_thread(
             _check_untrusted_reply, RefinedResult(markdown=filled), pii_guard,
         )
+        await pair.verify(page_map)
         return checked_filled.markdown if checked_filled is not None else ""
 
     async def _reocr_cached(
@@ -8351,31 +8365,32 @@ class Pipeline:
         page_map: Mapping[str, PageOCR | Path],
         cache: dict[str, str],
         gpu_lock: asyncio.Lock | None,
-        *, ocr_binding: _OCRBinding | None = None,
+        *, source: gap_batches.Source | None = None,
+        ocr_binding: _OCRBinding | None = None,
     ) -> str:
         """带缓存的 re-OCR，同一页只跑一次。"""
+        page = page_map[page_name]
+        if source is None:
+            source = gap_batches.Source.capture(page_name, page)
+        elif source.name != page_name:
+            raise OCRInputMismatch("缺口复识页与登记不一致")
+        source.check_registration(page)
         if page_name not in cache:
             cache[page_name] = await self._reocr_page(
-                page_map[page_name], gpu_lock, ocr_binding,
+                source, gpu_lock, ocr_binding,
             )
         # 重识别绕过逐页清洗，不能在无来源证据时折叠或将长循环送入模型。
         text = cache[page_name]
         if OCRCleaner().has_suspected_degenerate_run(text):
-            raise _RepeatReviewRequired("重识别存在未经确认的长重复")
+            raise gap_batches.RepeatReviewRequired("重识别存在未经确认的长重复")
         return text
 
     async def _reocr_page(
-        self, page: PageOCR | Path, gpu_lock: asyncio.Lock | None,
+        self, source: gap_batches.Source, gpu_lock: asyncio.Lock | None,
         ocr_binding: _OCRBinding | None,
     ) -> str:
         """使用首遍的输入和设备选择，在互斥窗口内重识别。"""
-        options = {}
-        if isinstance(page, PageOCR):
-            image_path = page.ocr_input_path or page.image_path
-            if page.ocr_input_sha256:
-                options["expected_sha256"] = page.ocr_input_sha256
-        else:
-            image_path = page
+        options = {"expected_sha256": source.digest} if source.digest else {}
         if self.llama_swap and ocr_binding is None:
             await self.llama_swap.restore_ocr()
         if ocr_binding is None:
@@ -8388,7 +8403,7 @@ class Pipeline:
             reocr = getattr(engine, "reocr_page", None)
             if reocr is None:
                 raise RuntimeError("当前 OCR 引擎不支持重识别")
-            result: object = await reocr(image_path, **options)
+            result: object = await reocr(source.path, **options)
         if not isinstance(result, str):
             raise TypeError("重识别结果必须为文本")
         return result

@@ -39,6 +39,7 @@ import contextlib
 import hashlib
 import json
 import re
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -97,6 +98,9 @@ _egress_policy: ContextVar[CloudEgressPolicy | None] = ContextVar(
 )
 _checked_sources: ContextVar[tuple[str, ...]] = ContextVar(
     "docrestore_checked_egress_sources", default=(),
+)
+_source_check: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
+    "docrestore_current_source_check", default=None,
 )
 _checked_code_request: ContextVar[bytes | None] = ContextVar(
     "docrestore_checked_code_request", default=None,
@@ -165,13 +169,23 @@ def require_checked_code_source(text: str, *, metadata_checked: bool) -> None:
 
 
 @contextlib.contextmanager
-def egress_checked_texts(*texts: str) -> Iterator[None]:
+def egress_checked_texts(
+    *texts: str, verify: Callable[[], Awaitable[None]] | None = None,
+) -> Iterator[None]:
     """只在当前调用内携带已检查的原文片段，协程间不共享。"""
     token = _checked_sources.set(tuple(text for text in texts if text))
+    source = _source_check.set(verify)
     try:
         yield
     finally:
+        _source_check.reset(source)
         _checked_sources.reset(token)
+
+
+async def recheck_source() -> None:
+    """排队、装载和计数后，只核对当前请求依赖的外部输入。"""
+    if check := _source_check.get():
+        await check()
 
 
 @contextlib.contextmanager

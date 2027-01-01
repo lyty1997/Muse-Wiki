@@ -35,6 +35,7 @@ class _Card:
         self.events: list[str] = []
         self.busy = False
         self.ocr = AsyncMock()
+        self.reocr: AsyncMock | None = None
 
         def create(name: str, cfg: OCRConfig, *a: object, **kw: object) -> Mock:
             assert lock.locked()
@@ -43,7 +44,8 @@ class _Card:
             engine = Mock(
                 initialize=AsyncMock(), shutdown=AsyncMock(), is_ready=True,
                 ocr=self.ocr,
-                reocr_page=AsyncMock(return_value=cfg.gpu_id), card=cfg.gpu_id,
+                reocr_page=self.reocr or AsyncMock(return_value=cfg.gpu_id),
+                card=cfg.gpu_id,
             )
             self.workers.append(engine)
             return engine
