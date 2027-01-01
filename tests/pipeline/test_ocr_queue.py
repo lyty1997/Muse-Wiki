@@ -83,7 +83,11 @@ async def test_switch_while_waiting_for_gpu(
         )
         await asyncio.wait_for(lock.first.wait(), 5)
         pending = asyncio.create_task(infer())
-        await asyncio.wait_for(lock.second.wait(), 5)
+        # 切换已取得执行许可并排在设备锁上，识别只能先排在许可队列中。
+        await asyncio.wait_for(manager.leases.wait_queued(), 5)
+        assert manager.leases.queued == 1
+        assert not lock.second.is_set()
+        assert not pending.done()
         if operation == "cancel":
             pending.cancel()
     await switch
@@ -100,6 +104,8 @@ async def test_switch_while_waiting_for_gpu(
             assert await pending == expected[operation]
         assert cards == ["2", "1", "2"]
     assert not lock.locked()
+    assert not manager.leases.queued
+    assert not manager.leases.active
     await manager.shutdown()
     for engine in workers:
         engine.shutdown.assert_awaited_once()

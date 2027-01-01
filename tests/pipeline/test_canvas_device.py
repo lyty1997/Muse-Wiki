@@ -24,7 +24,6 @@ from docrestore.pipeline import canvas_ocr
 from docrestore.pipeline.config import (
     CanvasOCRConfig, OCRConfig, PIIConfig, PipelineConfig,
 )
-from docrestore.pipeline.leases import Ticket
 from docrestore.pipeline.pipeline import Pipeline
 from docrestore.supervisor.base import ProcessTerminationError
 from tests.pipeline.test_canvas_ocr import _fake_preocr
@@ -316,21 +315,11 @@ async def test_cancel_keeps_gpu_until_supervisor_returns(
     monkeypatch.setattr(rig.manager, "_engine", engine)
     pipeline = Pipeline(PipelineConfig(ocr=rig.cfg))
     pipeline.set_engine_manager(rig.manager)
-    blocked = asyncio.Event()
-    ready = rig.manager.leases._ready
-
-    def observe(ticket: Ticket) -> bool:
-        result = ready(ticket)
-        if not result:
-            blocked.set()
-        return result
-
-    monkeypatch.setattr(rig.manager.leases, "_ready", observe)
     pending = asyncio.create_task(pipeline._run_ocr_pages(
         pipeline._bind_ocr_engine(engine), [rig.input], rig.output, None,
     ))
     # 新请求先排阶段许可，直到旧子树退出才能进入设备锁。
-    await asyncio.wait_for(blocked.wait(), 5)
+    await asyncio.wait_for(rig.manager.leases.wait_queued(), 5)
     assert rig.manager.leases.queued == 1
     assert not rig.lock.queued.is_set()
     assert not pending.done()

@@ -100,6 +100,7 @@ class LeasePool:
         self._pending: list[Ticket] = []
         self._active: set[Ticket] = set()
         self._changed = asyncio.Event()
+        self._blocked = asyncio.Event()
         self._resident: dict[Stage, Resident] = {}
         self._failed: int | None = None
         self._drain: Callable[[], Awaitable[None]] | None = None
@@ -111,6 +112,12 @@ class LeasePool:
     @property
     def queued(self) -> int:
         return len(self._pending)
+
+    async def wait_queued(self) -> None:
+        """只观察确有等待者的时刻，不抢占队列或设备。"""
+        while not self.queued:
+            self.check()
+            await self._blocked.wait()
 
     @property
     def failed(self) -> bool:
@@ -145,6 +152,7 @@ class LeasePool:
     def fail(self, exc: ProcessTerminationError) -> None:
         if self._failed is None:
             self._failed = exc.process_id
+            self._blocked.set()
             self._wake()
 
     def check(self) -> None:
@@ -184,6 +192,7 @@ class LeasePool:
             async with asyncio.timeout(wait_s):
                 self.check()
                 if not self._ready(ticket):
+                    self._blocked.set()
                     use = ticket.use
                     report = photo_timing.waiting_for_resource(
                         device=use.cards != (),
@@ -196,6 +205,8 @@ class LeasePool:
                 self._active.add(ticket)
         finally:
             self._pending.remove(ticket)
+            if not self._pending:
+                self._blocked.clear()
             self._wake()
 
     @asynccontextmanager
