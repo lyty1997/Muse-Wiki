@@ -386,6 +386,96 @@ async def test_short_book_can_finish_while_the_next_large_canvas_is_still_pendin
         assert ahead == (handoff is None)
 
 
+async def _contended_inputs(
+    run: Controlled, reader: Reader, state: str, order: tuple[str, str],
+) -> None:
+    run.source("short", [40, 41])
+    run.source("long", list(range(60, 66)))
+    run.source("next", list(range(90, 94)))
+    if state == "cold":
+        # 正式冷态从主引擎就绪算起。服务尚未启动时须先按原顺序通过预热许可。
+        await run.manager.ensure()
+    elif state != "boot":
+        for key in ("short", *order):
+            await _finish(reader, await run.submit(reader, key))
+        run.reset()
+    if state == "edit":
+        run.inputs["short"][0] = 200
+        _photo(run.root / "short" / "p01.png", 200)
+
+
+@pytest.mark.parametrize(("state", "handoff", "order"), [
+    ("edit", None, ("long", "next")),
+    ("warm", None, ("next", "long")),
+    ("cold", None, ("long", "next")),
+    ("boot", None, ("next", "long")),
+    ("edit", 0, ("next", "long")),
+])
+async def test_contended_short_photo_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str,
+    handoff: int | None, order: tuple[str, str],
+) -> None:
+    """短册先完成画布时，第二册不能在缓存核对前拿走唯一一次让行。"""
+    async with _service(tmp_path, monkeypatch) as (run, reader):
+        run.pipe.config.scheduling = Preferences(handoff_pages=handoff)
+        run.pipe.config.ocr.ocr_batch_size = 2
+        await _contended_inputs(run, reader, state, order)
+
+        pool = run.scheduler.leases
+        enter = pool._enter
+        ready = {k: asyncio.Event() for k in order}
+        submit = {k: asyncio.Event() for k in order}
+        queued = {k: asyncio.Event() for k in order}
+
+        async def observe(ticket: Ticket, wait_s: float | None) -> None:
+            use, name = ticket.use, run.job.get()
+            if use.stage == Stage.LAYOUT and use.cards is None and name in queued:
+                ready[name].set()
+                await submit[name].wait()
+                queued[name].set()
+            await enter(ticket, wait_s)
+            if use.stage == Stage.PRIMARY and use.cards is None:
+                run.mark("granted")
+            if use.stage == Stage.PREHEAT:
+                run.mark("preheated")
+
+        monkeypatch.setattr(pool, "_enter", observe)
+        run.block = "short", "infer"
+        async with asyncio.timeout(30):
+            jobs = {"short": await run.submit(reader, "short")}
+            try:
+                await run.waiting.wait()
+                # 先让两册分别完成快照。若第一张长册票已入队，第二册可能还在等读写额度。
+                for key in order:
+                    jobs[key] = await run.submit(reader, key)
+                    await ready[key].wait()
+                for key in order:
+                    submit[key].set()
+                    await queued[key].wait()
+                assert pool.queued == 2
+            finally:
+                for gate in submit.values():
+                    gate.set()
+                run.release.set()
+            results = await asyncio.gather(*(
+                _finish(reader, job) for job in jobs.values()
+            ))
+        for key, done in zip(jobs, results, strict=True):
+            n = len(run.inputs[key])
+            cold = tuple(range(1, n + 1)) if state in ("cold", "boot") else (
+                (1,) if key == "short" and state == "edit" else ()
+            )
+            await _inspect(run, reader, Work(key, n, 0, cold), done)
+            assert done.task.trace.reason == "no_binding"
+        assert not run.requests
+        first = run.events.index((order[0], "infer"))
+        assert first < run.events.index((order[1], "infer"))
+        advanced = run.events.index(("short", "granted")) < first
+        assert advanced == (handoff is None and state != "boot")
+        if state == "boot":
+            assert first < run.events.index(("short", "preheated"))
+
+
 async def _photo_round(
     run: Controlled, reader: Reader, handoff: int, cold: tuple[int, ...],
 ) -> tuple[Delivery, Read]:

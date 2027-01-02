@@ -694,7 +694,7 @@ async def canvas_host(
 @contextlib.asynccontextmanager
 async def _canvas_device(
     requested: str, ocr: OCRConfig, gpu_lock: asyncio.Lock | None,
-    manager: EngineManager | None,
+    manager: EngineManager | None, *, single_batch: bool = False,
 ) -> AsyncIterator[tuple[str, str]]:
     """GPU 从实时准入到子树退出都持锁，CPU 前置无需占用推理窗口。"""
     if manager is not None:
@@ -717,6 +717,8 @@ async def _canvas_device(
         manager.check_inference_allowed()
         if device != "cpu":
             yield device, reason
+            if single_batch and manager.is_ready:
+                manager.leases.offer_handoff()
             return
     async with canvas_host(manager, Stage.LAYOUT):
         yield device, reason
@@ -802,7 +804,10 @@ async def prepare_canvas(
         return CanvasRun(source, preocr, review, handoff.inputs, hashes,
                          handoff=handoff)
     command.extend(("--progress-file", str(progress_file)))
-    async with _canvas_device(config.device, ocr, gpu_lock, manager) as selection:
+    async with _canvas_device(
+        config.device, ocr, gpu_lock, manager,
+        single_batch=len(images) <= max(1, ocr.ocr_batch_size),
+    ) as selection:
         device, reason = selection
         command.extend(("--device", device, "--device-reason", reason))
         if book:

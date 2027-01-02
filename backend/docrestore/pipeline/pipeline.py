@@ -4011,6 +4011,9 @@ class Pipeline:
                 with (
                     alias_scope(refs_config), egress_scope(policy),
                     request_budget.collect(),
+                    dispatch.photo_book(
+                        eligible=screen_document and not private_content,
+                    ),
                     document_work_directory(
                         output_dir, private_canvas=private_content,
                     ) as work,

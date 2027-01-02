@@ -10,7 +10,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Protocol
@@ -96,11 +96,29 @@ class _PhotoTurn:
 
 
 _turn: ContextVar[_PhotoTurn | None] = ContextVar("photo_turn", default=None)
+_book: ContextVar[_PhotoTurn | None] = ContextVar("photo_book", default=None)
+_HANDOFF_SECONDS = 0.5
+
+
+@contextmanager
+def photo_book(pool: LeasePool | None) -> Iterator[None]:
+    """一册一份身份，前置和随后创建的主识别协程共享，分册之间不共享。"""
+    turn = _PhotoTurn(pool, Stage.PRIMARY) if pool is not None else None
+    token = _book.set(turn)
+    try:
+        yield
+    finally:
+        _book.reset(token)
+        if turn is not None:
+            turn.pool.end_handoff(turn)
 
 
 @contextmanager
 def photo_turn(pool: LeasePool | None, stage: Stage) -> Iterator[None]:
-    token = _turn.set(_PhotoTurn(pool, stage) if pool is not None else None)
+    turn = _book.get()
+    if turn is None or turn.pool is not pool or turn.stage != stage:
+        turn = _PhotoTurn(pool, stage) if pool is not None else None
+    token = _turn.set(turn)
     try:
         yield
     finally:
@@ -154,6 +172,7 @@ class LeasePool:
         self._ids = count(1)
         self._pending: list[Ticket] = []
         self._yield_to: dict[Ticket, _PhotoTurn | None] = {}
+        self._handoff: tuple[_PhotoTurn, asyncio.TimerHandle] | None = None
         self._active: set[Ticket] = set()
         self._changed = asyncio.Event()
         self._blocked = asyncio.Event()
@@ -208,6 +227,8 @@ class LeasePool:
     def fail(self, exc: ProcessTerminationError) -> None:
         if self._failed is None:
             self._failed = exc.process_id
+            if self._handoff is not None:
+                self.end_handoff(self._handoff[0])
             self._blocked.set()
             self._wake()
 
@@ -215,7 +236,20 @@ class LeasePool:
         if self._failed is not None:
             raise ProcessTerminationError(self._failed)
 
+    def _shares_layout(
+        self, item: Use, earlier: Ticket, using: list[Use],
+    ) -> bool:
+        """两张完全相同的互斥长册票只会交替占一份额度，短册核验不妨碍接续。"""
+        turn = _book.get()
+        return (
+            item.stage == Stage.AUDIT and item.cards == () and item.binding is None
+            and turn is not None and self._yield_to.get(earlier) is turn
+            and earlier.use in using
+        )
+
     def _ready(self, ticket: Ticket) -> bool:
+        if self._handoff is not None and self._yield_to.get(ticket) is self._handoff[0]:
+            return False
         item = ticket.use
         if any(item.overlaps(a.use) for a in self._active):
             return False
@@ -232,7 +266,8 @@ class LeasePool:
             if ((item.calls and other.calls) or (item.io and other.io)
                     or (item.threads and other.threads)
                     or (item.ram_mib and other.ram_mib)):
-                if not self.capacity.fits([*using, item, other]):
+                if (not self.capacity.fits([*using, item, other])
+                        and not self._shares_layout(item, earlier, using)):
                     return False
         return True
 
@@ -242,9 +277,48 @@ class LeasePool:
         self._active.remove(ticket)
         self._wake()
 
+    def offer_handoff(self) -> None:
+        """仅在短册画布完成且长册已排队时，限时保留本次让行，不保留资源。"""
+        turn = _book.get()
+        if (turn is None or turn.pool is not self
+                or self._handoff is not None or self.failed):
+            return
+        if not self._pending or not all(
+            t in self._yield_to and self._yield_to[t] is None for t in self._pending
+        ):
+            return
+        for ticket in self._pending:
+            self._yield_to[ticket] = turn
+        timer = asyncio.get_running_loop().call_later(
+            _HANDOFF_SECONDS, self.end_handoff, turn, context=Context(),
+        )
+        self._handoff = turn, timer
+        photo_timing.point("primary_handoff", waiting=len(self._pending))
+
+    def end_handoff(self, turn: _PhotoTurn, *, claimed: bool = False) -> None:
+        if self._handoff is not None and self._handoff[0] is turn:
+            self._handoff[1].cancel()
+            self._handoff = None
+            # 过期的让行不能继续使用。按时排到的主识别保留关联，供本册核验时核算容量。
+            if not claimed:
+                for ticket in self._pending:
+                    if self._yield_to.get(ticket) is turn:
+                        del self._yield_to[ticket]
+            self._wake()
+
+    def _check_handoff(self, turn: _PhotoTurn | None, use: Use) -> None:
+        if self._handoff is None:
+            return
+        owner, timer = self._handoff
+        # 到期回调可能还在就绪队列，入队时也要验证单调时钟。
+        if (turn is not owner or use.stage != Stage.PRIMARY or use.binding is not None
+                or asyncio.get_running_loop().time() >= timer.when()):
+            self.end_handoff(owner)
+
     def _enqueue(self, ticket: Ticket) -> None:
         """每张长册票只让行一个就绪短册，缓存核对和上卡沿用同一个身份。"""
         turn, use = _turn.get(), ticket.use
+        self._check_handoff(turn, use)
         position = len(self._pending)
         if (turn is not None and turn.pool is self
                 and turn.stage == use.stage and use.binding is None):
@@ -263,6 +337,8 @@ class LeasePool:
                         device=int(use.cards != ()),
                     )
         self._pending.insert(position, ticket)
+        if self._handoff is not None and use.cards != ():
+            self.end_handoff(self._handoff[0], claimed=True)
 
     async def _enter(self, ticket: Ticket, wait_s: float | None) -> None:
         self._enqueue(ticket)

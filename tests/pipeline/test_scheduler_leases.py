@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from docrestore.ocr.engine_manager import EngineManager, gpu_operation
-from docrestore.pipeline import fixed_unit, llama_swap, photo_timing
+from docrestore.pipeline import fixed_unit, leases, llama_swap, photo_timing
 from docrestore.pipeline.config import OCRConfig
 from docrestore.pipeline.leases import Capacity, LeasePool, Use, photo_turn
 from docrestore.pipeline.resources import Binding, Owner, Snapshot, Stage, Step
@@ -472,6 +472,204 @@ async def test_layout_yields_to_one_batch_only_and_releases_its_ticket(
             assert events == ["probe-one", *front, "large", "probe-two", "two"]
     assert not pool.active
     assert not pool.queued
+    assert not pool._yield_to
+
+
+@pytest.mark.parametrize("stop", ["primary", "cancel", "deadline", "failed", "other"])
+async def test_layout_handoff_has_one_owner_and_an_absolute_deadline(
+    monkeypatch: pytest.MonkeyPatch, stop: str,
+) -> None:
+    pool = LeasePool(Capacity(4, 8192, 2, 1))
+    layout = Use.canvas(Stage.LAYOUT, accelerated=True)
+    events: list[str] = []
+    yielded, finish = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(leases, "_HANDOFF_SECONDS", 0.02 if stop == "deadline" else 10)
+
+    async def long() -> None:
+        with photo_turn(pool, Stage.LAYOUT):
+            if stop == "failed":
+                with pytest.raises(ProcessTerminationError):
+                    async with pool.hold(layout):
+                        pytest.fail("终止未确认却发放了新许可")
+                return
+            async with pool.hold(layout):
+                events.append("long")
+
+    async def primary(name: str) -> None:
+        with photo_turn(pool, Stage.PRIMARY):
+            async with pool.hold(Use.canvas(Stage.PRIMARY)):
+                events.append("probe-" + name)
+            await asyncio.sleep(0)
+            async with pool.hold(Use(Stage.PRIMARY)):
+                events.append(name)
+
+    async def short() -> None:
+        with leases.photo_book(pool):
+            async with pool.hold(layout):
+                await pool.wait_queued()
+                pool.offer_handoff()
+            yielded.set()
+            await finish.wait()
+            await primary("short")
+
+    async with asyncio.timeout(3):
+        async with asyncio.TaskGroup() as group:
+            one = group.create_task(short())
+            await asyncio.sleep(0)
+            other = group.create_task(long())
+            await yielded.wait()
+            if stop != "deadline":
+                await asyncio.sleep(0)
+                assert not pool.active
+                assert pool.queued == 1
+                assert not events
+            if stop == "primary":
+                finish.set()
+            elif stop == "failed":
+                pool.fail(ProcessTerminationError(55))
+                assert pool._handoff is None
+                one.cancel()
+            else:
+                if stop == "other":
+                    with leases.photo_book(pool):
+                        await primary("other")
+                if stop == "cancel":
+                    one.cancel()
+                await other
+                finish.set()
+    assert not pool.active
+    assert not pool.queued
+    assert not pool._yield_to
+    assert pool._handoff is None
+    _check_handoff_order(stop, events, pool)
+
+
+def _check_handoff_order(stop: str, events: list[str], pool: LeasePool) -> None:
+    if stop == "primary":
+        assert events == ["probe-short", "short", "long"]
+    elif stop == "other":
+        assert events.index("long") < events.index("other") < events.index("short")
+    elif stop == "failed":
+        assert not events
+        assert pool.failed
+    elif stop == "cancel":
+        assert events == ["long"]
+    elif stop == "deadline":
+        assert events == ["long", "probe-short", "short"]
+
+
+@pytest.mark.parametrize("case", ["same", "foreign", "one_io", "different"])
+async def test_final_cpu_audit_respects_physical_layout_capacity(case: str) -> None:
+    """两张同卡画布票不能并行。验真既要利用空闲预算，也不能妨碍第二张票获准。"""
+    pool = LeasePool(Capacity(8, 8192, 1 if case == "one_io" else 2, 1))
+    layout = Use.canvas(Stage.LAYOUT, accelerated=True)
+    active, release, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requested, auditing, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def canvas(first: bool) -> None:
+        request = layout if first or case != "different" else replace(layout, io=2)
+        with photo_turn(pool, Stage.LAYOUT):
+            async with pool.hold(request):
+                if first:
+                    active.set()
+                    await release.wait()
+                else:
+                    second.set()
+
+    async def audit() -> None:
+        requested.set()
+        async with pool.hold(Use.canvas(Stage.AUDIT)):
+            auditing.set()
+            await done.wait()
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        with leases.photo_book(pool):
+            async with pool.hold(layout):
+                group.create_task(canvas(True))
+                await pool.wait_queued()
+                group.create_task(canvas(False))
+                await asyncio.sleep(0)
+                assert pool.queued == 2
+                pool.offer_handoff()
+            with photo_turn(pool, Stage.PRIMARY):
+                async with pool.hold(Use(Stage.PRIMARY)):
+                    assert not active.is_set()
+            await active.wait()
+            if case == "foreign":
+                with leases.photo_book(pool):
+                    group.create_task(audit())
+            else:
+                group.create_task(audit())
+            await requested.wait()
+            assert auditing.is_set() == (case == "same")
+            release.set()
+            await second.wait()
+            done.set()
+    assert auditing.is_set()
+    assert not pool.active
+    assert not pool.queued
+    assert not pool._yield_to
+
+
+@pytest.mark.parametrize("expire", ["deadline", "unrelated"])
+async def test_late_primary_cannot_reuse_an_expired_offer(
+    monkeypatch: pytest.MonkeyPatch, expire: str,
+) -> None:
+    """释放时钟与协程唤醒同一轮发生，不能让过期的申请抢在长册前面。"""
+    pool = LeasePool(Capacity(4, 8192, 2, 1))
+    layout = Use.canvas(Stage.LAYOUT, accelerated=True)
+    events: list[str] = []
+    monkeypatch.setattr(leases, "_HANDOFF_SECONDS", 0 if expire == "deadline" else 10)
+
+    async def long() -> None:
+        with photo_turn(pool, Stage.LAYOUT):
+            async with pool.hold(layout):
+                events.append("long")
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        with leases.photo_book(pool):
+            async with pool.hold(layout):
+                group.create_task(long())
+                await pool.wait_queued()
+                pool.offer_handoff()
+            if expire == "unrelated":
+                async with pool.hold(Use.canvas(Stage.PREPARE)):
+                    assert pool._handoff is None
+            # 不让出事件循环，长册尚未收到唤醒通知，计时器回调也尚未执行。
+            with photo_turn(pool, Stage.PRIMARY):
+                async with pool.hold(Use(Stage.PRIMARY)):
+                    events.append("short")
+    assert events == ["long", "short"]
+    assert not pool.queued
+    assert not pool.active
+    assert not pool._yield_to
+
+
+@pytest.mark.parametrize("eligible", [True, False])
+async def test_photo_handoff_does_not_delay_unrelated_work(*, eligible: bool) -> None:
+    pool = LeasePool(Capacity(4, 8192, 2, 1))
+    layout = Use.canvas(Stage.LAYOUT, accelerated=True)
+
+    async def competitor(stage: Stage) -> None:
+        with photo_turn(pool, stage):
+            async with pool.hold(layout if stage == Stage.LAYOUT else Use(stage)):
+                pass
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        with leases.photo_book(pool if eligible else None):
+            async with pool.hold(layout):
+                pool.offer_handoff()
+                assert pool._handoff is None
+                group.create_task(competitor(Stage.LAYOUT))
+                await pool.wait_queued()
+                if eligible:
+                    group.create_task(competitor(Stage.PREHEAT))
+                    await asyncio.sleep(0)
+                    assert pool.queued == 2
+                pool.offer_handoff()
+                assert pool._handoff is None
+    assert not pool.queued
+    assert not pool.active
     assert not pool._yield_to
 
 

@@ -296,13 +296,22 @@ async def ready(
     run.apply()
 
 
+def _photo_pool() -> LeasePool | None:
+    run = _run.get()
+    return (run.scheduler.leases if run is not None and run.auto_photos
+            and run.scheduler is not None and run.chosen is None else None)
+
+
+@contextmanager
+def photo_book(*, eligible: bool) -> Iterator[None]:
+    with leases.photo_book(_photo_pool() if eligible else None):
+        yield
+
+
 @contextmanager
 def photo_queue(stage: Stage, *, eligible: bool) -> Iterator[None]:
     """实际交接条件与任务约束均满足时才参与让行，不改绑定计划和成本证据。"""
-    run = _run.get()
-    pool = (run.scheduler.leases if eligible and run is not None and run.auto_photos
-            and run.scheduler is not None and run.chosen is None else None)
-    with leases.photo_turn(pool, stage):
+    with leases.photo_turn(_photo_pool() if eligible else None, stage):
         yield
 
 
